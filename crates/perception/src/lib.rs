@@ -1,16 +1,20 @@
 //! Text first. Pixel observations contain only an explicitly selected window.
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod win;
 #[cfg(target_os = "macos")]
 pub use macos::{
     ax_attr, ax_label, ax_secure, ax_text, ax_window, frontmost, observe, permissions,
 };
+#[cfg(windows)]
+pub use win::{Automation, frontmost, observe, permissions, uia_label, uia_role, uia_safe};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn observe(_: bool, _: &skyhand_core::Policy) -> anyhow::Result<skyhand_core::Observation> {
     anyhow::bail!("Unsupported desktop platform")
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn permissions() -> (bool, bool) {
     (false, false)
 }
@@ -39,6 +43,45 @@ pub fn compact_size(w: u32, h: u32) -> (usize, usize) {
         ((w as f64 * scale).round() as usize).max(1),
         ((h as f64 * scale).round() as usize).max(1),
     )
+}
+
+/// Windows exposes a padded RGBA image of the target window. Composite it
+/// onto an otherwise empty display so absolute UIA points match mark positions.
+#[cfg(any(windows, test))]
+fn place_window(
+    (w, h): (u32, u32),
+    (left, top): (i32, i32),
+    (sw, sh): (u32, u32),
+    pitch: u32,
+    src: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(
+        sw > 0
+            && sh > 0
+            && w > 0
+            && h > 0
+            && u64::from(pitch) >= u64::from(sw) * 4
+            && u64::from(pitch) * u64::from(sh) <= src.len() as u64,
+        "Invalid window image"
+    );
+    let (cw, ch) = compact_size(w, h);
+    let mut rgba = vec![0; cw * ch * 4];
+    for y in 0..ch {
+        let sy = (y as i64 * i64::from(h) / ch as i64) - i64::from(top);
+        if !(0..i64::from(sh)).contains(&sy) {
+            continue;
+        }
+        for x in 0..cw {
+            let sx = (x as i64 * i64::from(w) / cw as i64) - i64::from(left);
+            if !(0..i64::from(sw)).contains(&sx) {
+                continue;
+            }
+            let offset = sy as usize * pitch as usize + sx as usize * 4;
+            let index = (y * cw + x) * 4;
+            rgba[index..index + 4].copy_from_slice(&src[offset..offset + 4]);
+        }
+    }
+    Ok(rgba)
 }
 
 /// Bitmap digits keep the same high-contrast IDs on systems with different fonts.
@@ -137,6 +180,21 @@ pub fn mark_png(
 mod tests {
     use super::*;
     use skyhand_core::Element;
+    #[test]
+    fn window_image_respects_stride_and_clips_offscreen_regions() {
+        let source = [
+            1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 10, 20, 30, 40, 50, 60, 70, 80, 99, 99, 99, 99,
+        ];
+        let rgba = place_window((2, 3), (-1, 1), (2, 2), 12, &source).unwrap();
+        assert_eq!(
+            rgba,
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0, 50, 60, 70, 80, 0, 0, 0, 0
+            ]
+        );
+        assert!(place_window((2, 3), (-1, 1), (2, 2), 6, &source).is_err());
+        assert!(place_window((2, 3), (-1, 1), (2, 2), 12, &source[..12]).is_err());
+    }
     #[test]
     fn changes_include_values_and_pixels() {
         let mut obs = Observation::default();

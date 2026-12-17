@@ -73,6 +73,11 @@ pub(super) fn discover() -> Vec<Provider> {
 impl Cli {
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
         // Suppress ambient pay-as-you-go overrides. The CLI owns its login.
         for key in [
             "OPENAI_API_KEY",

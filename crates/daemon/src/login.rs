@@ -1,6 +1,10 @@
 //! Only installed after a user toggles Start at login.
-use anyhow::{Context, Result, ensure};
-use std::{fs, process::Command};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{Result, ensure};
+#[cfg(target_os = "macos")]
+use std::fs;
+use std::process::Command;
 
 #[cfg(target_os = "macos")]
 pub fn install(on: bool) -> Result<()> {
@@ -47,17 +51,42 @@ pub fn install(on: bool) -> Result<()> {
 pub fn install(on: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new("schtasks.exe");
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x08000000);
     if on {
-        cmd.args([
-            "/create",
-            "/tn",
-            "SkyhandAgent",
-            "/sc",
-            "onlogon",
-            "/tr",
-            &format!("\"{}\" __daemon", exe.display()),
-            "/f",
-        ]);
+        let raw = Command::new("whoami.exe")
+            .creation_flags(0x08000000)
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()?;
+        let csv = String::from_utf8_lossy(&raw.stdout);
+        let sid = csv
+            .trim()
+            .rsplit(',')
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
+        ensure!(
+            sid.starts_with("S-1-") && sid[1..].bytes().all(|b| b == b'-' || b.is_ascii_digit()),
+            "Unable to identify Windows user"
+        );
+        let path = exe
+            .to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>
+<Principals><Principal id="user"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>5</Count></RestartOnFailure></Settings>
+<Actions Context="user"><Exec><Command>{path}</Command><Arguments>__daemon</Arguments></Exec></Actions></Task>"#
+        );
+        let file = skyhand_core::store::home()?.join("login.xml");
+        std::fs::write(&file, xml)?;
+        cmd.args(["/create", "/tn", "SkyhandAgent", "/xml"])
+            .arg(file)
+            .arg("/f");
     } else {
         cmd.args(["/delete", "/tn", "SkyhandAgent", "/f"]);
     }

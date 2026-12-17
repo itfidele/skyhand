@@ -8,6 +8,11 @@ mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::{idle_seconds, monitor, monitoring_permission};
 
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+pub use win::{idle_seconds, monitor, monitoring_permission};
+
 /// Skip the idle gate only for attended work. The cancellation check is mandatory.
 pub fn perform(action: &Action, obs: &Observation, check: &dyn Fn() -> Result<()>) -> Result<()> {
     perform_guarded(action, obs, check, &|| Ok(()))
@@ -26,7 +31,9 @@ pub fn perform_guarded(
     check()?;
     #[cfg(target_os = "macos")]
     return mac::dispatch(action, obs, check, before_pixel);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return win::dispatch(action, obs, check, before_pixel);
+    #[cfg(not(any(windows, target_os = "macos")))]
     anyhow::bail!("Unsupported desktop platform")
 }
 

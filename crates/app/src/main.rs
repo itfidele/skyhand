@@ -212,6 +212,10 @@ impl Panel {
                             match action.as_str() {
                                 "quit" => cx.quit(),
                                 "open" => s.open(cx),
+                                "inbox" => {
+                                    s.page = Page::Inbox;
+                                    s.open(cx)
+                                }
                                 "stop" => s.stop(cx),
                                 _ => {
                                     let parts: Vec<_> = action.split(':').collect();

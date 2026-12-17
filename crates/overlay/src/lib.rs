@@ -10,6 +10,8 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(windows)]
+mod win;
 
 #[derive(Serialize, Deserialize)]
 struct Mark {
@@ -40,7 +42,13 @@ pub fn show(x: i32, y: i32, caption: &str, speed: f32) -> Result<()> {
         speed,
     };
     let data = serde_json::to_vec(&request)?;
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .arg("__overlay")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -72,10 +80,11 @@ pub fn show(x: i32, y: i32, caption: &str, speed: f32) -> Result<()> {
 pub fn serve() -> Result<()> {
     let mark: Mark = serde_json::from_reader(std::io::stdin().lock().take(4096))?;
     ensure!(mark.speed.is_finite(), "invalid cursor speed");
-    #[cfg(target_os = "macos")]
-    return mac::present(mark);
-    #[cfg(not(target_os = "macos"))]
-    anyhow::bail!("native overlay unavailable")
+    std::cfg_select! {
+        target_os = "macos" => mac::present(mark),
+        windows => win::present(mark),
+        _ => anyhow::bail!("native overlay unavailable"),
+    }
 }
 
 fn arrived() -> Result<()> {

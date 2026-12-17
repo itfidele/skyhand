@@ -15,3 +15,6 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGPath", "CGAffineTransform"] }
 objc2-foundation = "0.3.2"
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CATextLayer", "CAShapeLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_System_Threading"] }

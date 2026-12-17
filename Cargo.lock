@@ -5330,8 +5330,10 @@ dependencies = [
  "objc2-application-services",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "rand 0.9.5",
  "skyhand-core",
  "skyhand-perception",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -5357,6 +5359,7 @@ dependencies = [
  "skyhand-overlay",
  "skyhand-perception",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5471,6 +5474,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5488,6 +5492,8 @@ dependencies = [
  "objc2-screen-capture-kit",
  "png 0.17.16",
  "skyhand-core",
+ "windows 0.61.3",
+ "windows-capture",
 ]
 
 [[package]]

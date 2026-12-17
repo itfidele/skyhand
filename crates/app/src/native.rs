@@ -1,5 +1,5 @@
 //! Tray callbacks post commands to a local channel. Only the foreground GPUI
-//! executor drains it, so AppKit cannot reenter GPUI during a menu action.
+//! executor drains it, so native callbacks cannot reenter GPUI during a menu action.
 pub use platform::{Tray, approve_notification, extra_status, install, permission};
 
 std::cfg_select! {
@@ -370,6 +370,10 @@ std::cfg_select! {
             }
         }
 
+    }
+    windows => {
+        mod windows;
+        use windows as platform;
     }
     _ => {
         mod platform {

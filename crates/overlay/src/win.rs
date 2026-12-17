@@ -1,0 +1,335 @@
+//! Win32 layered tool window. Only the small sprite area is repainted. No
+//! activation, input hooks, capture or real pointer movement is involved.
+use super::{Mark, arrived};
+use anyhow::{Result, ensure};
+use std::{
+    ptr::{null, null_mut},
+    time::{Duration, Instant},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::{HWND, POINT, RECT, SIZE},
+        Graphics::Gdi::*,
+        UI::{HiDpi::*, WindowsAndMessaging::*},
+    },
+    core::w,
+};
+
+const CLEAR: u32 = 0xff00ff; // COLORREF uses BGR
+const LIME: u32 = 0x45ffc7;
+const NAVY: u32 = 0x251006;
+const STYLES: u32 =
+    WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW;
+
+struct Surface {
+    window: HWND,
+    dc: HDC,
+    bitmap: HBITMAP,
+    clear: HBRUSH,
+    lime: HBRUSH,
+    navy: HBRUSH,
+    edge: HPEN,
+    ring: HPEN,
+    font: HFONT,
+    size: SIZE,
+    scale: f64,
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // SAFETY: these handles are owned only here on the creating thread.
+        // Release the DC before the objects it has selected.
+        unsafe {
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+            }
+            for h in [
+                self.bitmap,
+                self.clear,
+                self.lime,
+                self.navy,
+                self.edge,
+                self.ring,
+                self.font,
+            ] {
+                if !h.is_null() {
+                    DeleteObject(h);
+                }
+            }
+            if !self.window.is_null() {
+                DestroyWindow(self.window);
+            }
+        }
+    }
+}
+
+impl Surface {
+    fn new() -> Result<Self> {
+        // SAFETY: this dedicated thread has no prior windows. STATIC is a
+        // system class. The hidden top-level popup has no owner or input.
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let scale = (GetDpiForSystem() as f64 / 96.).clamp(1., 4.);
+            let px = |v: i32| (f64::from(v) * scale).round() as i32;
+            let size = SIZE {
+                cx: px(520),
+                cy: px(194),
+            };
+            let window = CreateWindowExW(
+                STYLES,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                size.cx,
+                size.cy,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            ensure!(!window.is_null(), "Cannot create overlay");
+            let screen = GetDC(null_mut());
+            let (dc, bitmap) = if screen.is_null() {
+                (null_mut(), null_mut())
+            } else {
+                let dc = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, size.cx, size.cy);
+                ReleaseDC(null_mut(), screen);
+                (dc, bitmap)
+            };
+            let surface = Self {
+                window,
+                dc,
+                bitmap,
+                size,
+                scale,
+                clear: CreateSolidBrush(CLEAR),
+                lime: CreateSolidBrush(LIME),
+                navy: CreateSolidBrush(NAVY),
+                edge: CreatePen(PS_SOLID, px(2), NAVY),
+                ring: CreatePen(PS_SOLID, px(3), LIME),
+                font: CreateFontW(
+                    -px(15),
+                    0,
+                    0,
+                    0,
+                    600,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    4,
+                    0,
+                    w!("Segoe UI"),
+                ),
+            };
+            ensure!(
+                [
+                    dc,
+                    bitmap,
+                    surface.clear,
+                    surface.lime,
+                    surface.navy,
+                    surface.edge,
+                    surface.ring,
+                    surface.font
+                ]
+                .into_iter()
+                .all(|h| !h.is_null()),
+                "Cannot allocate overlay surface"
+            );
+            let mut affinity = 0;
+            ensure!(
+                SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) != 0
+                    && GetWindowDisplayAffinity(window, &mut affinity) != 0
+                    && affinity == WDA_EXCLUDEFROMCAPTURE,
+                "Overlay capture exclusion unavailable"
+            );
+            ensure!(
+                !SelectObject(dc, bitmap).is_null() && !SelectObject(dc, surface.font).is_null(),
+                "Cannot select overlay surface"
+            );
+            SetTextColor(dc, 0xffffff);
+            SetBkMode(dc, TRANSPARENT as i32);
+            Ok(surface)
+        }
+    }
+
+    fn paint(&self, target: POINT, width: i32, caption: &[u16], pulse: Option<f64>) -> Result<()> {
+        let px = |v: i32| (f64::from(v) * self.scale).round() as i32;
+        let center = target.x - self.size.cx / 2;
+        let left = if pulse.is_some() {
+            center.clamp(0, (width - self.size.cx).max(0))
+        } else {
+            center
+        };
+        let x = target.x - left;
+        let y = self.size.cy / 2;
+        let top = target.y - y;
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: self.size.cx,
+            bottom: self.size.cy,
+        };
+        let dc = self.dc;
+        // SAFETY: all GDI handles live through this method, local geometry and
+        // UTF-16 buffers are read synchronously. DT_MODIFYSTRING is absent.
+        unsafe {
+            ensure!(FillRect(dc, &area, self.clear) != 0, "Cannot clear overlay");
+            if let Some(t) = pulse {
+                let r = px((18. + 7. * (t * 7.5).sin()).round() as i32);
+                SelectObject(dc, self.ring);
+                SelectObject(dc, GetStockObject(NULL_BRUSH));
+                Ellipse(dc, x - r, y - r, x + r, y + r);
+                let cw = (px(38) + px(8) * caption.len() as i32)
+                    .min(self.size.cx - px(20))
+                    .min(width - px(10));
+                let l = (target.x - cw / 2).clamp(0, width - cw) - left;
+                let l = l.clamp(0, self.size.cx - cw);
+                let b = if target.y < px(86) {
+                    y + px(40)
+                } else {
+                    y - px(78)
+                };
+                SelectObject(dc, self.edge);
+                SelectObject(dc, self.navy);
+                RoundRect(dc, l, b, l + cw, b + px(36), px(34), px(34));
+                let mut rect = RECT {
+                    left: l + px(11),
+                    top: b,
+                    right: l + cw - px(11),
+                    bottom: b + px(36),
+                };
+                DrawTextW(
+                    dc,
+                    caption.as_ptr(),
+                    caption.len() as i32,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+            SelectObject(dc, self.edge);
+            SelectObject(dc, self.lime);
+            let arrow = [
+                (0, 0),
+                (4, 23),
+                (9, 17),
+                (14, 26),
+                (19, 23),
+                (14, 14),
+                (22, 13),
+            ]
+            .map(|(dx, dy)| POINT {
+                x: x + px(dx),
+                y: y + px(dy),
+            });
+            ensure!(
+                Polygon(dc, arrow.as_ptr(), arrow.len() as i32) != 0,
+                "Cannot draw ghost"
+            );
+            let dst = POINT { x: left, y: top };
+            ensure!(
+                UpdateLayeredWindow(
+                    self.window,
+                    null_mut(),
+                    &dst,
+                    &self.size,
+                    dc,
+                    &POINT::default(),
+                    CLEAR,
+                    null(),
+                    ULW_COLORKEY
+                ) != 0,
+                "Cannot present overlay"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn present(mark: Mark) -> Result<()> {
+    let surface = Surface::new()?;
+    let mut cursor = POINT::default();
+    // SAFETY: metrics are queried in the same pixel coordinate system as the
+    // window. GetCursorPos writes into the provided stack slot.
+    let (width, height) = unsafe {
+        ensure!(GetCursorPos(&mut cursor) != 0, "Cannot locate the cursor");
+        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    ensure!(
+        width >= 320
+            && height >= 240
+            && (0..width).contains(&mark.x)
+            && (0..height).contains(&mark.y),
+        "Target outside primary display"
+    );
+    let mut caption: Vec<u16> = mark.caption.encode_utf16().collect();
+    caption.truncate(220);
+    let start = Instant::now();
+    let mut visible = false;
+    let mut acknowledged = false;
+    loop {
+        // SAFETY: messages belong to this helper's own thread. No borrowed
+        // pointer escapes dispatch. No GPUI window runs on this thread.
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                ensure!(msg.message != WM_QUIT, "Overlay closed");
+                DispatchMessageW(&msg);
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let t = (elapsed / mark.duration()).min(1.);
+        let ease = t * t * (3. - 2. * t);
+        let interpolate =
+            |a: i32, b: i32| (a as f64 * (1. - ease) + b as f64 * ease).round() as i32;
+        let point = POINT {
+            x: interpolate(cursor.x, mark.x),
+            y: interpolate(cursor.y, mark.y),
+        };
+        surface.paint(
+            point,
+            width,
+            &caption,
+            (t >= 1.).then_some(elapsed - mark.duration()),
+        )?;
+        if !visible {
+            // SAFETY: surface owns this popup and has already excluded it from capture.
+            unsafe {
+                ShowWindow(surface.window, SW_SHOWNOACTIVATE);
+            }
+            visible = true;
+        }
+        if t >= 1. && !acknowledged {
+            arrived()?;
+            acknowledged = true;
+        }
+        if elapsed > mark.duration() + 2.6 {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layered_passive_popup() {
+        for style in [
+            WS_EX_LAYERED,
+            WS_EX_TOOLWINDOW,
+            WS_EX_NOACTIVATE,
+            WS_EX_TRANSPARENT,
+            WS_EX_TOPMOST,
+        ] {
+            assert_eq!(STYLES & style, style);
+        }
+    }
+}
