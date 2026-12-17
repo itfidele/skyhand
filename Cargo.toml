@@ -1,22 +1,27 @@
-[package]
-name = "skyhand"
-version = "0.1.0"
-edition = "2021"
-description = "Control your desktop with typed commands, from the terminal"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.2.0"
 license = "MIT"
 
-[[bin]]
-name = "skyhand"
-path = "src/main.rs"
-
-[dependencies]
-regex = "1"
+[workspace.dependencies]
+skyhand-core = { path = "crates/core" }
+skyhand-perception = { path = "crates/perception" }
+skyhand-actuation = { path = "crates/actuation" }
+skyhand-overlay = { path = "crates/overlay" }
+skyhand-brains = { path = "crates/brains" }
+skyhand-mcp = { path = "crates/mcp" }
+anyhow = "1"
+serde = {version = "1", features = ["derive"]}
 serde_json = "1"
-ureq = { version = "2", features = ["json", "tls"] }
 base64 = "0.22"
-png = "0.17"
-fontdue = "0.9"
+rand = "0.9"
+
+[profile.dev]
+debug = 0
 
 [profile.release]
-opt-level = 3
 strip = true

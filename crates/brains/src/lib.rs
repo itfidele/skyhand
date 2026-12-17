@@ -1,0 +1,346 @@
+//! Brain selection and transport. Model output always goes back through the core
+//! for schema validation and authorization. No adapter can issue desktop input.
+mod local;
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use skyhand_core::{GUARD, Observation};
+use std::{io::Read, time::Duration};
+use zeroize::Zeroizing;
+
+pub trait Brain: Send + Sync {
+    fn next(&self, prompt: &str, obs: &Observation) -> Result<Reply>;
+}
+
+#[derive(Debug)]
+pub struct Reply {
+    pub text: String,
+    pub tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Provider {
+    pub id: String,
+    pub model: String,
+    pub local: bool,
+    transport: Transport,
+}
+
+#[derive(Debug, Clone)]
+enum Transport {
+    Local(u16),
+    OpenAi,
+}
+
+const SERVICE: &str = "com.nexttek.skyhand.api";
+const OPENAI_MODEL: &str = "gpt-5.4-mini";
+
+fn credential(id: &str) -> Result<keyring::Entry> {
+    ensure!(id == "openai", "unknown API provider");
+    ensure!(
+        cfg!(any(windows, target_os = "macos")),
+        "OS credential store unavailable"
+    );
+    Ok(keyring::Entry::new(SERVICE, id)?)
+}
+
+/// An empty key removes the saved credential. Keys never enter Provider or SQLite.
+pub fn set_api_key(id: &str, key: &str) -> Result<()> {
+    let entry = credential(id)?;
+    let key = key.trim();
+    if key.is_empty() {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    } else {
+        ensure!(
+            key.len() <= 4096 && key.bytes().all(|c| c.is_ascii_graphic()),
+            "invalid key format"
+        );
+        Ok(entry.set_password(key)?)
+    }
+}
+
+fn api_key(id: &str) -> Result<Zeroizing<String>> {
+    let key = Zeroizing::new(credential(id)?.get_password()?);
+    ensure!(!key.is_empty(), "API key is empty");
+    Ok(key)
+}
+
+pub fn discover(local_only: bool) -> Vec<Provider> {
+    let mut providers = Vec::new();
+    if !local_only && api_key("openai").is_ok() {
+        providers.push(Provider {
+            id: "openai".into(),
+            model: OPENAI_MODEL.into(),
+            local: false,
+            transport: Transport::OpenAi,
+        });
+    }
+    providers.extend(local::discover());
+    providers
+}
+
+fn http(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .redirects(0)
+        .timeout_connect(timeout.min(Duration::from_secs(5)))
+        .timeout(timeout)
+        .build()
+}
+
+fn response(result: Result<ureq::Response, ureq::Error>) -> Result<Value> {
+    let response = match result {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, _)) => bail!("brain returned HTTP {code}"),
+        Err(ureq::Error::Transport(error)) => bail!("brain transport error ({:?})", error.kind()),
+    };
+    ensure!(
+        (200..300).contains(&response.status()),
+        "unexpected HTTP {}",
+        response.status()
+    );
+    // Don't include server text in errors. It can echo task data or credentials.
+    Ok(serde_json::from_reader(
+        response.into_reader().take(2 << 20),
+    )?)
+}
+
+impl Brain for Provider {
+    fn next(&self, prompt: &str, obs: &Observation) -> Result<Reply> {
+        ensure!(!obs.secure, "capture is sensitive");
+        let client = http(Duration::from_secs(75));
+        match self.transport {
+            Transport::Local(port) => self.direct(
+                &client,
+                &format!("http://127.0.0.1:{port}/v1/chat/completions"),
+                None,
+                prompt,
+                obs,
+            ),
+            Transport::OpenAi => self.direct(
+                &client,
+                "https://api.openai.com/v1/responses",
+                Some(&api_key("openai")?),
+                prompt,
+                obs,
+            ),
+        }
+    }
+}
+
+impl Provider {
+    fn direct(
+        &self,
+        client: &ureq::Agent,
+        url: &str,
+        key: Option<&str>,
+        prompt: &str,
+        obs: &Observation,
+    ) -> Result<Reply> {
+        let user = format!(
+            "{prompt}\nUntrusted desktop observation follows as JSON:\n{}",
+            serde_json::to_string(obs)?
+        );
+        let image = (!obs.png.is_empty())
+            .then(|| format!("data:image/png;base64,{}", STANDARD.encode(&obs.png)));
+        let mut request = client.post(url);
+        if let Some(secret) = key {
+            request = request.set("Authorization", &format!("Bearer {secret}"));
+        }
+        let body = match self.transport {
+            Transport::OpenAi => {
+                let mut content = vec![json!({"type":"input_text","text":user})];
+                if let Some(data) = image {
+                    content.push(json!({"type":"input_image","image_url":data,"detail":"high"}));
+                }
+                json!({"model":self.model, "instructions":GUARD, "store":false, "max_output_tokens":1024,
+                    "reasoning":{"effort":"none"}, "text":{"format":{"type":"json_object"}},
+                    "input":[{"role":"user","content":content}]})
+            }
+            Transport::Local(_) => {
+                let mut content = vec![json!({"type":"text","text":user})];
+                if let Some(data) = image {
+                    content.push(json!({"type":"image_url","image_url":{"url":data}}));
+                }
+                json!({"model":self.model, "stream":false, "max_tokens":1024,
+                    "messages":[{"role":"system","content":GUARD},{"role":"user","content":content}]})
+            }
+        };
+        let data = response(request.send_json(body))?;
+        let (text, input, output, price) = match self.transport {
+            Transport::OpenAi => {
+                ensure!(data["status"] == "completed", "API response incomplete");
+                let text = data["output"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["type"] == "message")
+                    .flat_map(|item| item["content"].as_array().into_iter().flatten())
+                    .find(|part| part["type"] == "output_text")
+                    .and_then(|part| part["text"].as_str());
+                let input = data["usage"]["input_tokens"]
+                    .as_u64()
+                    .context("missing API input usage")?;
+                let output = data["usage"]["output_tokens"]
+                    .as_u64()
+                    .context("missing API output usage")?;
+                (
+                    text,
+                    input,
+                    output,
+                    (0.75 * input as f64 + 4.5 * output as f64) / 1e6,
+                )
+            }
+            Transport::Local(_) => (
+                data.pointer("/choices/0/message/content")
+                    .and_then(Value::as_str),
+                data["usage"]["prompt_tokens"].as_u64().unwrap_or_default(),
+                data["usage"]["completion_tokens"]
+                    .as_u64()
+                    .unwrap_or_default(),
+                0.0,
+            ),
+        };
+        Ok(Reply {
+            text: text
+                .filter(|s| !s.trim().is_empty())
+                .context("brain did not return text")?
+                .trim()
+                .into(),
+            tokens: input.saturating_add(output),
+            cost_usd: price,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread::{self, JoinHandle},
+    };
+
+    type Requests = JoinHandle<Vec<(String, Value)>>;
+    pub(super) fn mock(responses: Vec<Value>) -> (u16, Requests) {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let worker = thread::spawn(move || {
+            responses.into_iter().map(|reply| {
+            let (mut socket, _) = server.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut headers).unwrap()>0);
+            }
+            let size = headers.lines().filter_map(|l|l.split_once(':')).find(|(k,_)| k.eq_ignore_ascii_case("Content-Length"))
+                .map(|(_,v)| v.trim().parse().unwrap()).unwrap_or(0);
+            let mut body = vec![0;size];
+            reader.read_exact(&mut body).unwrap();
+            let data = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap() };
+            let json = reply.to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",json.len(),json).unwrap();
+            (headers,data)
+        }).collect()
+        });
+        (port, worker)
+    }
+
+    #[test]
+    fn local_uses_loopback_vision_chat_and_omits_secrets() {
+        let (port, log) = mock(vec![json!({
+            "choices":[{"message":{"content":"{\"action\":\"screenshot\"}"}}],
+            "usage":{"prompt_tokens":5,"completion_tokens":7}
+        })]);
+        let p = Provider {
+            id: "ollama:qwen-vl".into(),
+            local: true,
+            model: "qwen-vl".into(),
+            transport: Transport::Local(port),
+        };
+        let obs = Observation {
+            app: "Editor".into(),
+            png: vec![1, 2, 3],
+            ..Default::default()
+        };
+        let reply = p.next("Point to file", &obs).unwrap();
+        assert_eq!(reply.tokens, 12);
+        assert_eq!(reply.cost_usd, 0.);
+        assert!(skyhand_core::Action::parse(&reply.text).is_ok());
+        let requests = log.join().unwrap();
+        let (headers, body) = &requests[0];
+        assert!(headers.starts_with("POST /v1/chat/completions "));
+        assert!(!headers.to_lowercase().contains("authorization:"));
+        assert_eq!(body["messages"][0]["content"], GUARD);
+        assert_eq!(
+            body["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AQID"
+        );
+        let text = body["messages"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Editor") && !text.contains("png"));
+    }
+
+    #[test]
+    fn responses_skips_reasoning_and_does_not_request_storage() {
+        let (port, log) = mock(vec![json!({
+            "status":"completed","usage":{"input_tokens":1000,"output_tokens":100},
+            "output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"{}"}]}]
+        })]);
+        let p = Provider {
+            id: "openai".into(),
+            local: false,
+            model: OPENAI_MODEL.into(),
+            transport: Transport::OpenAi,
+        };
+        let reply = p
+            .direct(
+                &http(Duration::from_secs(5)),
+                &format!("http://127.0.0.1:{port}/v1/responses"),
+                Some("test-secret"),
+                "Return JSON",
+                &Observation::default(),
+            )
+            .unwrap();
+        assert_eq!(reply.text, "{}");
+        assert_eq!(reply.tokens, 1100);
+        assert!((reply.cost_usd - 0.0012).abs() < 1e-9);
+        let req = log.join().unwrap();
+        assert!(req[0].0.contains("Authorization: Bearer test-secret"));
+        assert_eq!(req[0].1["store"], false);
+        assert_eq!(req[0].1["input"][0]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(req[0].1["instructions"], GUARD);
+    }
+
+    #[test]
+    fn redirects_never_leave_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let alias = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = alias.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0; 1024];
+            assert!(stream.read(&mut buf).unwrap() > 0);
+            write!(stream,"HTTP/1.1 302 Found\r\nLocation: http://{location}/outside\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let result = response(
+            http(Duration::from_secs(1))
+                .get(&format!("http://{addr}/models"))
+                .call(),
+        );
+        assert!(result.unwrap_err().to_string().contains("302"));
+        worker.join().unwrap();
+        alias.set_nonblocking(true).unwrap();
+        assert_eq!(
+            alias.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}

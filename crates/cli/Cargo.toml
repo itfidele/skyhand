@@ -1,0 +1,19 @@
+[package]
+name = "skyhand-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+skyhand-core.workspace = true
+skyhand-mcp.workspace = true
+skyhand-brains.workspace = true
+skyhand-overlay.workspace = true
+skyhand-perception.workspace = true
+
+[[bin]]
+name = "skyhand"
+path = "src/main.rs"

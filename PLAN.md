@@ -23,3 +23,5 @@ The workspace starts from an existing Rust CLI. Preserve that baseline in Git, t
 6. Package, document, measure and report. Keep signing and live user-account checks separate from tests.
 
 Build, test and commit each gate. Record unavailable dependencies, permissions and hardware in BLOCKERS.md, and tradeoffs in DECISIONS.md. Final checks include workspace tests, strict Clippy and a manual acceptance checklist.
+
+The user clarified that the product should be a UI. The early CLI is an integration harness. The default Cargo target and packaged entry point will be the GPUI app. All normal interactions must be reachable from the UI.
