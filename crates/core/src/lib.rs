@@ -1,3 +1,5 @@
+pub mod safety;
+pub mod store;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 pub const PRODUCT: &str = "Skyhand by Nexttek";
@@ -165,6 +167,39 @@ impl Action {
         Ok(())
     }
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Task {
+    pub goal: String,
+    pub mode: Mode,
+    pub brain: String,
+    pub unattended: bool,
+    pub steps: Vec<String>,
+    pub tokens: u64,
+    pub cost: f64,
+    pub summary: String,
+    pub active: String,
+    pub model: String,
+    pub latency_ms: Vec<u64>,
+    pub replans: u8,
+    pub held: Option<safety::Approval>,
+    pub elapsed_ms: u64,
+    pub in_flight: Option<String>,
+    pub events: Vec<String>,
+}
+impl Task {
+    pub fn prompt(&self) -> String {
+        let choices = if self.mode == Mode::Point {
+            r#"POINT only. Return {"action":"point","id":1,"caption":"where to look"}. Never click. If unavailable explain via done."#
+        } else {
+            r#"ACT. Choose one of {"action":"click","id":1}, {"action":"key","key":"enter"}, {"action":"type_text","text":"value"}, {"action":"scroll","dy":240}, {"action":"open_app","name":"Finder"}, {"action":"wait_for_change"}. Use point only for guidance."#
+        };
+        format!(
+            "{GUARD}\nTask: {:?}\nHistory: {:?}\n{choices} Use only visible element IDs. If you need pixels request {{\"action\":\"screenshot\"}}. After verifying success in the observation, return {{\"action\":\"done\",\"summary\":\"what you observed\"}}. Return exactly one JSON object.",
+            self.goal, self.steps
+        )
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,35 +222,5 @@ mod tests {
         assert!(!p.allows("Safari", "My Bank"));
         assert!(!p.allows("Keychain Access", ""));
         assert!(p.allows("Finder", "Documents"));
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Task {
-    pub goal: String,
-    pub mode: Mode,
-    pub brain: String,
-    pub unattended: bool,
-    pub steps: Vec<String>,
-    pub tokens: u64,
-    pub cost: f64,
-    pub summary: String,
-    pub active: String,
-    pub model: String,
-    pub latency_ms: Vec<u64>,
-    pub replans: u8,
-}
-impl Task {
-    pub fn prompt(&self) -> String {
-        let choices = if self.mode == Mode::Point {
-            r#"POINT only. Return {"action":"point","id":1,"caption":"where to look"}. Never click. If unavailable explain via done."#
-        } else {
-            r#"ACT. Choose one of {"action":"click","id":1}, {"action":"key","key":"enter"}, {"action":"type_text","text":"value"}, {"action":"scroll","dy":240}, {"action":"open_app","name":"Finder"}, {"action":"wait_for_change"}. Use point only for guidance."#
-        };
-        format!(
-            "{GUARD}\nTask: {:?}\nHistory: {:?}\n{choices} Use only visible element IDs. If you need pixels request {{\"action\":\"screenshot\"}}. After verifying success in the observation, return {{\"action\":\"done\",\"summary\":\"what you observed\"}}. Return exactly one JSON object.",
-            self.goal, self.steps
-        )
     }
 }

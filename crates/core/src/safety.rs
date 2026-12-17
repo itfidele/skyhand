@@ -1,0 +1,328 @@
+use super::*;
+use std::{
+    fs::{File, OpenOptions},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+    },
+    time::Instant,
+};
+
+/// Every event invalidates the outstanding lease. Resuming requires a new observation.
+#[derive(Clone)]
+pub struct Arbiter {
+    epoch: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    last: Arc<AtomicU64>,
+    origin: Instant,
+}
+impl Default for Arbiter {
+    fn default() -> Self {
+        Self {
+            epoch: Default::default(),
+            stop: Default::default(),
+            last: Default::default(),
+            origin: Instant::now(),
+        }
+    }
+}
+impl Arbiter {
+    pub fn interrupt(&self, stop: bool) {
+        if stop {
+            self.stop.store(true, SeqCst);
+        }
+        self.last
+            .store(self.origin.elapsed().as_millis() as u64 + 1, SeqCst);
+        self.epoch.fetch_add(1, SeqCst);
+    }
+    pub fn generation(&self) -> u64 {
+        self.epoch.load(SeqCst)
+    }
+    pub fn stopped(&self) -> bool {
+        self.stop.load(SeqCst)
+    }
+    pub fn fresh(&self) {
+        self.stop.store(false, SeqCst)
+    }
+    pub fn check(&self, generation: u64) -> Result<()> {
+        ensure!(!self.stopped(), "Stopped");
+        ensure!(
+            self.generation() == generation,
+            "Another driver took control"
+        );
+        Ok(())
+    }
+    pub fn quiet(&self, ms: u64) -> bool {
+        let t = self.last.load(SeqCst);
+        t == 0 || self.origin.elapsed().as_millis() as u64 >= t + ms
+    }
+    pub fn lock(&self) -> Result<File> {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(store::home()?.join("driver.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&f).context("Another task owns the desktop")?;
+        Ok(f)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Approval {
+    pub action: Action,
+    pub target: String,
+    pub fingerprint: u64,
+    pub pixels: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Ask(Approval),
+}
+fn guarded(app: &str) -> bool {
+    let app = app.to_lowercase();
+    [
+        "terminal",
+        "iterm",
+        "console",
+        "powershell",
+        "command prompt",
+        "script editor",
+        "automator",
+        "shortcuts",
+        "cmd.exe",
+        "warp",
+        "ghostty",
+        "alacritty",
+        "developer tools",
+        "visual studio code",
+    ]
+    .iter()
+    .any(|s| app.contains(s))
+}
+impl Policy {
+    pub fn authorize(&self, action: &Action, obs: &Observation, mode: Mode) -> Result<Decision> {
+        action.validate()?;
+        ensure!(
+            self.allows(&obs.app, &obs.title)
+                && !obs.secure
+                && !obs.elements.iter().any(|e| e.focused && e.secure),
+            "Protected app or field"
+        );
+        if matches!(
+            action,
+            Action::Point { .. }
+                | Action::Done { .. }
+                | Action::Screenshot {}
+                | Action::WaitForChange {}
+        ) {
+            return Ok(Decision::Allow);
+        }
+        ensure!(mode == Mode::Act, "Input disabled in POINT mode");
+        let context = format!(
+            "{} {}",
+            obs.title,
+            obs.elements
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+        .to_lowercase();
+        ensure!(
+            ![
+                "captcha",
+                "i am human",
+                "i'm not a robot",
+                "verify you are human",
+                "security challenge",
+                "are you a robot",
+                "[untrusted instruction removed]"
+            ]
+            .iter()
+            .any(|s| context.contains(s)),
+            "Blocked challenge or untrusted instruction"
+        );
+        if let Action::OpenApp { name } = action {
+            ensure!(self.allows(name, "") && !guarded(name), "App is blocked");
+            return Ok(Decision::Allow);
+        }
+        ensure!(!guarded(&obs.app), "Command surfaces are blocked");
+        let focus = obs.elements.iter().find(|e| e.focused);
+        let target = if let Action::Click { id } = action {
+            Some(obs.element(*id)?)
+        } else {
+            focus
+        };
+        let label = target.map_or("", |e| e.label.as_str());
+        let role = target.map_or("", |e| e.role.as_str());
+        let risky = format!("{} {} {label}", obs.app, obs.title).to_lowercase();
+        let sensitive = [
+            "send",
+            "post",
+            "sign",
+            "share",
+            "submit",
+            "confirm",
+            "reply",
+            "publish",
+            "invite",
+            "order",
+            "subscribe",
+            "purchase",
+            "payment",
+            "pay",
+            "buy",
+            "checkout",
+            "place order",
+            "delete",
+            "trash",
+            "remove",
+            "erase",
+            "discard",
+            "reset",
+            "permission",
+            "security",
+            "allow",
+            "privacy",
+            "grant",
+            "install",
+            "accessibility",
+            "unlock",
+            "authorize",
+            "transfer",
+            "continue",
+            "agree",
+            "accept",
+            "enable",
+            "overwrite",
+            "replace",
+            "download",
+            "upload",
+            "empty",
+            "trust",
+            "save",
+            "run",
+            "approve",
+        ]
+        .iter()
+        .any(|s| risky.contains(s));
+        let ask = match action {
+            Action::Click { .. } => {
+                sensitive
+                    || !matches!(
+                        label.to_lowercase().as_str(),
+                        "dark"
+                            | "light"
+                            | "appearance"
+                            | "general"
+                            | "search"
+                            | "back"
+                            | "forward"
+                            | "cancel"
+                            | "close"
+                            | "desktop"
+                            | "downloads"
+                            | "documents"
+                    ) && !matches!(
+                        role,
+                        "AXTextField" | "AXSearchField" | "AXTextArea" | "AXRow" | "AXCell"
+                    )
+            }
+            Action::Key { key } => !matches!(
+                key.to_lowercase().as_str(),
+                "escape"
+                    | "esc"
+                    | "tab"
+                    | "up"
+                    | "down"
+                    | "left"
+                    | "right"
+                    | "cmd+l"
+                    | "ctrl+l"
+                    | "cmd+a"
+                    | "ctrl+a"
+            ),
+            Action::TypeText { text } => {
+                ensure!(
+                    focus.is_some() && !text.to_lowercase().contains("javascript:"),
+                    "No verified input or unsafe text"
+                );
+                sensitive
+                    || ["file:", "data:", "shell:", "powershell", "sudo "]
+                        .iter()
+                        .any(|p| text.to_lowercase().contains(p))
+            }
+            _ => false,
+        };
+        if ask {
+            let target = format!("{} · {} · {role} {label}", obs.app, obs.title);
+            Ok(Decision::Ask(Approval {
+                action: action.clone(),
+                target,
+                fingerprint: obs.fingerprint,
+                pixels: !obs.png.is_empty(),
+            }))
+        } else {
+            Ok(Decision::Allow)
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn generation_and_stop() {
+        let driver = Arbiter::default();
+        let old = driver.generation();
+        driver.interrupt(false);
+        assert!(driver.check(old).is_err());
+        assert!(driver.check(driver.generation()).is_ok());
+        driver.interrupt(true);
+        assert!(driver.check(driver.generation()).is_err());
+    }
+    #[test]
+    fn decisions() {
+        let mut o = Observation {
+            app: "Mail".into(),
+            elements: vec![Element {
+                id: 1,
+                role: "AXButton".into(),
+                focused: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let policy = Policy::default();
+        for label in [
+            "Send",
+            "Submit",
+            "Pay",
+            "Delete",
+            "Allow",
+            "Grant Permission",
+            "Unlabelled",
+        ] {
+            o.elements[0].label = label.into();
+            let a = Action::Click { id: 1 };
+            assert!(matches!(
+                policy.authorize(&a, &o, Mode::Act),
+                Ok(Decision::Ask(_))
+            ));
+            assert!(policy.authorize(&a, &o, Mode::Point).is_err());
+        }
+        o.elements[0].label = "Verify you are human".into();
+        assert!(
+            policy
+                .authorize(&Action::Click { id: 1 }, &o, Mode::Act)
+                .is_err()
+        );
+        o.elements[0].secure = true;
+        assert!(
+            policy
+                .authorize(&Action::TypeText { text: "x".into() }, &o, Mode::Act)
+                .is_err()
+        );
+    }
+}

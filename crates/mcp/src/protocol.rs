@@ -167,6 +167,10 @@ pub fn handle(stream: TcpStream, secret: &str, service: &mut dyn Tools) -> Resul
         bytes += count;
         ensure!(count > 0 && bytes < 16384, "Invalid headers");
         if first {
+            if line.starts_with("GET ") || line.starts_with("DELETE ") {
+                reader.get_mut().write_all(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
             ensure!(line == "POST /mcp HTTP/1.1\r\n", "Invalid request");
             first = false;
             continue;

@@ -4,40 +4,124 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use protocol::{Tools, text};
 use serde_json::{Value, json};
-use skyhand_brains::Brain;
-use skyhand_core::{Action, Mode, Observation, Policy, Task};
-use std::time::{Duration, Instant};
+use skyhand_brains::{Brain, Provider};
+use skyhand_core::{
+    Action, Mode, Observation, Task,
+    safety::{Arbiter, Decision},
+    store::{Settings, Store},
+};
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+pub fn monitor() -> Result<Arbiter> {
+    static MONITOR: OnceLock<Result<Arbiter, String>> = OnceLock::new();
+    MONITOR
+        .get_or_init(|| {
+            let driver = Arbiter::default();
+            let copy = driver.clone();
+            skyhand_actuation::monitor(move |stop| copy.interrupt(stop))
+                .map_err(|e| e.to_string())?;
+            Ok(driver)
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
 
 pub struct Session {
     pub task: Task,
-    pub policy: Policy,
-    pub local_only: bool,
-    pub consent: Vec<String>,
-    pub speed: f32,
+    pub settings: Settings,
+    pub id: Option<i64>,
+    pub driver: Arbiter,
+    pub state: String,
     last: Option<Observation>,
     started: Instant,
+    generation: u64,
+    hosting: bool,
+    approved: bool,
+    observations: usize,
 }
 impl Default for Session {
     fn default() -> Self {
         Self {
             task: Task::default(),
-            policy: Policy::default(),
-            local_only: false,
-            consent: vec![],
-            speed: 1.,
+            settings: Default::default(),
+            id: None,
+            driver: Arbiter::default(),
+            state: "running".into(),
             last: None,
             started: Instant::now(),
+            generation: 0,
+            hosting: false,
+            approved: false,
+            observations: 0,
         }
     }
 }
+pub fn ordered<T>(
+    mut items: Vec<T>,
+    order: &[String],
+    pin: &str,
+    id: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    items.sort_by_key(|p| {
+        (
+            id(p) != pin,
+            order.iter().position(|s| s == id(p)).unwrap_or(usize::MAX),
+        )
+    });
+    items
+}
 impl Session {
-    fn read(&mut self, pixels: bool) -> Result<&Observation> {
-        let mut obs = skyhand_perception::observe(pixels, &self.policy)?;
+    pub fn attach(&mut self) -> Result<()> {
+        self.driver = monitor()?;
+        self.driver.fresh();
+        self.generation = self.driver.generation();
+        Ok(())
+    }
+    fn budget(&self) -> Result<()> {
         ensure!(
-            !obs.secure && self.policy.allows(&obs.app, &obs.title),
+            self.task.elapsed_ms + (self.started.elapsed().as_millis() as u64) < 900000
+                && self.task.steps.len() < 60
+                && self.observations < 200
+                && self.task.cost <= self.settings.spend,
+            "Task budget reached"
+        );
+        ensure!(!self.driver.stopped(), "Stopped");
+        Ok(())
+    }
+    fn save(&mut self) -> Result<()> {
+        self.task.elapsed_ms += self.started.elapsed().as_millis() as u64;
+        self.started = Instant::now();
+        if let Some(id) = self.id {
+            Store::open()?.save(id, &self.task, &self.state)?;
+        }
+        Ok(())
+    }
+    fn log(&mut self, event: String) -> Result<()> {
+        if let Some(id) = self.id {
+            Store::open()?.log(id, &event)?;
+        }
+        self.task.events.push(event);
+        self.save()
+    }
+    fn read(&mut self, pixels: bool) -> Result<&Observation> {
+        self.budget()?;
+        self.observations += 1;
+        let generation = self.driver.generation();
+        if self.task.mode == Mode::Act && (generation != self.generation || !self.driver.quiet(650))
+        {
+            self.state = "paused".into();
+            bail!("Paused for another driver")
+        }
+        let mut obs = skyhand_perception::observe(pixels, &self.settings.policy)?;
+        ensure!(
+            !obs.secure && self.settings.policy.allows(&obs.app, &obs.title),
             "Protected window or field"
         );
         obs.sanitize();
+        self.generation = generation;
         Ok(self.last.insert(obs))
     }
     fn wait(&mut self) -> Result<()> {
@@ -55,8 +139,74 @@ impl Session {
         }
         Ok(())
     }
+    fn mutate(&mut self, action: &Action) -> Result<String> {
+        ensure!(self.task.mode == Mode::Act, "Input disabled in POINT mode");
+        let _guard = self.driver.lock()?;
+        if self.driver.check(self.generation).is_err() {
+            self.state = "paused".into();
+            bail!("Another driver took control");
+        }
+        let obs = self.last.as_ref().context("Read ui_tree before acting")?;
+        let decision = self
+            .settings
+            .policy
+            .authorize(action, obs, self.task.mode)?;
+        if let Decision::Ask(request) = decision
+            && (!self.approved || self.task.held.as_ref() != Some(&request))
+        {
+            self.task.held = Some(request);
+            self.state = "approval".into();
+            self.log("Waiting for approval".into())?;
+            bail!("Approval required")
+        }
+        self.approved = false;
+        self.task.held = None;
+        let step = match action {
+            Action::Click { id } => {
+                let el = obs.element(*id)?;
+                let (x, y) = el.center();
+                skyhand_overlay::show(x, y, &el.label, self.settings.speed)?;
+                format!("Click {} in {}", el.label, obs.app)
+            }
+            Action::TypeText { text } => {
+                format!("Enter {} characters in {}", text.chars().count(), obs.app)
+            }
+            _ => format!("{action:?} in {}", obs.app),
+        };
+        let generation = self.generation;
+        self.task.in_flight = Some(step.clone());
+        self.save()?;
+        let obs = self.last.as_ref().context("Read the screen")?;
+        let driver = self.driver.clone();
+        let check = || driver.check(generation);
+        let idle = || {
+            ensure!(
+                !self.task.unattended
+                    || skyhand_actuation::idle_seconds() >= self.settings.idle as f64,
+                "Waiting for idle"
+            );
+            Ok(())
+        };
+        let result = skyhand_actuation::perform_guarded(action, obs, &check, &idle);
+        self.task.in_flight = None;
+        if let Err(e) = result {
+            if driver.stopped() {
+                self.state = "stopped".into()
+            } else if driver.check(generation).is_err() || e.to_string() == "Waiting for idle" {
+                self.state = "paused".into()
+            }
+            self.log(format!("Interrupted {step} · {e}"))?;
+            return Err(e);
+        }
+        self.task.steps.push(step.clone());
+        self.log(step.clone())?;
+        self.wait()?;
+        Ok(step)
+    }
     fn execute(&mut self, action: Action) -> Result<String> {
+        self.budget()?;
         action.validate()?;
+        ensure!(self.state == "running", "Task is on hold");
         let outcome = match &action {
             Action::Screenshot {} => {
                 self.read(true)?;
@@ -73,7 +223,7 @@ impl Session {
                     .context("Read ui_tree first")?
                     .element(*id)?;
                 let (x, y) = target.center();
-                skyhand_overlay::show(x, y, caption, self.speed)?;
+                skyhand_overlay::show(x, y, caption, self.settings.speed)?;
                 if self.task.mode == Mode::Point {
                     self.task.summary = caption.clone();
                 }
@@ -83,19 +233,15 @@ impl Session {
                 self.task.summary = summary.clone();
                 summary.clone()
             }
-            _ => bail!("Input disabled in POINT mode"),
+            _ => return self.mutate(&action),
         };
         self.task.steps.push(outcome.clone());
+        self.log(outcome.clone())?;
         Ok(outcome)
     }
     fn direct(&mut self, provider: &dyn Brain) -> Result<()> {
         while self.task.summary.is_empty() {
-            ensure!(
-                self.started.elapsed().as_secs() < 900
-                    && self.task.steps.len() < 60
-                    && self.task.cost < 1.0,
-                "Task budget reached"
-            );
+            self.budget()?;
             if self.last.is_none() {
                 self.read(false)?;
             }
@@ -116,7 +262,7 @@ impl Session {
                     .push(start.elapsed().as_millis() as u64);
                 self.task.tokens += reply.tokens;
                 self.task.cost += reply.cost_usd;
-                ensure!(self.task.cost <= 1., "API budget exceeded");
+                ensure!(self.task.cost <= self.settings.spend, "API budget exceeded");
                 match Action::parse(&reply.text) {
                     Ok(a) => break a,
                     Err(e) if retries >= 2 => return Err(e),
@@ -126,28 +272,146 @@ impl Session {
                     }
                 }
             };
-            self.execute(action)?;
+            if let Err(err) = self.execute(action) {
+                if self.state != "running"
+                    || self.task.replans >= 3
+                    || self.task.mode == Mode::Point
+                {
+                    return Err(err);
+                }
+                self.task.replans += 1;
+                self.task.steps.push(format!("Replan after {err}"));
+                self.last = None;
+            }
         }
         Ok(())
     }
-    pub fn run(&mut self) -> Result<String> {
+    fn host(&mut self, p: &Provider) -> Result<()> {
+        let listener = protocol::listener(0)?;
+        listener.set_nonblocking(true)?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let token = protocol::token();
+        let prompt = format!(
+            "Task: {:?}. Mode {:?}. Completed steps {:?}. Use only these MCP tools, do not call run_task. First read ui_tree. In POINT mode use point, never act. In ACT mode refresh ui_tree to verify after changes. Finish with one short summary.",
+            self.task.goal, self.task.mode, self.task.steps
+        );
+        self.hosting = true;
+        let start = Instant::now();
+        let n = self.observations;
+        let result = p.host(&prompt, &url, &token, &mut || {
+            self.budget()?;
+            ensure!(self.state == "running", "Task paused");
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = protocol::handle(stream, &token, self);
+            }
+            Ok(())
+        });
+        self.hosting = false;
+        self.task
+            .latency_ms
+            .push(start.elapsed().as_millis() as u64);
+        let summary = result?;
+        ensure!(self.observations > n, "Host did not inspect the desktop");
+        if self.task.summary.is_empty() {
+            self.task.summary = summary;
+        }
+        ensure!(!self.task.summary.trim().is_empty(), "Empty host result");
+        Ok(())
+    }
+    fn plan(&mut self) -> Result<()> {
         ensure!(
             !self.task.goal.trim().is_empty() && self.task.goal.len() <= 8192,
             "Enter a task"
         );
-        let provider = skyhand_brains::discover(self.local_only)
-            .into_iter()
-            .find(|p| self.task.brain.is_empty() || self.task.brain == p.id)
-            .context("No matching brain available")?;
-        ensure!(
-            provider.local || self.consent.contains(&provider.id),
-            "Allow {} to see the active window first",
-            provider.id
+        self.budget()?;
+        if let Some(step) = self.task.in_flight.take() {
+            self.task.steps.push(format!(
+                "Crash during {step}. Check whether it completed before retrying."
+            ));
+        }
+        if self.task.held.is_some() {
+            ensure!(self.approved, "Approval required");
+            let held = self.task.held.clone().unwrap();
+            let obs = self.read(held.pixels)?;
+            ensure!(
+                obs.fingerprint == held.fingerprint,
+                "Target changed since approval. Start a new task."
+            );
+            self.execute(held.action)?;
+        }
+        let pin = if self.task.brain.is_empty() {
+            &self.settings.pinned
+        } else {
+            &self.task.brain
+        };
+        let providers = ordered(
+            skyhand_brains::discover(self.settings.local_only),
+            &self.settings.order,
+            pin,
+            |p| &p.id,
         );
-        self.task.active = provider.id.clone();
-        self.task.model = provider.model.clone();
-        self.direct(&provider)?;
+        ensure!(
+            !providers.is_empty(),
+            "No available brain. Open Brains to connect one."
+        );
+        let mut failed = None;
+        for provider in providers {
+            if !provider.local && !self.settings.consent.contains(&provider.id) {
+                if failed.is_none() {
+                    bail!("Allow {} to see the active window in Brains", provider.id)
+                }
+                continue;
+            }
+            self.task.active = provider.id.clone();
+            self.task.model = provider.model.clone();
+            self.log(format!(
+                "{} {}",
+                if failed.is_some() {
+                    "Switching to"
+                } else {
+                    "Using"
+                },
+                provider.id
+            ))?;
+            self.last = None;
+            let result = if provider.is_host() {
+                self.host(&provider)
+            } else {
+                self.direct(&provider)
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e) if self.state != "running" || self.driver.stopped() => return Err(e),
+                Err(e) => {
+                    self.log(format!("{} stopped · {e}", provider.id))?;
+                    failed = Some(e);
+                }
+            }
+        }
+        Err(failed.unwrap_or_else(|| anyhow::anyhow!("No authorized brain")))
+    }
+    pub fn run(&mut self) -> Result<String> {
+        if self.task.mode == Mode::Act {
+            self.attach()?;
+        }
+        let result = self.plan();
+        if self.driver.stopped() {
+            self.state = "stopped".into();
+        }
+        if self.state == "running" {
+            self.state = if result.is_ok() { "done" } else { "failed" }.into();
+        }
+        if let Err(e) = &result {
+            self.task.summary = e.to_string();
+        }
+        self.save()?;
+        result?;
         Ok(self.task.summary.clone())
+    }
+    pub fn resume(&mut self, approved: bool) -> Result<String> {
+        self.approved = approved;
+        self.task.summary.clear();
+        self.run()
     }
 }
 impl Tools for Session {
@@ -155,6 +419,8 @@ impl Tools for Session {
         match name {
             "task_status" => Ok(text(serde_json::to_string(&self.task)?)),
             "run_task" => {
+                ensure!(!self.hosting, "Nested tasks disabled");
+                self.state = "running".into();
                 self.task = Task {
                     goal: args["task"].as_str().context("Missing goal")?.into(),
                     mode: self.task.mode,
@@ -223,6 +489,18 @@ mod tests {
         }
     }
     #[test]
+    fn pin_beats_order() {
+        assert_eq!(
+            ordered(
+                vec!["codex", "claude", "local"],
+                &["local".into()],
+                "claude",
+                |s| s
+            ),
+            vec!["claude", "local", "codex"]
+        );
+    }
+    #[test]
     fn invalid_output_retried_twice() {
         let mut s = fixture();
         assert!(s.direct(&Fake("invalid")).is_err());
@@ -241,5 +519,25 @@ mod tests {
         s.direct(&Fake(r#"{"action":"done","summary":"Dark is selected"}"#))
             .unwrap();
         assert_eq!(s.task.summary, "Dark is selected");
+    }
+    #[test]
+    fn replacement_brain_continues_from_history() {
+        struct Next;
+        impl Brain for Next {
+            fn next(&self, prompt: &str, _: &Observation) -> Result<Reply> {
+                assert!(prompt.contains("opened settings"));
+                Ok(Reply {
+                    text: r#"{"action":"done","summary":"verified"}"#.into(),
+                    cost_usd: 0.,
+                    tokens: 4,
+                })
+            }
+        }
+        let mut session = fixture();
+        session.task.steps.push("opened settings".into());
+        assert!(session.direct(&Fake("invalid")).is_err());
+        session.direct(&Next).unwrap();
+        assert_eq!(session.task.steps, ["opened settings", "verified"]);
+        assert_eq!(session.task.tokens, 7);
     }
 }

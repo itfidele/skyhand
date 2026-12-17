@@ -9,6 +9,9 @@ use skyhand_core::{Action, Element, Observation};
 use skyhand_perception::{ax_attr, ax_label, ax_secure, ax_text, ax_window, frontmost};
 use std::ptr::NonNull;
 
+mod monitor;
+pub use monitor::{monitor, monitoring_permission};
+
 const SOURCE_TAG: i64 = 0x534b5948414e44;
 type Gate<'a> = &'a dyn Fn() -> Result<()>;
 
@@ -240,6 +243,12 @@ pub(crate) fn dispatch(
     check: Gate,
     before_pixel: Gate,
 ) -> Result<()> {
+    let guarded = || {
+        check()?;
+        monitor::require_active()
+    };
+    let check: Gate = &guarded;
+    check()?;
     match action {
         Action::OpenApp { name } => {
             check()?;

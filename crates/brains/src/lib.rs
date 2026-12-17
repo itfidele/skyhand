@@ -1,5 +1,6 @@
 //! Brain selection and transport. Model output always goes back through the core
 //! for schema validation and authorization. No adapter can issue desktop input.
+mod host;
 mod local;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -30,6 +31,7 @@ pub struct Provider {
 
 #[derive(Debug, Clone)]
 enum Transport {
+    Host(host::Cli),
     Local(u16),
     OpenAi,
 }
@@ -71,7 +73,11 @@ fn api_key(id: &str) -> Result<Zeroizing<String>> {
 }
 
 pub fn discover(local_only: bool) -> Vec<Provider> {
-    let mut providers = Vec::new();
+    let mut providers = if local_only {
+        Vec::new()
+    } else {
+        host::discover()
+    };
     if !local_only && api_key("openai").is_ok() {
         providers.push(Provider {
             id: "openai".into(),
@@ -115,6 +121,7 @@ impl Brain for Provider {
         ensure!(!obs.secure, "capture is sensitive");
         let client = http(Duration::from_secs(75));
         match self.transport {
+            Transport::Host(_) => bail!("agent-host brain requires an MCP session"),
             Transport::Local(port) => self.direct(
                 &client,
                 &format!("http://127.0.0.1:{port}/v1/chat/completions"),
@@ -153,6 +160,7 @@ impl Provider {
             request = request.set("Authorization", &format!("Bearer {secret}"));
         }
         let body = match self.transport {
+            Transport::Host(_) => bail!("agent-host brain requires an MCP session"),
             Transport::OpenAi => {
                 let mut content = vec![json!({"type":"input_text","text":user})];
                 if let Some(data) = image {
@@ -173,6 +181,7 @@ impl Provider {
         };
         let data = response(request.send_json(body))?;
         let (text, input, output, price) = match self.transport {
+            Transport::Host(_) => bail!("agent-host brain requires an MCP session"),
             Transport::OpenAi => {
                 ensure!(data["status"] == "completed", "API response incomplete");
                 let text = data["output"]

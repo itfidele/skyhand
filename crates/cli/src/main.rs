@@ -6,7 +6,12 @@ fn main() -> Result<()> {
     let flag = |s: &str| args.iter().any(|a| a == s);
     let value = |s: &str| args.windows(2).find(|p| p[0] == s).map(|p| p[1].clone());
     let mut session = Session::default();
-    session.local_only = flag("--local-only");
+    session.settings = skyhand_core::store::Store::open()?.settings()?;
+    session.settings.local_only |= flag("--local-only");
+    if flag("--act") {
+        session.task.mode = skyhand_core::Mode::Act;
+        session.attach()?;
+    }
     match args.first().map(String::as_str) {
         Some("__overlay") => return skyhand_overlay::serve(),
         Some("doctor" | "brains") => {
@@ -15,7 +20,7 @@ fn main() -> Result<()> {
                 let (screen, ax) = skyhand_perception::permissions();
                 println!("Screen Recording {screen} · Accessibility {ax}");
             }
-            let brains = skyhand_brains::discover(session.local_only);
+            let brains = skyhand_brains::discover(session.settings.local_only);
             for brain in &brains {
                 println!("{}   {}", brain.id, brain.model)
             }
@@ -39,12 +44,12 @@ fn main() -> Result<()> {
             session.task.goal = args.get(1).context("Task required")?.clone();
             session.task.brain = value("--brain").unwrap_or_default();
             if let Some(id) = value("--share-screen-with") {
-                session.consent.push(id);
+                session.settings.consent.push(id);
             }
             println!("{}", session.run()?);
         }
         _ => println!(
-            "{PRODUCT}\n  run <task> [--brain <id>] [--local-only]\n  brains | doctor | mcp [--http <port>]"
+            "{PRODUCT}\n  run <task> [--brain <id>] [--local-only] [--act]\n  brains | doctor | mcp [--http <port>]"
         ),
     }
     Ok(())

@@ -6,7 +6,7 @@ use skyhand_core::{Action, Observation};
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::idle_seconds;
+pub use mac::{idle_seconds, monitor, monitoring_permission};
 
 /// Skip the idle gate only for attended work. The cancellation check is mandatory.
 pub fn perform(action: &Action, obs: &Observation, check: &dyn Fn() -> Result<()>) -> Result<()> {
