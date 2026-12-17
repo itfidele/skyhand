@@ -747,6 +747,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "chrono"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
+dependencies = [
+ "iana-time-zone",
+ "js-sys",
+ "num-traits",
+ "wasm-bindgen",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1502,6 +1515,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
+]
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
 ]
 
 [[package]]
@@ -2510,6 +2533,30 @@ checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
  "typenum",
  "zeroize",
+]
+
+[[package]]
+name = "iana-time-zone"
+version = "0.1.65"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
+dependencies = [
+ "android_system_properties",
+ "core-foundation-sys",
+ "iana-time-zone-haiku",
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "iana-time-zone-haiku"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -5304,6 +5351,7 @@ dependencies = [
  "skyhand-actuation",
  "skyhand-brains",
  "skyhand-core",
+ "skyhand-daemon",
  "skyhand-inference",
  "skyhand-mcp",
  "skyhand-overlay",
@@ -5320,6 +5368,7 @@ dependencies = [
  "keyring",
  "serde_json",
  "skyhand-core",
+ "skyhand-inference",
  "tempfile",
  "ureq",
  "zeroize",
@@ -5332,8 +5381,10 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "skyhand-actuation",
  "skyhand-brains",
  "skyhand-core",
+ "skyhand-daemon",
  "skyhand-mcp",
  "skyhand-overlay",
  "skyhand-perception",
@@ -5344,6 +5395,7 @@ name = "skyhand-core"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "dirs",
  "fs2",
  "rusqlite",
@@ -5352,14 +5404,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "skyhand-daemon"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "fs2",
+ "libc",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "skyhand-actuation",
+ "skyhand-core",
+ "skyhand-inference",
+ "skyhand-mcp",
+ "skyhand-overlay",
+ "skyhand-perception",
+ "tempfile",
+]
+
+[[package]]
 name = "skyhand-inference"
 version = "0.2.0"
 dependencies = [
  "anyhow",
  "cpal",
+ "flate2",
  "libloading",
+ "png 0.17.16",
+ "serde_json",
  "sha2 0.10.9",
  "skyhand-core",
+ "tar",
+ "tempfile",
  "ureq",
  "whisper-rs",
 ]
@@ -5636,6 +5715,16 @@ dependencies = [
  "serde",
  "slotmap",
  "smallvec",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

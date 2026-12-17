@@ -41,6 +41,8 @@ pub struct Session {
     hosting: bool,
     approved: bool,
     observations: usize,
+    attached: bool,
+    grounder: Option<Provider>,
 }
 impl Default for Session {
     fn default() -> Self {
@@ -56,6 +58,8 @@ impl Default for Session {
             hosting: false,
             approved: false,
             observations: 0,
+            attached: false,
+            grounder: None,
         }
     }
 }
@@ -75,7 +79,11 @@ pub fn ordered<T>(
 }
 impl Session {
     pub fn attach(&mut self) -> Result<()> {
+        if self.attached {
+            return Ok(());
+        }
         self.driver = monitor()?;
+        self.attached = true;
         self.driver.fresh();
         self.generation = self.driver.generation();
         Ok(())
@@ -108,6 +116,7 @@ impl Session {
     }
     fn read(&mut self, pixels: bool) -> Result<&Observation> {
         self.budget()?;
+        ensure!(self.state == "running", "Session is paused");
         self.observations += 1;
         let generation = self.driver.generation();
         if self.task.mode == Mode::Act && (generation != self.generation || !self.driver.quiet(650))
@@ -174,6 +183,7 @@ impl Session {
             _ => format!("{action:?} in {}", obs.app),
         };
         let generation = self.generation;
+        self.budget()?;
         self.task.in_flight = Some(step.clone());
         self.save()?;
         let obs = self.last.as_ref().context("Read the screen")?;
@@ -255,6 +265,7 @@ impl Session {
             let mut prompt = self.task.prompt();
             let mut retries = 0;
             let action = loop {
+                self.budget()?;
                 let start = Instant::now();
                 let reply = provider.next(&prompt, self.last.as_ref().context("No screen")?)?;
                 self.task
@@ -272,6 +283,33 @@ impl Session {
                     }
                 }
             };
+            if let Action::Click { id } | Action::Point { id, .. } = &action
+                && let Some(local) = &self.grounder
+                && local.id != self.task.active
+            {
+                let obs = self.last.as_ref().context("No observation")?;
+                let question = format!(
+                    "{} Verify which control to target for {:?}. Respond only with a point action JSON containing id and caption.",
+                    skyhand_core::GUARD,
+                    self.task.goal
+                );
+                let start = Instant::now();
+                if let Ok(answer) = local.next(&question, obs) {
+                    self.task.tokens += answer.tokens;
+                    self.task
+                        .latency_ms
+                        .push(start.elapsed().as_millis() as u64);
+                    if let Ok(Action::Point { id: other, .. }) = Action::parse(&answer.text)
+                        && id != &other
+                    {
+                        self.task.replans += 1;
+                        ensure!(self.task.replans <= 3, "Grounding disagreement");
+                        self.task.steps.push(format!("Control {id} disputed by local model (suggested {other}). Re-evaluate the target."));
+                        self.last = None;
+                        continue;
+                    }
+                }
+            }
             if let Err(err) = self.execute(action) {
                 if self.state != "running"
                     || self.task.replans >= 3
@@ -354,6 +392,9 @@ impl Session {
             !providers.is_empty(),
             "No available brain. Open Brains to connect one."
         );
+        if self.settings.router {
+            self.grounder = providers.iter().find(|p| p.local).cloned();
+        }
         let mut failed = None;
         for provider in providers {
             if !provider.local && !self.settings.consent.contains(&provider.id) {
@@ -391,7 +432,7 @@ impl Session {
         Err(failed.unwrap_or_else(|| anyhow::anyhow!("No authorized brain")))
     }
     pub fn run(&mut self) -> Result<String> {
-        if self.task.mode == Mode::Act {
+        if self.task.mode == Mode::Act || skyhand_actuation::monitoring_permission() {
             self.attach()?;
         }
         let result = self.plan();

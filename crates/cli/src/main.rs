@@ -18,9 +18,19 @@ fn main() -> Result<()> {
             println!("{PRODUCT}");
             if args[0] == "doctor" {
                 let (screen, ax) = skyhand_perception::permissions();
-                println!("Screen Recording {screen} · Accessibility {ax}");
+                println!(
+                    "Screen Recording {screen} · Accessibility {ax} · Input Monitoring {} · Start at login {} · Local only {}",
+                    skyhand_actuation::monitoring_permission(),
+                    session.settings.login,
+                    session.settings.local_only
+                );
             }
-            let brains = skyhand_brains::discover(session.settings.local_only);
+            let brains = skyhand_mcp::ordered(
+                skyhand_brains::discover(session.settings.local_only),
+                &session.settings.order,
+                &session.settings.pinned,
+                |p| &p.id,
+            );
             for brain in &brains {
                 println!("{}   {}", brain.id, brain.model)
             }
@@ -40,6 +50,14 @@ fn main() -> Result<()> {
             }
         }
         Some("mcp") => protocol::stdio(&mut session)?,
+        Some("schedule") => {
+            skyhand_daemon::start()?;
+            let res = skyhand_daemon::request(skyhand_daemon::Request::Schedule(
+                args.get(1).context("Task required")?.clone(),
+                value("--cron").context("Use --cron with a schedule")?,
+            ))?;
+            println!("{} schedules saved", res.schedules.len());
+        }
         Some("run") => {
             session.task.goal = args.get(1).context("Task required")?.clone();
             session.task.brain = value("--brain").unwrap_or_default();
@@ -49,7 +67,7 @@ fn main() -> Result<()> {
             println!("{}", session.run()?);
         }
         _ => println!(
-            "{PRODUCT}\n  run <task> [--brain <id>] [--local-only] [--act]\n  brains | doctor | mcp [--http <port>]"
+            "{PRODUCT}\n  run <task> [--brain <id>] [--local-only] [--act]\n  schedule <task> --cron <expression>\n  brains | doctor | mcp [--http <port>]"
         ),
     }
     Ok(())

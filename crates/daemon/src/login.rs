@@ -1,0 +1,66 @@
+//! Only installed after a user toggles Start at login.
+use anyhow::{Context, Result, ensure};
+use std::{fs, process::Command};
+
+#[cfg(target_os = "macos")]
+pub fn install(on: bool) -> Result<()> {
+    let dir = dirs::home_dir()
+        .context("Home unavailable")?
+        .join("Library/LaunchAgents");
+    let path = dir.join("com.nexttek.skyhand.agent.plist");
+    let label = "com.nexttek.skyhand.agent";
+    let uid = String::from_utf8(Command::new("/usr/bin/id").arg("-u").output()?.stdout)?;
+    let domain = format!("gui/{}", uid.trim());
+    if !on {
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &format!("{domain}/{label}")])
+            .status();
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(&dir)?;
+    let exe = std::env::current_exe()?
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>{label}</string>
+<key>ProgramArguments</key><array><string>{exe}</string><string>__daemon</string></array>
+<key>KeepAlive</key><true/><key>RunAtLoad</key><true/><key>ThrottleInterval</key><integer>10</integer></dict></plist>"#
+    );
+    fs::write(&path, plist)?;
+    ensure!(
+        Command::new("/usr/bin/plutil")
+            .arg("-lint")
+            .arg(&path)
+            .status()?
+            .success(),
+        "Invalid LaunchAgent"
+    );
+    Ok(())
+}
+#[cfg(windows)]
+pub fn install(on: bool) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new("schtasks.exe");
+    if on {
+        cmd.args([
+            "/create",
+            "/tn",
+            "SkyhandAgent",
+            "/sc",
+            "onlogon",
+            "/tr",
+            &format!("\"{}\" __daemon", exe.display()),
+            "/f",
+        ]);
+    } else {
+        cmd.args(["/delete", "/tn", "SkyhandAgent", "/f"]);
+    }
+    ensure!(cmd.status()?.success(), "Startup task could not be updated");
+    Ok(())
+}

@@ -1,6 +1,6 @@
 //! Tray callbacks post commands to a local channel. Only the foreground GPUI
 //! executor drains it, so AppKit cannot reenter GPUI during a menu action.
-pub use platform::{Tray, extra_status, install, permission};
+pub use platform::{Tray, approve_notification, extra_status, install, permission};
 
 std::cfg_select! {
     target_os = "macos" => {
@@ -8,17 +8,20 @@ std::cfg_select! {
             use anyhow::{Context, Result, ensure};
             use block2::RcBlock;
             use objc2::{
-                DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::Bool, sel,
+                AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::{Bool, ProtocolObject}, sel,
             };
             use objc2_app_kit::{
                 NSCellImagePosition, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton,
                 NSStatusItem, NSVariableStatusItemLength,
             };
             use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
-            use objc2_foundation::{MainThreadMarker, NSBundle, NSError, NSObject, NSString, ns_string};
+            use objc2_foundation::{MainThreadMarker, NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSSet, NSString, ns_string};
             use objc2_user_notifications::{
                 UNAuthorizationOptions, UNAuthorizationStatus, UNNotificationSettings,
-                UNUserNotificationCenter,
+                UNUserNotificationCenter, UNUserNotificationCenterDelegate, UNMutableNotificationContent,
+                UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory,
+                UNNotificationCategoryOptions, UNNotificationRequest, UNNotificationResponse,
+                UNNotification, UNNotificationPresentationOptions,
             };
             use skyhand_core::PRODUCT;
             use std::{cell::Cell, ptr::NonNull, sync::mpsc, time::Duration};
@@ -28,14 +31,18 @@ std::cfg_select! {
                 Open,
                 Stop,
                 Quit,
+                Approve(i64, i64),
+                Deny(i64, i64),
             }
 
             impl Command {
-                fn name(self) -> &'static str {
+                fn name(self) -> String {
                     match self {
-                        Self::Open => "open",
-                        Self::Stop => "stop",
-                        Self::Quit => "quit",
+                        Self::Open => "open".into(),
+                        Self::Stop => "stop".into(),
+                        Self::Quit => "quit".into(),
+                        Self::Approve(id, updated) => format!("approve:{id}:{updated}"),
+                        Self::Deny(id, updated) => format!("deny:{id}:{updated}"),
                     }
                 }
             }
@@ -63,7 +70,100 @@ std::cfg_select! {
                 }
             );
 
+            const CATEGORY: &str = "com.nexttek.skyhand.approval";
+
+            fn bundled() -> bool {
+                let bundle = NSBundle::mainBundle();
+                bundle.bundleIdentifier().is_some() && bundle.bundlePath().to_string().ends_with(".app")
+            }
+
+            fn response_command(identifier: &str, action: &str) -> Option<Command> {
+                let mut parts = identifier.split(':');
+                if parts.next()? != CATEGORY {
+                    return None;
+                }
+                let id: i64 = parts.next()?.parse().ok()?;
+                let updated: i64 = parts.next()?.parse().ok()?;
+                if id <= 0 || updated <= 0 || parts.next().is_some() {
+                    return None;
+                }
+                match action {
+                    "approve" => Some(Command::Approve(id, updated)),
+                    "deny" => Some(Command::Deny(id, updated)),
+                    _ => None,
+                }
+            }
+
+            define_class!(
+                // SAFETY: NSObject permits subclassing. Only the thread-safe event
+                // sender is stored here since callbacks can arrive on any queue.
+                #[unsafe(super = NSObject)]
+                #[ivars = mpsc::Sender<Command>]
+                struct SkyhandApprovalDelegate;
+
+                // SAFETY: all required NSObject methods are inherited.
+                unsafe impl NSObjectProtocol for SkyhandApprovalDelegate {}
+
+                // SAFETY: signatures match the generated delegate protocol. No
+                // callback keeps an Objective-C argument past its lifetime.
+                unsafe impl UNUserNotificationCenterDelegate for SkyhandApprovalDelegate {
+                    #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+                    fn present(&self, _center: &UNUserNotificationCenter, _notification: &UNNotification,
+                               completion: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>) {
+                        completion.call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,));
+                    }
+
+                    #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+                    fn respond(&self, _center: &UNUserNotificationCenter, response: &UNNotificationResponse,
+                               completion: &block2::DynBlock<dyn Fn()>) {
+                        let request = response.notification().request();
+                        if request.content().categoryIdentifier().to_string() == CATEGORY {
+                            let action = response.actionIdentifier();
+                            if let Some(command) = response_command(&request.identifier().to_string(), &action.to_string()) {
+                                let _ = self.ivars().send(command);
+                            // SAFETY: this immutable identifier is defined by UserNotifications.
+                            } else if &*action == unsafe { objc2_user_notifications::UNNotificationDefaultActionIdentifier } {
+                                let _ = self.ivars().send(Command::Open);
+                            }
+                        }
+                        completion.call(());
+                    }
+                }
+            );
+
+            // Call on a worker. Authorization is requested only by the user's
+            // permissions button. The identifier binds the tap to one revision.
+            pub fn approve_notification(id: i64, updated: i64, detail: &str) -> Result<()> {
+                ensure!(id > 0 && updated > 0 && !detail.trim().is_empty(), "Invalid approval request");
+                ensure!(matches!(notification_status(), Some(UNAuthorizationStatus::Authorized | UNAuthorizationStatus::Provisional)),
+                    "Approval notifications require an authorized app bundle");
+                let center = UNUserNotificationCenter::currentNotificationCenter();
+                ensure!(center.delegate().is_some(), "Approval delegate unavailable");
+                let options = UNNotificationActionOptions::AuthenticationRequired;
+                let approve = UNNotificationAction::actionWithIdentifier_title_options(ns_string!("approve"), ns_string!("Approve"), options);
+                let deny = UNNotificationAction::actionWithIdentifier_title_options(ns_string!("deny"), ns_string!("Deny"), options);
+                let name = NSString::from_str(CATEGORY);
+                let category = UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+                    &name, &NSArray::from_retained_slice(&[approve, deny]), &NSArray::new(), UNNotificationCategoryOptions::empty());
+                center.setNotificationCategories(&NSSet::from_retained_slice(&[category]));
+                let content = UNMutableNotificationContent::new();
+                content.setTitle(&NSString::from_str(&format!("{PRODUCT} · Approval required")));
+                content.setBody(&NSString::from_str(detail));
+                content.setCategoryIdentifier(&name);
+                let identifier = NSString::from_str(&format!("{CATEGORY}:{id}:{updated}"));
+                let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&identifier, &content, None);
+                let (tx, rx) = mpsc::channel();
+                let callback = RcBlock::new(move |error: *mut NSError| {
+                    let _ = tx.send(error.is_null());
+                });
+                center.addNotificationRequest_withCompletionHandler(&request, Some(&callback));
+                ensure!(rx.recv_timeout(Duration::from_secs(3))?, "macOS rejected the notification");
+                Ok(())
+            }
+
             pub struct Tray {
+                // The notification center holds a weak reference.
+                _approval_delegate: Option<Retained<SkyhandApprovalDelegate>>,
                 item: Retained<NSStatusItem>,
                 button: Retained<NSStatusBarButton>,
                 summary: Retained<NSMenuItem>,
@@ -82,6 +182,16 @@ std::cfg_select! {
             pub fn install() -> Result<Tray> {
                 let mtm = MainThreadMarker::new().context("Install the status menu on the main thread")?;
                 let (tx, events) = mpsc::channel();
+                let delegate = if bundled() {
+                    let object = SkyhandApprovalDelegate::alloc().set_ivars(tx.clone());
+                    // SAFETY: NSObject's designated initializer takes no arguments.
+                    let delegate: Option<Retained<SkyhandApprovalDelegate>> = unsafe { msg_send![super(object), init] };
+                    let delegate = delegate.context("Cannot initialize approval delegate")?;
+                    UNUserNotificationCenter::currentNotificationCenter().setDelegate(
+                        Some(ProtocolObject::from_ref(&*delegate))
+                    );
+                    Some(delegate)
+                } else {None};
                 let object = SkyhandMenuTarget::alloc(mtm).set_ivars(tx);
                 // SAFETY: NSObject's designated initializer takes no arguments.
                 let target: Option<Retained<SkyhandMenuTarget>> = unsafe { msg_send![super(object), init] };
@@ -128,6 +238,7 @@ std::cfg_select! {
                     button,
                     summary,
                     _target: target,
+                    _approval_delegate: delegate,
                     counts: Cell::new(None),
                     events,
                 };
@@ -158,7 +269,7 @@ std::cfg_select! {
                     self.button.setTitle(&NSString::from_str(&title));
                 }
                 pub fn poll(&self) -> Option<String> {
-                    self.events.try_recv().ok().map(|cmd| cmd.name().to_owned())
+                    self.events.try_recv().ok().map(Command::name)
                 }
             }
 
@@ -171,9 +282,7 @@ std::cfg_select! {
             fn notification_status() -> Option<UNAuthorizationStatus> {
                 // Calling currentNotificationCenter from an unbundled cargo binary
                 // may raise an Objective-C exception before an error can be reported.
-                let bundle = NSBundle::mainBundle();
-                bundle.bundleIdentifier()?;
-                if !bundle.bundlePath().to_string().ends_with(".app") {
+                if !bundled() {
                     return None;
                 }
                 let (tx, rx) = mpsc::channel();
@@ -244,12 +353,30 @@ std::cfg_select! {
                 ensure!(status.success(), "Could not open System Settings");
                 Ok(())
             }
+
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+                #[test]
+                fn notification_commands_are_revision_bound() {
+                    let id = format!("{CATEGORY}:31:987");
+                    for action in ["approve", "deny"] {
+                        assert_eq!(response_command(&id, action).unwrap().name(), format!("{action}:31:987"));
+                    }
+                    assert!(response_command(&id, "open").is_none());
+                    assert!(response_command("other:31:987", "approve").is_none());
+                    assert!(response_command(&format!("{id}:77"), "approve").is_none());
+                }
+            }
         }
 
     }
     _ => {
         mod platform {
             pub struct Tray;
+            pub fn approve_notification(_: i64, _: i64, _: &str) -> anyhow::Result<()> {
+                anyhow::bail!("Open the task inbox to review approvals")
+            }
             pub fn install() -> anyhow::Result<Tray> {
                 anyhow::bail!("Tray unsupported")
             }

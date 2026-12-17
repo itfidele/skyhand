@@ -33,6 +33,7 @@ pub struct Settings {
     pub router: bool,
     pub voice: bool,
     pub spend: f64,
+    pub sort_pdfs: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -49,6 +50,7 @@ impl Default for Settings {
             router: false,
             voice: false,
             spend: 1.,
+            sort_pdfs: false,
         }
     }
 }

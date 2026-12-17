@@ -1,0 +1,446 @@
+//! The socket owns queue mutations. Only the worker executes model steps.
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use skyhand_core::{
+    Mode, Task,
+    safety::Arbiter,
+    store::{Record, Store, home},
+};
+#[cfg(windows)]
+use std::net::{TcpListener as Listener, TcpStream as Stream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Read, Write},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+mod files;
+pub mod login;
+pub const PDF_RULE: &str = "Move PDFs from Downloads to ~/Documents/PDFs";
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Request {
+    Ping,
+    Status,
+    Submit {
+        goal: String,
+        mode: Mode,
+    },
+    Review {
+        id: i64,
+        approve: bool,
+        updated: i64,
+    },
+    Stop,
+    Interrupt(String),
+    Schedule(String, String),
+    Remove(i64),
+}
+#[derive(Default, Serialize, Deserialize)]
+pub struct Status {
+    pub jobs: Vec<Record>,
+    pub schedules: Vec<(i64, String, String)>,
+    pub error: Option<String>,
+}
+#[cfg(unix)]
+fn connect() -> Result<(Stream, String)> {
+    Ok((Stream::connect(home()?.join("agent.sock"))?, String::new()))
+}
+#[cfg(windows)]
+fn connect() -> Result<(Stream, String)> {
+    let (port, key): (u16, String) =
+        serde_json::from_slice(&fs::read(home()?.join("agent.endpoint"))?)?;
+    Ok((Stream::connect(("127.0.0.1", port))?, key))
+}
+pub fn request(req: Request) -> Result<Status> {
+    let (mut stream, key) = connect()?;
+    stream.set_read_timeout(Some(Duration::from_secs(6)))?;
+    writeln!(stream, "{}", serde_json::to_string(&(key, req))?)?;
+    let reply: Status = serde_json::from_reader(stream.take(16 * 1024 * 1024))?;
+    if let Some(e) = reply.error {
+        bail!("{e}")
+    }
+    Ok(reply)
+}
+pub fn start() -> Result<()> {
+    if request(Request::Ping).is_ok() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let daemon = exe.with_file_name(format!("skyhand-daemon{}", std::env::consts::EXE_SUFFIX));
+    let binary = if exe.file_stem().is_some_and(|n| n == "skyhand") {
+        daemon
+    } else {
+        exe
+    };
+    let mut child = Command::new(binary)
+        .arg("__daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(60));
+        if request(Request::Ping).is_ok() {
+            return Ok(());
+        }
+    }
+    bail!("Background agent failed to start")
+}
+#[derive(Clone, Default)]
+struct Control {
+    active: Arc<Mutex<Option<Arbiter>>>,
+    interruption: Arc<Mutex<Option<String>>>,
+    ui: Arc<Mutex<Option<Instant>>>,
+}
+fn ui_running(ctl: &Control) -> bool {
+    ctl.ui
+        .lock()
+        .unwrap()
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+}
+fn stop(db: &Store, ctl: &Control) -> Result<()> {
+    if let Some(ref driver) = *ctl.active.lock().unwrap() {
+        driver.interrupt(true);
+    }
+    db.conn.execute("UPDATE tasks SET state='stopped',updated=unixepoch() WHERE state IN ('queued','paused','running','approved','restart')",[])?;
+    Ok(())
+}
+fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
+    match req {
+        Request::Ping => return Ok(Status::default()),
+        Request::Stop => stop(db, ctl)?,
+        Request::Submit { goal, mode } => {
+            db.enqueue(&Task {
+                goal,
+                mode,
+                ..Task::default()
+            })?;
+        }
+        Request::Interrupt(text) => {
+            ensure!(
+                !text.is_empty() && text.len() <= 2048,
+                "Invalid instruction"
+            );
+            let active = ctl.active.lock().unwrap();
+            let driver = active.as_ref().context("No active task")?;
+            *ctl.interruption.lock().unwrap() = Some(text);
+            driver.interrupt(true);
+        }
+        Request::Review {
+            id,
+            approve,
+            updated,
+        } => {
+            let next = if approve { "approved" } else { "denied" };
+            ensure!(db.conn.execute("UPDATE tasks SET state=?1,updated=unixepoch() WHERE id=?2 AND state IN ('approval','paused') AND updated>unixepoch()-86400 AND updated=?3",(next,id,updated))?==1,"This request expired or was already resolved");
+            db.log(id, next)?;
+        }
+        Request::Schedule(goal, expression) => {
+            db.schedule(&goal, &expression)?;
+        }
+        Request::Remove(id) => db.unschedule(id)?,
+        Request::Status => {
+            *ctl.ui.lock().unwrap() = Some(Instant::now());
+        }
+    }
+    Ok(Status {
+        jobs: db.list()?,
+        schedules: db.schedules()?,
+        error: None,
+    })
+}
+fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut line = String::new();
+    BufReader::new((&stream).take(32768)).read_line(&mut line)?;
+    let (key, req): (String, Request) = serde_json::from_str(&line)?;
+    ensure!(key == token, "Invalid capability");
+    let status = handle(db, ctl, req).unwrap_or_else(|e| Status {
+        error: Some(e.to_string()),
+        ..Default::default()
+    });
+    stream.write_all(&serde_json::to_vec(&status)?)?;
+    Ok(())
+}
+fn recover(db: &Store) -> Result<()> {
+    db.conn.execute(
+        "UPDATE tasks SET state='restart',updated=unixepoch() WHERE state='running'",
+        [],
+    )?;
+    Ok(())
+}
+fn expire(db: &Store) -> Result<()> {
+    for r in db.list()?.into_iter().filter(|r| r.state == "approval") {
+        let mut t = r.task;
+        t.summary = format!(
+            "Expired after 24 hours. Held {}",
+            t.held.as_ref().map_or("action", |a| a.target.as_str())
+        );
+        db.conn.execute("UPDATE tasks SET data=?1,state='expired',updated=unixepoch() WHERE id=?2 AND state='approval' AND updated<=unixepoch()-86400",(serde_json::to_string(&t)?,r.id))?;
+    }
+    Ok(())
+}
+fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
+    let id = r.id;
+    let mut session = skyhand_mcp::Session::default();
+    session.task = r.task;
+    session.settings = db.settings()?;
+    session.id = Some(id);
+    if session.task.mode == Mode::Act || skyhand_actuation::monitoring_permission() {
+        session.attach()?
+    }
+    {
+        let mut active = ctl.active.lock().unwrap();
+        if db.conn.execute(
+            "UPDATE tasks SET state='running',updated=unixepoch() WHERE id=? AND state=?",
+            (id, &r.state),
+        )? != 1
+        {
+            return Ok(());
+        }
+        *active = Some(session.driver.clone());
+    }
+    if session.settings.sort_pdfs
+        && session.task.goal.trim().eq_ignore_ascii_case(PDF_RULE)
+        && session.task.mode == Mode::Act
+    {
+        let result = files::sort(&session.driver, |step| {
+            session.task.steps.push(step.clone());
+            db.log(id, &step)?;
+            db.save(id, &session.task, "running")
+        });
+        *ctl.active.lock().unwrap() = None;
+        session.task.active = "Named rule".into();
+        session.task.summary = match result {
+            Ok(n) => format!("Moved {n} PDFs without replacing any files."),
+            Err(ref e) => e.to_string(),
+        };
+        return db.save(
+            id,
+            &session.task,
+            if session.driver.stopped() {
+                "stopped"
+            } else if result.is_ok() {
+                "done"
+            } else {
+                "failed"
+            },
+        );
+    }
+    let result = session.resume(r.state == "approved");
+    *ctl.active.lock().unwrap() = None;
+    if let Some(instruction) = ctl.interruption.lock().unwrap().take() {
+        session
+            .task
+            .goal
+            .push_str(&format!("\nUser correction: {instruction}"));
+        session.task.held = None;
+        session.task.summary.clear();
+        db.save(id, &session.task, "restart")?;
+        return Ok(());
+    }
+    if session.state == "approval" && !ui_running(ctl) {
+        notify(id, &session.task)
+    }
+    if session.state == "done"
+        && session.settings.voice
+        && let Err(e) = skyhand_inference::speak(&session.task.summary)
+    {
+        db.log(id, &format!("Audio unavailable · {e}"))?;
+    }
+    if let Err(e) = result
+        && session.state == "running"
+    {
+        return Err(e);
+    }
+    Ok(())
+}
+#[cfg(target_os = "macos")]
+fn notify(id: i64, task: &Task) {
+    use objc2_foundation::{NSBundle, NSString};
+    use objc2_user_notifications::{
+        UNMutableNotificationContent, UNNotificationRequest, UNUserNotificationCenter,
+    };
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return;
+    }
+    let body = UNMutableNotificationContent::new();
+    body.setTitle(&NSString::from_str(skyhand_core::PRODUCT));
+    body.setBody(&NSString::from_str(&format!(
+        "Approval required for task {id}. Review in Task inbox. {}",
+        task.held.as_ref().map_or("", |a| a.target.as_str())
+    )));
+    let req = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(&format!("held-{id}")),
+        &body,
+        None,
+    );
+    UNUserNotificationCenter::currentNotificationCenter()
+        .addNotificationRequest_withCompletionHandler(&req, None);
+}
+#[cfg(not(target_os = "macos"))]
+fn notify(_: i64, _: &Task) {}
+fn worker(ctl: Control) -> Result<()> {
+    let db = Store::open()?;
+    loop {
+        let prefs = db.settings()?;
+        let idle = skyhand_actuation::idle_seconds();
+        let ready = db
+            .list()?
+            .into_iter()
+            .filter(|r| match r.state.as_str() {
+                "queued" | "approved" | "restart" => true,
+                "paused" => {
+                    r.task.held.is_none()
+                        && idle
+                            >= if r.task.unattended {
+                                prefs.idle as f64
+                            } else {
+                                4.
+                            }
+                }
+                _ => false,
+            })
+            .min_by_key(|r| (r.state == "paused", r.id));
+        if let Some(mut r) = ready {
+            let id = r.id;
+            if let Err(e) = execute(&db, &ctl, r.clone()) {
+                r.task.summary = e.to_string();
+                db.save(id, &r.task, "failed")?;
+            }
+        }
+        thread::sleep(Duration::from_millis(350));
+    }
+}
+pub fn serve() -> Result<()> {
+    let root = home()?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("agent.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock).context("Agent already running")?;
+    let db = Store::open()?;
+    recover(&db)?;
+    #[cfg(unix)]
+    let (listener, secret) = {
+        let path = root.join("agent.sock");
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        (Listener::bind(path)?, String::new())
+    };
+    #[cfg(windows)]
+    let (listener, secret) = {
+        let listener = Listener::bind(("127.0.0.1", 0))?;
+        let token = skyhand_mcp::protocol::token();
+        fs::write(
+            root.join("agent.endpoint"),
+            serde_json::to_vec(&(listener.local_addr()?.port(), &token))?,
+        )?;
+        (listener, token)
+    };
+    let ctl = Control::default();
+    let child = ctl.clone();
+    let work = thread::spawn(move || worker(child));
+    let watchdog = ctl.clone();
+    thread::spawn(move || {
+        let Ok(db) = Store::open() else { return };
+        let mut last = Instant::now() - Duration::from_secs(5);
+        loop {
+            if work.is_finished() {
+                std::process::exit(1)
+            }
+            if watchdog
+                .active
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|a| a.stopped())
+                && watchdog.interruption.lock().unwrap().is_none()
+            {
+                let _ = stop(&db, &watchdog);
+            }
+            if last.elapsed() > Duration::from_secs(3) {
+                let app = skyhand_perception::frontmost()
+                    .map(|(_, name)| name)
+                    .unwrap_or_default();
+                let _ = db.tick(&app);
+                let _ = expire(&db);
+                last = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    });
+    for stream in listener.incoming() {
+        incoming(stream?, &secret, &db, &ctl).ok();
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recover_expire_and_reject_replay() {
+        let db = Store::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let ctl = Control::default();
+        let t = Task {
+            goal: "task".into(),
+            steps: vec!["step 1".into()],
+            ..Default::default()
+        };
+        let id = db.enqueue(&t).unwrap();
+        db.save(id, &t, "running").unwrap();
+        recover(&db).unwrap();
+        let r = db.get(id).unwrap();
+        assert_eq!(r.state, "restart");
+        assert_eq!(r.task.steps, t.steps);
+        db.save(id, &t, "approval").unwrap();
+        db.conn.execute("UPDATE tasks SET updated=0", []).unwrap();
+        expire(&db).unwrap();
+        assert_eq!(db.get(id).unwrap().state, "expired");
+        assert!(
+            handle(
+                &db,
+                &ctl,
+                Request::Review {
+                    id,
+                    approve: true,
+                    updated: db.get(id).unwrap().updated
+                }
+            )
+            .is_err()
+        );
+        db.save(id, &t, "approval").unwrap();
+        handle(
+            &db,
+            &ctl,
+            Request::Review {
+                id,
+                approve: true,
+                updated: db.get(id).unwrap().updated,
+            },
+        )
+        .unwrap();
+        assert!(
+            handle(
+                &db,
+                &ctl,
+                Request::Review {
+                    id,
+                    approve: true,
+                    updated: db.get(id).unwrap().updated
+                }
+            )
+            .is_err()
+        );
+    }
+}

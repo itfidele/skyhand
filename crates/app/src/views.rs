@@ -161,6 +161,7 @@ impl Panel {
         for (i, (p, ic, name)) in [
             (Page::Tasks, "new", "New task"),
             (Page::Inbox, "inbox", "Task inbox"),
+            (Page::Schedules, "clock", "Schedules"),
             (Page::Brains, "brain", "Brains"),
             (Page::Permissions, "shield", "Permissions"),
             (Page::Settings, "settings", "Settings"),
@@ -329,7 +330,16 @@ impl Panel {
                     .child(txt("No compatible model detected"))
                     .child(label(
                         "Start a local vision server or connect an account and check again.",
-                    )),
+                    ))
+                    .when(!self.prefs.local_only, |d| {
+                        d.child(button(
+                            cx,
+                            "model",
+                            "Download local model · 563 MB",
+                            false,
+                            Cmd::Builtin,
+                        ))
+                    }),
             )
         }
         for (i, brain) in self.scan.brains.iter().enumerate() {
@@ -379,15 +389,21 @@ impl Panel {
         }
         if !self.prefs.local_only {
             ui=ui.child(label("Allow screen shares your task, visible controls and marked screenshots with that provider.").my_2())
- .child(row().child(button(cx,"api","OpenAI",self.api=="openai",Cmd::Api("openai".into()))).child(input(&self.key)).child(button(cx,"save","Save key",false,Cmd::SaveKey)));
+ .child(row().gap_1().children([("anthropic","Anthropic"),("openai","OpenAI"),("gemini","Gemini"),("openrouter","OpenRouter")].into_iter().map(|(id,name)|button(cx,id,name,self.api==id,Cmd::Api(id.into()))))).child(row().child(input(&self.key)).child(button(cx,"save","Save key",false,Cmd::SaveKey)));
         }
-        ui.child(row().mt_5().justify_end().child(button(
-            cx,
-            "finish",
-            "New task  →",
-            true,
-            Cmd::Finish,
-        )))
+        ui.child(
+            row()
+                .mt_5()
+                .justify_between()
+                .child(button(
+                    cx,
+                    "login",
+                    format!("Start at login   {}", on(self.prefs.login)),
+                    false,
+                    Cmd::Login,
+                ))
+                .child(button(cx, "finish", "New task  →", true, Cmd::Finish)),
+        )
     }
     fn tasks(&self, cx: &mut Context<Self>) -> Div {
         let point = self.mode == Mode::Point;
@@ -486,12 +502,92 @@ impl Panel {
         }
         ui
     }
+    fn schedules(&self, cx: &mut Context<Self>) -> Div {
+        let mut ui=col().child(heading("Schedules","Run ACT tasks in the background, even with this window closed."))
+ .child(card().child(txt("Task")).child(self.task.clone()).child(txt("When")).child(self.cron.clone())
+ .child(label("Weekdays at 8 AM by default. Enter a five-field cron expression, time:08:00, app:Finder or folder:~/Downloads."))
+ .child(row().justify_end().child(button(cx,"schedule","Add schedule",true,Cmd::Schedule))));
+        ui = ui
+            .child(
+                line()
+                    .child(desc(
+                        "Preapprove PDF sorting",
+                        "Only move PDFs from Downloads to Documents/PDFs. Never overwrite files.",
+                    ))
+                    .child(button(
+                        cx,
+                        "sort",
+                        on(self.prefs.sort_pdfs),
+                        self.prefs.sort_pdfs,
+                        Cmd::Sort,
+                    )),
+            )
+            .child(button(
+                cx,
+                "fillpdf",
+                "Use PDF sorting task",
+                false,
+                Cmd::Example(skyhand_daemon::PDF_RULE),
+            ));
+        for (i, (id, goal, expr)) in self.schedules.iter().enumerate() {
+            ui = ui.child(line().child(desc(goal.clone(), expr.clone())).child(button(
+                cx,
+                ("remove", i),
+                "Remove",
+                false,
+                Cmd::Remove(*id),
+            )))
+        }
+        ui
+    }
     fn settings(&self, cx: &mut Context<Self>) -> Div {
         col()
             .child(heading(
                 "Settings",
                 "Adjust guidance, voice and background activity.",
             ))
+            .child(
+                line()
+                    .child(desc(
+                        "Start at login",
+                        "Keep the task agent running after sign-in.",
+                    ))
+                    .child(button(
+                        cx,
+                        "login",
+                        on(self.prefs.login),
+                        self.prefs.login,
+                        Cmd::Login,
+                    )),
+            )
+            .child(
+                line()
+                    .child(desc(
+                        "Local grounding",
+                        "Ask a local model to resolve direct-mode clicks.",
+                    ))
+                    .child(button(
+                        cx,
+                        "router",
+                        on(self.prefs.router),
+                        self.prefs.router,
+                        Cmd::Router,
+                    )),
+            )
+            .child(
+                line()
+                    .child(desc(
+                        "API budget",
+                        "Stop after reaching the estimated spend per task.",
+                    ))
+                    .child(button(
+                        cx,
+                        "spend",
+                        format!("${:.2}", self.prefs.spend),
+                        false,
+                        Cmd::Spend,
+                    )),
+            )
             .child(
                 line()
                     .child(desc("Cursor speed", "Speed of the ghost cursor animation."))
@@ -648,6 +744,7 @@ impl Render for Panel {
             Page::Tasks => self.tasks(cx),
             Page::Settings => self.settings(cx),
             Page::Inbox => self.inbox(cx),
+            Page::Schedules => self.schedules(cx),
         };
         row()
             .gap_0()
@@ -717,10 +814,19 @@ impl Render for Pill {
             .first()
             .map(Choice::label)
             .unwrap_or_else(|| "No brain".into());
+        let active = s.jobs.iter().find(|r| r.state == "running");
+        let name = active
+            .filter(|r| !r.task.active.is_empty())
+            .map(|r| format!("{}  ·  Step {}", r.task.active, r.task.steps.len() + 1))
+            .unwrap_or(name);
         let status = if s.mic.is_some() {
             "Listening…"
+        } else if s.pending {
+            "Switch to your app"
         } else if s.busy {
-            "Working"
+            active
+                .and_then(|r| r.task.events.last().map(String::as_str))
+                .unwrap_or("Working")
         } else {
             "Ready"
         };
@@ -750,7 +856,7 @@ impl Render for Pill {
                     .overflow_hidden()
                     .cursor_pointer()
                     .on_click(click(Cmd::Open))
-                    .child(txt(status))
+                    .child(txt(status.to_owned()).truncate())
                     .child(label(name).truncate()),
             )
             .child(control("voice", "Voice", s.mic.is_some()).on_click(click(Cmd::Mic)))

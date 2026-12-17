@@ -13,3 +13,4 @@ skyhand-core.workspace = true
 ureq = { version = "2.12", features = ["json", "tls"] }
 zeroize = "1"
 tempfile = "3"
+skyhand-inference = { path = "../inference" }

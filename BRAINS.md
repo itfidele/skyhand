@@ -27,3 +27,19 @@ The following options were cross-checked against upstream references and the ins
 Both commands receive the task through stdin and the common guard in a higher-priority instruction. The ephemeral endpoint is task-scoped. The adapter polls for incoming requests and cancellation every 10 ms while waiting. A host is killed on a polling error. The CLI chooses its default model, which may change between invocations. The picker reports plan usage, with no per-token invoice estimate. Older CLI releases may reject these options. No host invocation saves a resumable CLI session. Vendor-side retention and system-level logging are separate from application storage.
 
 The mock tests use temporary executable fixtures for both hosts on Unix. They check command flags, isolation, cancellation, sign-in failure and final result parsing. No live subscription was exercised.
+
+## Additional direct providers
+
+The default API key order is `anthropic`, `openai`, `gemini`, `openrouter`. Keys use the same OS store and per-provider consent as the Responses adapter. These defaults were checked against official references on 2026-12-17. Estimated USD costs use the published standard input and output rates per million tokens, rounded only for display. The runtime receives actual usage after a response. A final request or a charge with no response can exceed a configured budget.
+
+| ID | Model | Interface | Input / output USD |
+|---|---|---|---|
+| anthropic | [claude-sonnet-4-6](https://platform.claude.com/docs/en/models/overview) | [Messages and computer tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) | 3 / 15 |
+| gemini | [gemini-3.1-flash-lite](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.1-flash-lite) | [generateContent](https://ai.google.dev/api/generate-content) with JSON output and inline images | 0.25 / 1.50 |
+| openrouter | [openai/gpt-5.4-mini](https://openrouter.ai/openai/gpt-5.4-mini) | [Chat Completions](https://openrouter.ai/docs/api-reference/overview) with a fixed model ID | 0.75 / 4.50 |
+
+The Anthropic adapter exposes `computer_20251124` with the `computer-use-2025-11-24` beta header on image turns. For a click or movement proposal, image coordinates must resolve to a single non-protected observation element. The adapter translates it into a click or point using that element's ID. It also translates screenshot, typing and key requests. Unsupported commands, multiple proposals and ambiguous targets trigger schema retries. The general JSON action path remains available. Each turn starts from the latest observation and task checkpoint. No adapter has an input driver.
+
+Gemini includes thinking tokens in output costs. OpenRouter routes to an upstream provider, which also processes the selected window. All three adapters have local HTTP fixture tests for authentication headers, multimodal request shapes, action parsing and cost. No live API key or provider latency was tested.
+
+The built-in provider is registered after local servers when its model runtime reports ready. It requests no API key and has no remote fallback of its own.

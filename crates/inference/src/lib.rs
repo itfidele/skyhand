@@ -17,6 +17,7 @@ use std::{
 };
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 mod tts;
+pub mod builtin;
 pub use tts::speak;
 const SHA: &str = "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f";
 fn model() -> Result<PathBuf> {

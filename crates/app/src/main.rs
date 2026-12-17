@@ -14,7 +14,8 @@ use skyhand_core::{
     Mode, PRODUCT, Task as Job,
     store::{Record, Settings, Store},
 };
-use skyhand_mcp::{Session, ordered};
+use skyhand_daemon::{Request, Status, request};
+use skyhand_mcp::ordered;
 use std::{
     borrow::Cow,
     sync::{
@@ -32,6 +33,7 @@ enum Page {
     Tasks,
     Settings,
     Inbox,
+    Schedules,
 }
 #[derive(Clone)]
 struct Choice {
@@ -102,6 +104,13 @@ struct Panel {
     main: AnyWindowHandle,
     pill: bool,
     api: String,
+    cron: Entity<Field>,
+    schedules: Vec<(i64, String, String)>,
+    pending: bool,
+    online: bool,
+    notified: std::collections::HashSet<(i64, i64)>,
+    tracking: Option<i64>,
+    persist_seq: Arc<std::sync::atomic::AtomicU64>,
 }
 #[derive(Clone)]
 enum Cmd {
@@ -127,6 +136,13 @@ enum Cmd {
     Compact,
     Review(i64, bool),
     Open,
+    Login,
+    Schedule,
+    Remove(i64),
+    Builtin,
+    Router,
+    Spend,
+    Sort,
 }
 impl Panel {
     fn init(main: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
@@ -152,6 +168,13 @@ impl Panel {
             tray: None,
             pill: false,
             api: "openai".into(),
+            cron: cx.new(|cx| Field::new("0 8 * * 1-5", false, cx)),
+            schedules: vec![],
+            pending: false,
+            online: false,
+            notified: Default::default(),
+            tracking: None,
+            persist_seq: Default::default(),
         };
         if cx.is_test() {
             panel.checking = false;
@@ -190,7 +213,27 @@ impl Panel {
                                 "quit" => cx.quit(),
                                 "open" => s.open(cx),
                                 "stop" => s.stop(cx),
-                                _ => {}
+                                _ => {
+                                    let parts: Vec<_> = action.split(':').collect();
+                                    if let [choice, id, stamp] = parts.as_slice()
+                                        && let (Ok(id), Ok(updated)) =
+                                            (id.parse::<i64>(), stamp.parse::<i64>())
+                                        && s.jobs.iter().any(|r| {
+                                            r.id == id
+                                                && r.updated == updated
+                                                && r.state == "approval"
+                                        })
+                                    {
+                                        s.send(
+                                            Request::Review {
+                                                id,
+                                                updated,
+                                                approve: *choice == "approve",
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                }
                             }
                         }
                     })
@@ -201,7 +244,81 @@ impl Panel {
             }
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let status = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if let Ok(r) = request(Request::Status) {
+                            return Ok(r);
+                        }
+                        skyhand_daemon::start()?;
+                        request(Request::Status)
+                    })
+                    .await;
+                if this
+                    .update(cx, |s, cx| match status {
+                        Ok(reply) => {
+                            s.online = true;
+                            s.sync(reply, cx)
+                        }
+                        Err(e) => {
+                            s.online = false;
+                            s.status = e.to_string();
+                            cx.notify()
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+            }
+        })
+        .detach();
         panel
+    }
+    fn sync(&mut self, status: Status, cx: &mut Context<Self>) {
+        for r in &status.jobs {
+            if r.state == "approval"
+                && let Some(held) = &r.task.held
+                && self.notified.insert((r.id, r.updated))
+            {
+                let id = r.id;
+                let stamp = r.updated;
+                let detail = format!("{:?} · {}", held.action, held.target);
+                self.work(
+                    cx,
+                    move || native::approve_notification(id, stamp, &detail),
+                    |_, _, _| {},
+                );
+            }
+        }
+        let running = status.jobs.iter().any(|r| r.state == "running");
+        let done = self.tracking.is_some_and(|id| {
+            status.jobs.iter().any(|r| {
+                r.id == id
+                    && !matches!(
+                        r.state.as_str(),
+                        "running" | "queued" | "approved" | "restart"
+                    )
+            })
+        });
+        self.busy = running || self.pending;
+        if done {
+            self.tracking = None;
+            self.page = Page::Inbox;
+            self.status.clear();
+            self.open(cx);
+        }
+        self.jobs = status.jobs;
+        self.schedules = status.schedules;
+        cx.notify()
+    }
+    fn send(&self, req: Request, cx: &mut Context<Self>) {
+        self.work(cx, move || request(req), |s, res, cx| s.sync(res, cx));
     }
     fn work<T: Send + Sync + 'static>(
         &self,
@@ -242,9 +359,20 @@ impl Panel {
     }
     fn persist(&self, cx: &mut Context<Self>) {
         let prefs = self.prefs.clone();
+        let revision = self.persist_seq.clone();
+        let seq = revision.fetch_add(1, Ordering::SeqCst) + 1;
         self.work(
             cx,
-            move || Store::open()?.save_settings(&prefs),
+            move || {
+                let db = Store::open()?;
+                let tx = db.conn.unchecked_transaction()?;
+                tx.execute("UPDATE settings SET id=id", [])?;
+                if revision.load(Ordering::SeqCst) == seq {
+                    db.save_settings(&prefs)?;
+                }
+                tx.commit()?;
+                Ok(())
+            },
             |_, _, _| {},
         );
     }
@@ -292,16 +420,8 @@ impl Panel {
         }
         self.cancelled.store(true, Ordering::SeqCst);
         self.status = "Stop requested".into();
-        self.work(
-            cx,
-            || {
-                if let Ok(control) = skyhand_mcp::monitor() {
-                    control.interrupt(true);
-                }
-                Ok(())
-            },
-            |_, _, _| {},
-        );
+        self.pending = false;
+        self.send(Request::Stop, cx);
         cx.notify()
     }
     fn launch(&mut self, job: Job, id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
@@ -330,53 +450,55 @@ impl Panel {
             }
             _ => {}
         }
+        if !self.online {
+            self.status = "Background agent is connecting. Try again shortly.".into();
+            return;
+        }
+        let updated = self
+            .jobs
+            .iter()
+            .find(|j| Some(j.id) == id)
+            .map_or(0, |j| j.updated);
+        self.pending = true;
         self.busy = true;
         self.cancelled = Default::default();
         let cancelled = self.cancelled.clone();
         self.status = "Switch to your target window…".into();
         self.compact(window, cx);
-        let prefs = self.prefs.clone();
         let work = cx
             .background_executor()
             .scheduler_executor()
             .spawn_dedicated(move |ex| async move {
                 ex.timer(Duration::from_secs(3)).await;
-                let db = Store::open()?;
                 anyhow::ensure!(!cancelled.load(Ordering::SeqCst), "Stopped");
-                let task_id = match id {
-                    Some(id) => id,
-                    None => db.enqueue(&job)?,
-                };
-                let mut session = Session::default();
-                session.task = job;
-                session.settings = prefs;
-                session.id = Some(task_id);
-                db.save(task_id, &session.task, "running")?;
-                let result = session.resume(id.is_some());
-                if let Err(e) = result
-                    && session.state == "running"
-                {
-                    session.task.summary = e.to_string();
-                    db.save(task_id, &session.task, "failed")?;
-                }
-                if session.settings.voice && session.state == "done" {
-                    skyhand_inference::speak(&session.task.summary)?;
-                }
-                db.list()
+                request(match id {
+                    Some(id) => Request::Review {
+                        id,
+                        approve: true,
+                        updated,
+                    },
+                    None => Request::Submit {
+                        goal: job.goal,
+                        mode: job.mode,
+                    },
+                })
             });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |s, cx| {
+                s.pending = false;
                 s.busy = false;
                 match result {
-                    Ok(jobs) => {
-                        s.jobs = jobs;
+                    Ok(res) => {
+                        s.tracking = id.or_else(|| res.jobs.iter().map(|r| r.id).max());
                         s.status.clear();
-                        s.page = Page::Inbox;
+                        s.sync(res, cx);
                     }
-                    Err(e) => s.status = e.to_string(),
+                    Err(e) => {
+                        s.status = e.to_string();
+                        s.open(cx);
+                    }
                 }
-                s.open(cx);
             });
         })
         .detach();
@@ -432,6 +554,9 @@ impl Panel {
                             s.mic = None;
                             match result {
                                 Ok(t) => {
+                                    if s.busy {
+                                        s.send(Request::Interrupt(t.clone()), cx);
+                                    }
                                     s.page = Page::Tasks;
                                     s.task.update(cx, |f, cx| f.set(t, cx));
                                     s.status = "Review your voice task, then press Enter.".into();
@@ -534,15 +659,66 @@ impl Panel {
                     self.launch(r.task.clone(), Some(id), window, cx)
                 }
             }
-            Cmd::Review(id, false) => self.work(
-                cx,
-                move || {
-                    let db = Store::open()?;
-                    db.save(id, &db.get(id)?.task, "denied")?;
-                    db.list()
+            Cmd::Review(id, false) => self.send(
+                Request::Review {
+                    id,
+                    approve: false,
+                    updated: self
+                        .jobs
+                        .iter()
+                        .find(|j| j.id == id)
+                        .map_or(0, |j| j.updated),
                 },
-                |s, jobs, _| s.jobs = jobs,
+                cx,
             ),
+            Cmd::Schedule => {
+                let goal = self.task.read(cx).value();
+                let mut rule = self.cron.read(cx).value();
+                if rule.trim().is_empty() {
+                    rule = "0 8 * * 1-5".into();
+                }
+                self.send(Request::Schedule(goal, rule), cx);
+            }
+            Cmd::Remove(id) => self.send(Request::Remove(id), cx),
+            Cmd::Login => {
+                let enabled = !self.prefs.login;
+                self.work(
+                    cx,
+                    move || skyhand_daemon::login::install(enabled),
+                    move |s, _, cx| {
+                        s.prefs.login = enabled;
+                        s.persist(cx);
+                    },
+                );
+            }
+            Cmd::Router => {
+                self.prefs.router = !self.prefs.router;
+                self.persist(cx);
+            }
+            Cmd::Sort => {
+                self.prefs.sort_pdfs = !self.prefs.sort_pdfs;
+                self.persist(cx);
+            }
+            Cmd::Spend => {
+                self.prefs.spend = match self.prefs.spend {
+                    1. => 2.,
+                    2. => 5.,
+                    5. => 0.25,
+                    _ => 1.,
+                };
+                self.persist(cx);
+            }
+            Cmd::Builtin => {
+                if self.prefs.local_only {
+                    self.status = "Downloads are disabled in local-only mode.".into();
+                } else {
+                    self.status = "Preparing local model…".into();
+                    self.work(cx, skyhand_inference::builtin::download, |s, _, cx| {
+                        s.status = "Local model downloaded.".into();
+                        s.refresh(cx);
+                    });
+                }
+            }
         }
         cx.notify()
     }
@@ -567,6 +743,9 @@ impl AssetSource for Art {
 fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("__overlay") {
         return skyhand_overlay::serve();
+    }
+    if std::env::args().nth(1).as_deref() == Some("__daemon") {
+        return skyhand_daemon::serve();
     }
     gpui_platform::application().with_assets(Art).run(|cx| {
         field::bind(cx);

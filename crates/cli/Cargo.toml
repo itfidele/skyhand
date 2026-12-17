@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+skyhand-daemon = {path="../daemon"}
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -13,6 +14,7 @@ skyhand-mcp.workspace = true
 skyhand-brains.workspace = true
 skyhand-overlay.workspace = true
 skyhand-perception.workspace = true
+skyhand-actuation.workspace=true
 
 [[bin]]
 name = "skyhand"

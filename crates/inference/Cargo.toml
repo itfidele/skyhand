@@ -12,3 +12,8 @@ whisper-rs = "0.16"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 sha2 = "0.10"
 libloading="0.8"
+serde_json.workspace = true
+png = "0.17"
+flate2 = "1"
+tar = {version = "0.4", default-features = false}
+tempfile = "3"

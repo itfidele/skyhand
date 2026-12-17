@@ -1,12 +1,15 @@
 //! Brain selection and transport. Model output always goes back through the core
 //! for schema validation and authorization. No adapter can issue desktop input.
+mod cloud;
 mod host;
 mod local;
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use cloud::Api;
 use serde_json::{Value, json};
 use skyhand_core::{GUARD, Observation};
+use skyhand_inference::builtin;
 use std::{io::Read, time::Duration};
 use zeroize::Zeroizing;
 
@@ -34,13 +37,18 @@ enum Transport {
     Host(host::Cli),
     Local(u16),
     OpenAi,
+    Api(Api),
+    Builtin,
 }
 
 const SERVICE: &str = "com.nexttek.skyhand.api";
 const OPENAI_MODEL: &str = "gpt-5.4-mini";
 
 fn credential(id: &str) -> Result<keyring::Entry> {
-    ensure!(id == "openai", "unknown API provider");
+    ensure!(
+        matches!(id, "openai" | "anthropic" | "gemini" | "openrouter"),
+        "unknown API provider"
+    );
     ensure!(
         cfg!(any(windows, target_os = "macos")),
         "OS credential store unavailable"
@@ -78,16 +86,35 @@ pub fn discover(local_only: bool) -> Vec<Provider> {
     } else {
         host::discover()
     };
-    if !local_only && api_key("openai").is_ok() {
+    if !local_only {
+        providers.extend(cloud_providers(|id| api_key(id).is_ok()));
+    }
+    providers.extend(local::discover());
+    if builtin::ready() {
         providers.push(Provider {
+            id: "builtin".into(),
+            model: "SmolVLM-500M-Instruct".into(),
+            local: true,
+            transport: Transport::Builtin,
+        });
+    }
+    providers
+}
+
+fn cloud_providers(has_key: impl Fn(&str) -> bool) -> impl Iterator<Item = Provider> {
+    [
+        Api::Anthropic.provider(),
+        Provider {
             id: "openai".into(),
             model: OPENAI_MODEL.into(),
             local: false,
             transport: Transport::OpenAi,
-        });
-    }
-    providers.extend(local::discover());
-    providers
+        },
+        Api::Gemini.provider(),
+        Api::OpenRouter.provider(),
+    ]
+    .into_iter()
+    .filter(move |provider| has_key(&provider.id))
 }
 
 fn http(timeout: Duration) -> ureq::Agent {
@@ -122,6 +149,17 @@ impl Brain for Provider {
         let client = http(Duration::from_secs(75));
         match self.transport {
             Transport::Host(_) => bail!("agent-host brain requires an MCP session"),
+            Transport::Builtin => Ok(Reply {
+                text: builtin::infer(prompt, obs)?,
+                tokens: 0,
+                cost_usd: 0.,
+            }),
+            Transport::Api(api) => api.send(
+                client.post(&api.endpoint()),
+                &api_key(&api.provider().id)?,
+                prompt,
+                obs,
+            ),
             Transport::Local(port) => self.direct(
                 &client,
                 &format!("http://127.0.0.1:{port}/v1/chat/completions"),
@@ -160,7 +198,9 @@ impl Provider {
             request = request.set("Authorization", &format!("Bearer {secret}"));
         }
         let body = match self.transport {
-            Transport::Host(_) => bail!("agent-host brain requires an MCP session"),
+            Transport::Host(_) | Transport::Builtin | Transport::Api(_) => {
+                bail!("wrong brain transport")
+            }
             Transport::OpenAi => {
                 let mut content = vec![json!({"type":"input_text","text":user})];
                 if let Some(data) = image {
@@ -181,7 +221,9 @@ impl Provider {
         };
         let data = response(request.send_json(body))?;
         let (text, input, output, price) = match self.transport {
-            Transport::Host(_) => bail!("agent-host brain requires an MCP session"),
+            Transport::Host(_) | Transport::Builtin | Transport::Api(_) => {
+                bail!("wrong brain transport")
+            }
             Transport::OpenAi => {
                 ensure!(data["status"] == "completed", "API response incomplete");
                 let text = data["output"]

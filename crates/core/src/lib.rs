@@ -1,4 +1,5 @@
 pub mod safety;
+pub mod schedule;
 pub mod store;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
