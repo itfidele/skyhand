@@ -1,0 +1,720 @@
+{
+"af": {
+"up": [
+"Rollees op",
+"Blaai op"
+],
+"down": [
+"Rollees af",
+"Blaai af"
+],
+"calculator": "Maak die sakrekenaar oop",
+"browser": "Maak die blaaier oop"
+},
+"am": {
+"up": "ወደ ላይ ሸብልል",
+"down": "ወደ ታች ሸብልል",
+"calculator": "ካልኩሌተር ክፈት",
+"browser": "አሳሹን ክፈት"
+},
+"ar": {
+"up": [
+"مرر للأعلى",
+"مرر لأعلى",
+"مرر إلى الأعلى",
+"اصعد للأعلى"
+],
+"down": [
+"مرر للأسفل",
+"مرر لأسفل",
+"مرر إلى الأسفل",
+"انزل للأسفل"
+],
+"calculator": [
+"افتح الآلة الحاسبة",
+"افتح الحاسبة",
+"افتح الالة الحاسبة",
+"إفتح الآلة الحاسبة",
+"إفتح الحاسبة"
+],
+"browser": "افتح المتصفح"
+},
+"az": {
+"up": "Yuxarı sürüşdür",
+"down": "Aşağı sürüşdür",
+"calculator": "Kalkulyatoru aç",
+"browser": "Brauzeri aç"
+},
+"bg": {
+"up": "Превърти нагоре",
+"down": "Превърти надолу",
+"calculator": "Отвори калкулатора",
+"browser": "Отвори браузъра"
+},
+"bn": {
+"up": [
+"উপরে স্ক্রল করো",
+"উপরে স্ক্রল করুন"
+],
+"down": [
+"নিচে স্ক্রল করো",
+"নিচে স্ক্রল করুন"
+],
+"calculator": [
+"ক্যালকুলেটর খোলো",
+"ক্যালকুলেটর খুলুন"
+],
+"browser": [
+"ব্রাউজার খোলো",
+"ব্রাউজার খুলুন"
+]
+},
+"ca": {
+"up": "Desplaça’t cap amunt",
+"down": "Desplaça’t cap avall",
+"calculator": "Obre la calculadora",
+"browser": "Obre el navegador"
+},
+"cs": {
+"up": [
+"Přejdi nahoru",
+"Posuň stránku nahoru"
+],
+"down": [
+"Přejdi dolů",
+"Posuň stránku dolů"
+],
+"calculator": "Otevři kalkulačku",
+"browser": "Otevři prohlížeč"
+},
+"da": {
+"up": "Rul op",
+"down": "Rul ned",
+"calculator": "Åbn lommeregneren",
+"browser": "Åbn browseren"
+},
+"de": {
+"up": [
+"Scrolle nach oben",
+"Scroll nach oben",
+"Nach oben scrollen"
+],
+"down": [
+"Scrolle nach unten",
+"Scroll nach unten",
+"Nach unten scrollen"
+],
+"calculator": [
+"Öffne den Taschenrechner",
+"Rechner öffnen"
+],
+"browser": [
+"Öffne den Browser",
+"Browser öffnen"
+]
+},
+"el": {
+"up": [
+"Κάνε κύλιση προς τα πάνω",
+"Κύλιση προς τα πάνω"
+],
+"down": [
+"Κάνε κύλιση προς τα κάτω",
+"Κύλιση προς τα κάτω"
+],
+"calculator": "Άνοιξε την αριθμομηχανή",
+"browser": "Άνοιξε το πρόγραμμα περιήγησης"
+},
+"en": {
+"up": "Scroll up",
+"down": "Scroll down",
+"calculator": "Open calculator",
+"browser": "Open browser"
+},
+"es": {
+"up": [
+"Desplázate hacia arriba",
+"Desplázate arriba",
+"Desplaza hacia arriba",
+"Sube la página"
+],
+"down": [
+"Desplázate hacia abajo",
+"Desplázate abajo",
+"Desplaza hacia abajo",
+"Baja la página"
+],
+"calculator": "Abre la calculadora",
+"browser": "Abre el navegador"
+},
+"et": {
+"up": "Keri üles",
+"down": "Keri alla",
+"calculator": "Ava kalkulaator",
+"browser": "Ava brauser"
+},
+"fa": {
+"up": [
+"به بالا برو",
+"به بالا پیمایش کن",
+"به بالا اسکرول کن"
+],
+"down": [
+"به پایین برو",
+"به پایین پیمایش کن",
+"به پایین اسکرول کن"
+],
+"calculator": [
+"ماشین حساب را باز کن",
+"ماشین‌حساب را باز کن"
+],
+"browser": "مرورگر را باز کن"
+},
+"fi": {
+"up": "Vieritä ylös",
+"down": "Vieritä alas",
+"calculator": "Avaa laskin",
+"browser": "Avaa selain"
+},
+"fil": {
+"up": "Mag-scroll pataas",
+"down": "Mag-scroll pababa",
+"calculator": "Buksan ang calculator",
+"browser": "Buksan ang browser"
+},
+"fr": {
+"up": [
+"Défile vers le haut",
+"Fais défiler vers le haut",
+"Faites défiler vers le haut"
+],
+"down": [
+"Défile vers le bas",
+"Fais défiler vers le bas",
+"Faites défiler vers le bas"
+],
+"calculator": "Ouvre la calculatrice",
+"browser": "Ouvre le navigateur"
+},
+"gu": {
+"up": "ઉપર સ્ક્રોલ કરો",
+"down": "નીચે સ્ક્રોલ કરો",
+"calculator": "કેલ્ક્યુલેટર ખોલો",
+"browser": "બ્રાઉઝર ખોલો"
+},
+"ha": {
+"up": "Gungura sama",
+"down": [
+"Gungura ƙasa",
+"Gungura kasa"
+],
+"calculator": [
+"Buɗe kalkuleta",
+"Bude kalkuleta"
+],
+"browser": "Buɗe burauza"
+},
+"he": {
+"up": "גלול למעלה",
+"down": "גלול למטה",
+"calculator": "פתח את המחשבון",
+"browser": "פתח את הדפדפן"
+},
+"hi": {
+"up": [
+"ऊपर स्क्रॉल करो",
+"ऊपर स्क्रॉल करें",
+"ऊपर स्क्रोल करो"
+],
+"down": [
+"नीचे स्क्रॉल करो",
+"नीचे स्क्रॉल करें",
+"नीचे स्क्रोल करो"
+],
+"calculator": [
+"कैलकुलेटर खोलो",
+"कैलकुलेटर खोलें",
+"कैलकुलेटर खोल दो"
+],
+"browser": [
+"ब्राउज़र खोलो",
+"ब्राउजर खोलो",
+"ब्राउज़र खोलें"
+]
+},
+"hr": {
+"up": "Pomakni se gore",
+"down": "Pomakni se dolje",
+"calculator": "Otvori kalkulator",
+"browser": "Otvori preglednik"
+},
+"hu": {
+"up": [
+"Görgess felfelé",
+"Görgess fel"
+],
+"down": [
+"Görgess lefelé",
+"Görgess le"
+],
+"calculator": "Nyisd meg a számológépet",
+"browser": "Nyisd meg a böngészőt"
+},
+"id": {
+"up": [
+"Gulir ke atas",
+"Gulir naik"
+],
+"down": [
+"Gulir ke bawah",
+"Gulir turun"
+],
+"calculator": "Buka kalkulator",
+"browser": [
+"Buka peramban",
+"Buka browser"
+]
+},
+"ig": {
+"up": "Pịgharịa gaa n’elu",
+"down": "Pịgharịa gaa na ala",
+"calculator": "Mepee kalkuleto",
+"browser": "Mepee ihe nchọgharị"
+},
+"it": {
+"up": [
+"Scorri in alto",
+"Scorri verso l’alto",
+"Scorri su"
+],
+"down": [
+"Scorri in basso",
+"Scorri verso il basso",
+"Scorri giù"
+],
+"calculator": "Apri la calcolatrice",
+"browser": "Apri il browser"
+},
+"ja": {
+"up": [
+"上にスクロール",
+"上にスクロールして",
+"上へスクロールして"
+],
+"down": [
+"下にスクロール",
+"下にスクロールして",
+"下へスクロールして"
+],
+"calculator": [
+"電卓を開いて",
+"電卓を開く",
+"電卓を開いてください"
+],
+"browser": [
+"ブラウザを開いて",
+"ブラウザーを開いて"
+]
+},
+"kk": {
+"up": "Жоғары айналдыр",
+"down": "Төмен айналдыр",
+"calculator": "Калькуляторды аш",
+"browser": "Браузерді аш"
+},
+"kn": {
+"up": "ಮೇಲೆ ಸ್ಕ್ರಾಲ್ ಮಾಡಿ",
+"down": "ಕೆಳಗೆ ಸ್ಕ್ರಾಲ್ ಮಾಡಿ",
+"calculator": "ಕ್ಯಾಲ್ಕುಲೇಟರ್ ತೆರೆಯಿರಿ",
+"browser": "ಬ್ರೌಸರ್ ತೆರೆಯಿರಿ"
+},
+"ko": {
+"up": [
+"위로 스크롤",
+"위로 스크롤해 줘",
+"위로 스크롤해줘"
+],
+"down": [
+"아래로 스크롤",
+"아래로 스크롤해 줘",
+"아래로 스크롤해줘"
+],
+"calculator": [
+"계산기 열어 줘",
+"계산기 열어줘",
+"계산기를 열어줘"
+],
+"browser": [
+"브라우저 열어 줘",
+"브라우저 열어줘"
+]
+},
+"lt": {
+"up": "Slink aukštyn",
+"down": "Slink žemyn",
+"calculator": "Atidaryk skaičiuotuvą",
+"browser": "Atidaryk naršyklę"
+},
+"lv": {
+"up": "Ritini uz augšu",
+"down": "Ritini uz leju",
+"calculator": "Atver kalkulatoru",
+"browser": "Atver pārlūku"
+},
+"mg": {
+"up": "Ahodino miakatra",
+"down": "Ahodino midina",
+"calculator": "Sokafy ny milina fanaovana kajy",
+"browser": "Sokafy ny navigateur"
+},
+"ml": {
+"up": "മുകളിലേക്ക് സ്ക്രോൾ ചെയ്യൂ",
+"down": "താഴേക്ക് സ്ക്രോൾ ചെയ്യൂ",
+"calculator": "കാൽക്കുലേറ്റർ തുറക്കൂ",
+"browser": "ബ്രൗസർ തുറക്കൂ"
+},
+"mr": {
+"up": "वर स्क्रोल करा",
+"down": "खाली स्क्रोल करा",
+"calculator": "कॅल्क्युलेटर उघडा",
+"browser": "ब्राउझर उघडा"
+},
+"ms": {
+"up": "Tatal ke atas",
+"down": "Tatal ke bawah",
+"calculator": "Buka kalkulator",
+"browser": "Buka pelayar"
+},
+"nb": {
+"up": [
+"Rull opp",
+"Bla opp"
+],
+"down": [
+"Rull ned",
+"Bla ned"
+],
+"calculator": "Åpne kalkulatoren",
+"browser": "Åpne nettleseren"
+},
+"ne": {
+"up": "माथि स्क्रोल गर्नुहोस्",
+"down": "तल स्क्रोल गर्नुहोस्",
+"calculator": "क्याल्कुलेटर खोल्नुहोस्",
+"browser": "ब्राउजर खोल्नुहोस्"
+},
+"nl": {
+"up": [
+"Scroll omhoog",
+"Scroll naar boven"
+],
+"down": [
+"Scroll omlaag",
+"Scroll naar beneden"
+],
+"calculator": "Open de rekenmachine",
+"browser": "Open de browser"
+},
+"pa": {
+"up": "ਉੱਪਰ ਸਕ੍ਰੋਲ ਕਰੋ",
+"down": "ਹੇਠਾਂ ਸਕ੍ਰੋਲ ਕਰੋ",
+"calculator": "ਕੈਲਕੁਲੇਟਰ ਖੋਲ੍ਹੋ",
+"browser": "ਬ੍ਰਾਊਜ਼ਰ ਖੋਲ੍ਹੋ"
+},
+"pl": {
+"up": [
+"Przewiń w górę",
+"Przewiń stronę w górę"
+],
+"down": [
+"Przewiń w dół",
+"Przewiń stronę w dół"
+],
+"calculator": "Otwórz kalkulator",
+"browser": "Otwórz przeglądarkę"
+},
+"pt": {
+"up": [
+"Role para cima",
+"Rola para cima",
+"Desloca para cima"
+],
+"down": [
+"Role para baixo",
+"Rola para baixo",
+"Desloca para baixo"
+],
+"calculator": [
+"Abra a calculadora",
+"Abre a calculadora"
+],
+"browser": [
+"Abra o navegador",
+"Abre o navegador"
+]
+},
+"pt-BR": {
+"up": [
+"Role para cima",
+"Rola para cima"
+],
+"down": [
+"Role para baixo",
+"Rola para baixo"
+],
+"calculator": [
+"Abra a calculadora",
+"Abre a calculadora"
+],
+"browser": [
+"Abra o navegador",
+"Abre o navegador"
+]
+},
+"ro": {
+"up": "Derulează în sus",
+"down": "Derulează în jos",
+"calculator": "Deschide calculatorul",
+"browser": "Deschide browserul"
+},
+"ru": {
+"up": [
+"Прокрути вверх",
+"Прокрути страницу вверх",
+"Листай вверх"
+],
+"down": [
+"Прокрути вниз",
+"Прокрути страницу вниз",
+"Листай вниз"
+],
+"calculator": "Открой калькулятор",
+"browser": "Открой браузер"
+},
+"sk": {
+"up": "Posuň stránku nahor",
+"down": "Posuň stránku nadol",
+"calculator": "Otvor kalkulačku",
+"browser": "Otvor prehliadač"
+},
+"sl": {
+"up": "Pomakni se navzgor",
+"down": "Pomakni se navzdol",
+"calculator": "Odpri kalkulator",
+"browser": "Odpri brskalnik"
+},
+"so": {
+"up": "Kor u rog",
+"down": "Hoos u rog",
+"calculator": "Fur xisaabiyaha",
+"browser": "Fur biraawsarka"
+},
+"sr": {
+"up": "Помери се нагоре",
+"down": "Помери се надоле",
+"calculator": "Отвори калкулатор",
+"browser": "Отвори прегледач"
+},
+"sr-Latn": {
+"up": "Pomeri se nagore",
+"down": "Pomeri se nadole",
+"calculator": "Otvori kalkulator",
+"browser": "Otvori pregledač"
+},
+"sv": {
+"up": [
+"Rulla uppåt",
+"Skrolla upp"
+],
+"down": [
+"Rulla nedåt",
+"Skrolla ner"
+],
+"calculator": "Öppna miniräknaren",
+"browser": "Öppna webbläsaren"
+},
+"sw": {
+"up": [
+"Sogeza juu",
+"Sogeza ukurasa juu"
+],
+"down": [
+"Sogeza chini",
+"Sogeza ukurasa chini"
+],
+"calculator": "Fungua kikokotoo",
+"browser": "Fungua kivinjari"
+},
+"ta": {
+"up": [
+"மேலே உருட்டு",
+"மேலே ஸ்க்ரோல் செய்"
+],
+"down": [
+"கீழே உருட்டு",
+"கீழே ஸ்க்ரோல் செய்"
+],
+"calculator": "கணிப்பானைத் திற",
+"browser": "உலாவியைத் திற"
+},
+"te": {
+"up": "పైకి స్క్రోల్ చేయి",
+"down": "కిందికి స్క్రోల్ చేయి",
+"calculator": "కాలిక్యులేటర్ తెరువు",
+"browser": "బ్రౌజర్ తెరువు"
+},
+"th": {
+"up": [
+"เลื่อนขึ้น",
+"เลื่อนหน้าขึ้น"
+],
+"down": [
+"เลื่อนลง",
+"เลื่อนหน้าลง"
+],
+"calculator": "เปิดเครื่องคิดเลข",
+"browser": "เปิดเบราว์เซอร์"
+},
+"tr": {
+"up": [
+"Yukarı kaydır",
+"Yukarıya kaydır"
+],
+"down": [
+"Aşağı kaydır",
+"Aşağıya kaydır"
+],
+"calculator": "Hesap makinesini aç",
+"browser": "Tarayıcıyı aç"
+},
+"uk": {
+"up": [
+"Прокрути вгору",
+"Прокрути сторінку вгору"
+],
+"down": [
+"Прокрути вниз",
+"Прокрути сторінку вниз"
+],
+"calculator": "Відкрий калькулятор",
+"browser": "Відкрий браузер"
+},
+"ur": {
+"up": [
+"اوپر اسکرول کرو",
+"اوپر سکرول کریں"
+],
+"down": [
+"نیچے اسکرول کرو",
+"نیچے سکرول کریں"
+],
+"calculator": "کیلکولیٹر کھولو",
+"browser": "براؤزر کھولو"
+},
+"uz": {
+"up": "Yuqoriga aylantir",
+"down": "Pastga aylantir",
+"calculator": "Kalkulyatorni och",
+"browser": "Brauzerni och"
+},
+"vi": {
+"up": [
+"Cuộn lên",
+"Cuộn trang lên"
+],
+"down": [
+"Cuộn xuống",
+"Cuộn trang xuống"
+],
+"calculator": "Mở máy tính",
+"browser": "Mở trình duyệt"
+},
+"xh": {
+"up": "Skrolela phezulu",
+"down": "Skrolela ezantsi",
+"calculator": "Vula isixhobo sokubala",
+"browser": "Vula ibhrawuza"
+},
+"yo": {
+"up": [
+"Yi lọ sí òkè",
+"Yi lọ si oke"
+],
+"down": [
+"Yi lọ sí ìsàlẹ̀",
+"Yi lọ si isalẹ"
+],
+"calculator": "Ṣí ẹ̀rọ ìṣirò",
+"browser": "Ṣí aṣàwákiri"
+},
+"yue": {
+"up": [
+"向上碌",
+"碌上去"
+],
+"down": [
+"向下碌",
+"碌落去"
+],
+"calculator": [
+"打開計數機",
+"開計數機"
+],
+"browser": "打開瀏覽器"
+},
+"zh": {
+"up": [
+"向上滚动",
+"往上滚动",
+"往上滚",
+"上滑",
+"向上滾動",
+"往上滾動"
+],
+"down": [
+"向下滚动",
+"往下滚动",
+"往下滚",
+"下滑",
+"向下滾動",
+"往下滾動"
+],
+"calculator": [
+"打开计算器",
+"打開計算器",
+"打開計算機"
+],
+"browser": [
+"打开浏览器",
+"打開瀏覽器"
+]
+},
+"zh-Hant": {
+"up": [
+"向上捲動",
+"向上滾動",
+"往上捲動"
+],
+"down": [
+"向下捲動",
+"向下滾動",
+"往下捲動"
+],
+"calculator": [
+"打開計算機",
+"打開計算器",
+"開啟計算機",
+"打开计算器"
+],
+"browser": [
+"打開瀏覽器",
+"開啟瀏覽器"
+]
+},
+"zu": {
+"up": "Skrolela phezulu",
+"down": "Skrolela phansi",
+"calculator": "Vula isibali",
+"browser": "Vula isiphequluli"
+}
+}
