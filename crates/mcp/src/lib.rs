@@ -21,7 +21,7 @@ pub fn monitor() -> Result<Arbiter> {
     // an initial denial, and re-check before reusing a previous monitor.
     ensure!(
         skyhand_actuation::monitoring_permission(),
-        "Input monitoring is required for ACT"
+        "Input monitoring is required for Act"
     );
     MONITOR
         .get_or_init(|| {
@@ -193,7 +193,10 @@ impl Session {
         Ok(())
     }
     fn mutate(&mut self, action: &Action) -> Result<String> {
-        ensure!(self.task.mode == Mode::Act, "Input disabled in POINT mode");
+        ensure!(
+            self.task.mode == Mode::Act,
+            "Input is disabled in Point mode"
+        );
         let _guard = self.driver.lock()?;
         if self.driver.check(self.generation).is_err() {
             self.state = "paused".into();

@@ -115,7 +115,7 @@ pub fn monitoring_permission() -> bool {
 pub fn monitor(callback: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
     ensure!(
         monitoring_permission(),
-        "Input Monitoring permission required for ACT"
+        "Input Monitoring permission required for Act"
     );
     ensure!(
         !STARTED.swap(true, Ordering::AcqRel),

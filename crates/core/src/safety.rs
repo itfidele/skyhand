@@ -133,7 +133,7 @@ impl Policy {
         ) {
             return Ok(Decision::Allow);
         }
-        ensure!(mode == Mode::Act, "Input disabled in POINT mode");
+        ensure!(mode == Mode::Act, "Input is disabled in Point mode");
         let context = format!(
             "{} {}",
             obs.title,

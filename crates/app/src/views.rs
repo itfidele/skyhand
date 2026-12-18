@@ -1,10 +1,6 @@
 use super::*;
-const BASE: u32 = 0x0b1529;
-const CARD: u32 = 0x101e34;
-const LINE: u32 = 0x253650;
-const INK: u32 = 0xf3f6fc;
-const MUTED: u32 = 0x9daec7;
-const ACCENT: u32 = 0xb9f65a;
+use crate::ui::{M, Theme, col, glyph, line, row};
+
 pub fn icon(name: &str) -> Option<&'static str> {
     Some(match name {
         "mark" => {
@@ -28,111 +24,16 @@ pub fn icon(name: &str) -> Option<&'static str> {
         "mouse" => r#"<rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 6v4"/>"#,
         "bell" => r#"<path d="M5 11q0-8 7-8t7 8l2 6H3zm5 9q2 2 4 0"/>"#,
         "clock" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/>"#,
+        "check" => r#"<path d="M5 12.5l4.5 4.5L19 7"/>"#,
+        "alert" => r#"<path d="M12 3 2 20h20zM12 10v4m0 3v.2"/>"#,
+        "stop" => r#"<rect x="6" y="6" width="12" height="12" rx="2" fill="white"/>"#,
+        "cross" => r#"<path d="M6 6l12 12M18 6 6 18"/>"#,
+        "float" => {
+            r#"<rect x="2" y="4" width="20" height="16" rx="3"/><rect x="6" y="7.5" width="12" height="3.5" rx="1.75" fill="white"/>"#
+        }
         _ => return None,
     })
 }
-fn glyph(name: &'static str, color: u32, n: f32) -> Svg {
-    svg().path(name).size(px(n)).text_color(rgb(color))
-}
-fn row() -> Div {
-    div().flex().flex_row().items_center().gap_3()
-}
-fn col() -> Div {
-    div().flex().flex_col().gap_2()
-}
-fn label(s: impl Into<SharedString>) -> Div {
-    div()
-        .text_color(rgb(MUTED))
-        .text_size(px(13.))
-        .child(s.into())
-}
-fn dot(color: u32) -> Div {
-    div().size(px(7.)).rounded_full().bg(rgb(color))
-}
-fn card() -> Div {
-    col()
-        .p_5()
-        .bg(rgb(CARD))
-        .border_1()
-        .border_color(rgb(LINE))
-        .rounded_xl()
-}
-fn line() -> Div {
-    row()
-        .py_3()
-        .min_h(px(58.))
-        .border_b_1()
-        .border_color(rgb(LINE))
-        .w_full()
-}
-fn heading(title: &str, sub: &str) -> Div {
-    col()
-        .gap_1()
-        .mb_4()
-        .child(
-            div()
-                .text_size(px(29.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.to_owned()),
-        )
-        .child(label(sub.to_owned()))
-}
-fn txt(text: impl Into<SharedString>) -> Div {
-    div().font_weight(FontWeight::MEDIUM).child(text.into())
-}
-fn control(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    let name = name.into();
-    div()
-        .id(id)
-        .debug_selector(|| name.to_string())
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .flex_shrink_0()
-        .h(px(34.))
-        .px_3()
-        .rounded_lg()
-        .cursor_pointer()
-        .text_size(px(13.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(if on { BASE } else { INK }))
-        .bg(rgb(if on { ACCENT } else { 0x20314c }))
-        .hover(move |s| s.bg(rgb(if on { 0xd2ff8f } else { 0x304868 })))
-        .child(name)
-}
-fn button(
-    cx: &mut Context<Panel>,
-    id: impl Into<ElementId>,
-    name: impl Into<SharedString>,
-    on: bool,
-    cmd: Cmd,
-) -> Stateful<Div> {
-    control(id, name, on).on_click(cx.listener(move |s, _, w, cx| s.command(cmd.clone(), w, cx)))
-}
-fn input(f: &Entity<Field>) -> Div {
-    row()
-        .flex_1()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(CARD))
-        .px_3()
-        .py_1()
-        .child(f.clone())
-}
-fn desc(title: impl Into<SharedString>, sub: impl Into<SharedString>) -> Div {
-    col()
-        .flex_1()
-        .gap_1()
-        .overflow_hidden()
-        .child(txt(title))
-        .child(label(sub))
-}
-fn on(v: bool) -> &'static str {
-    if v { "On" } else { "Off" }
-}
-
 pub(super) fn approval_detail(request: &skyhand_core::safety::Approval) -> String {
     use skyhand_core::Action;
     let action = match &request.action {
@@ -153,9 +54,9 @@ pub(super) fn approval_detail(request: &skyhand_core::safety::Approval) -> Strin
 
 fn task_details(task: &Job) -> String {
     let mode = if task.mode == Mode::Point {
-        "POINT"
+        "Point"
     } else {
-        "ACT"
+        "Act"
     };
     let count = task.steps.len();
     let unit = if count == 1 { "step" } else { "steps" };
@@ -173,103 +74,322 @@ fn task_details(task: &Job) -> String {
     parts.push(format!("{count} {unit}"));
     parts.join("  ·  ")
 }
+/// How a task state reads to a person, with its symbol and color.
+fn progress(state: &str, t: Theme) -> (&'static str, &'static str, gpui::Rgba) {
+    match state {
+        "approval" => ("Waiting for approval", "alert", t.warn),
+        "running" => ("Running", "mark", t.tint),
+        "queued" | "approved" | "restart" => ("Queued", "clock", t.muted),
+        "paused" => ("Paused", "clock", t.warn),
+        "done" => ("Done", "check", t.good),
+        "failed" => ("Failed", "cross", t.bad),
+        "denied" => ("Denied", "cross", t.muted),
+        "stopped" => ("Stopped", "stop", t.muted),
+        _ => ("Unknown", "clock", t.muted),
+    }
+}
+
+fn ago(updated: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    match (now - updated).max(0) / 60_000 {
+        _ if updated <= 0 => String::new(),
+        0 => "Just now".into(),
+        m @ 1..60 => format!("{m} min ago"),
+        m @ 60..1440 => format!("{} h ago", m / 60),
+        m if m < 2880 => "Yesterday".into(),
+        m => format!("{} days ago", m / 1440),
+    }
+}
+
 #[derive(Clone)]
 struct Move(usize, String);
 impl Render for Move {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        card().text_color(rgb(INK)).child(self.1.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::get(cx);
+        div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(M.radius))
+            .border_1()
+            .border_color(t.edge)
+            .bg(t.window)
+            .text_color(t.ink)
+            .text_size(px(M.text))
+            .child(self.1.clone())
     }
 }
+
+/// Lets a toolbar move the window, as a title bar does. Windows and Linux
+/// keep the title bar that the system draws.
+fn drags(area: Div) -> Div {
+    if !cfg!(target_os = "macos") {
+        return area;
+    }
+    area.on_mouse_down(MouseButton::Left, |e, window, _| {
+        if e.click_count == 2 {
+            window.titlebar_double_click()
+        } else {
+            window.start_window_move()
+        }
+    })
+}
+
+fn run(cx: &mut Context<Panel>, cmd: Cmd) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |s, _: &ClickEvent, w, cx| s.command(cmd.clone(), w, cx))
+}
+
+const PAGES: [(Page, &str, &str); 6] = [
+    (Page::Tasks, "new", "New task"),
+    (Page::Inbox, "inbox", "Task inbox"),
+    (Page::Schedules, "clock", "Schedules"),
+    (Page::Brains, "brain", "Brains"),
+    (Page::Permissions, "shield", "Permissions"),
+    (Page::Settings, "settings", "Settings"),
+];
+
 impl Panel {
-    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+    fn sidebar(&self, t: Theme, cx: &mut Context<Self>) -> Div {
+        let waiting = self.jobs.iter().filter(|r| r.state == "approval").count();
+        let blocked = !self.checking && !self.scan.access[1];
         let mut left = col()
-            .w(px(216.))
+            .w(px(M.sidebar))
             .flex_shrink_0()
             .h_full()
-            .bg(rgb(0x081122))
+            .bg(t.sidebar)
             .border_r_1()
-            .border_color(rgb(0x1c2b43))
-            .px_4()
-            .pt(px(58.))
-            .pb_5()
-            .child(
-                row()
-                    .gap_2()
-                    .mb(px(34.))
-                    .child(glyph("mark", ACCENT, 25.))
-                    .child(txt(PRODUCT).text_size(px(15.))),
-            );
-        for (i, (p, ic, name)) in [
-            (Page::Tasks, "new", "New task"),
-            (Page::Inbox, "inbox", "Task inbox"),
-            (Page::Schedules, "clock", "Schedules"),
-            (Page::Brains, "brain", "Brains"),
-            (Page::Permissions, "shield", "Permissions"),
-            (Page::Settings, "settings", "Settings"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let selected = p == self.page;
-            let color = if selected { ACCENT } else { MUTED };
+            .border_color(t.line)
+            .child(drags(div().flex_shrink_0().h(px(
+                if cfg!(target_os = "macos") {
+                    M.bar
+                } else {
+                    10.
+                },
+            ))));
+        for (i, (page, symbol, name)) in PAGES.into_iter().enumerate() {
+            if i == 0 || i == 3 {
+                left = left.child(
+                    t.small(if i == 0 { "Tasks" } else { "Setup" })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .px(px(18.))
+                        .pt(px(if i == 0 { 0. } else { 14. }))
+                        .pb(px(4.)),
+                );
+            }
+            let selected = page == self.page;
+            // A filled row on the Mac, a quiet row with a marker on Windows.
+            let solid = selected && t.active && cfg!(target_os = "macos");
+            let ink = if solid { t.on_accent } else { t.ink };
+            let tint = if solid { t.on_accent } else { t.tint };
+            let fill = t.fill;
             left = left.child(
                 row()
                     .id(("nav", i))
-                    .debug_selector(|| name.to_string())
-                    .h(px(42.))
-                    .px_3()
-                    .rounded_lg()
-                    .text_color(rgb(color))
-                    .when(selected, |d| d.bg(rgb(0x1a302e)))
-                    .hover(|s| s.bg(rgb(0x16263e)))
-                    .cursor_pointer()
-                    .child(glyph(ic, color, 18.))
-                    .child(txt(name))
-                    .on_click(cx.listener(move |s, _, w, cx| s.command(Cmd::Visit(p), w, cx))),
+                    .debug_selector(move || name.to_string())
+                    .role(Role::Tab)
+                    .aria_label(name)
+                    .aria_selected(selected)
+                    .tab_index(0)
+                    .focusable()
+                    .relative()
+                    .mx(px(8.))
+                    .mb(px(1.))
+                    .h(px(M.nav))
+                    .px(px(8.))
+                    .rounded(px(M.radius))
+                    .border_1()
+                    .border_color(gpui::rgba(0))
+                    .focus_visible(move |s| s.border_color(t.accent))
+                    .cursor_default()
+                    .text_color(ink)
+                    .when(selected, |d| d.bg(if solid { t.accent } else { t.fill }))
+                    .when(!selected && !cfg!(target_os = "macos"), |d| {
+                        d.hover(move |s| s.bg(fill))
+                    })
+                    .when(selected && cfg!(windows), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px((M.nav - 18.) / 2.))
+                                .w(px(3.))
+                                .h(px(16.))
+                                .rounded_full()
+                                .bg(t.accent),
+                        )
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                    .child(glyph(symbol, tint, 16.))
+                    .child(div().flex_1().truncate().child(name))
+                    .when(page == Page::Inbox && waiting > 0, |d| {
+                        d.child(
+                            div()
+                                .min_w(px(18.))
+                                .px(px(5.))
+                                .rounded_full()
+                                .bg(if solid { t.on_accent } else { t.warn })
+                                .text_color(if solid { t.accent } else { t.window })
+                                .text_size(px(M.small))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_center()
+                                .child(waiting.to_string()),
+                        )
+                    })
+                    .when(page == Page::Permissions && blocked, |d| {
+                        d.child(glyph("alert", if solid { ink } else { t.warn }, 14.))
+                    })
+                    .on_click(run(cx, Cmd::Visit(page))),
             );
         }
-        left.child(div().flex_1())
-            .child(
-                row()
-                    .pl_3()
-                    .gap_2()
-                    .child(dot(
-                        if !self.using_commands() && self.scan.brains.is_empty() {
-                            MUTED
-                        } else {
-                            ACCENT
-                        },
-                    ))
-                    .child(
-                        label(if self.checking {
-                            "Checking…".to_string()
-                        } else {
-                            self.provider_label()
-                        })
-                        .truncate(),
-                    ),
-            )
-            .child(
-                label(if self.using_commands() {
+        left.child(div().flex_1()).child(
+            col()
+                .px(px(18.))
+                .pb(px(12.))
+                .child(div().truncate().child(if self.checking {
+                    "Checking…".to_string()
+                } else {
+                    self.provider_label()
+                }))
+                .child(t.small(if self.using_commands() {
                     "On device"
                 } else if self.prefs.local_only {
                     "Local only"
                 } else {
                     "Automatic failover"
+                })),
+        )
+    }
+
+    fn toolbar(&self, t: Theme, cx: &mut Context<Self>) -> Div {
+        let title = PAGES
+            .iter()
+            .find(|p| p.0 == self.page)
+            .map_or(PRODUCT, |p| p.2);
+        let refresh = if self.checking {
+            "Checking…"
+        } else if self.page == Page::Brains {
+            "Detect again"
+        } else {
+            "Check again"
+        };
+        drags(row())
+            .flex_shrink_0()
+            .h(px(M.bar))
+            .px(px(20.))
+            .border_b_1()
+            .border_color(t.line)
+            .child(
+                div()
+                    .id("title")
+                    .role(Role::Heading)
+                    .aria_label(title)
+                    .flex_1()
+                    .text_size(px(M.title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .when(matches!(self.page, Page::Brains | Page::Permissions), |d| {
+                d.child(t.button("refresh", refresh).on_click(run(cx, Cmd::Refresh)))
+            })
+            .when(self.page == Page::Tasks, |d| {
+                d.child(
+                    t.tool("pill", "Show floating bar", "float", false)
+                        .on_click(run(cx, Cmd::Compact)),
+                )
+            })
+    }
+
+    fn status_bar(&self, t: Theme) -> Div {
+        row()
+            .flex_shrink_0()
+            .min_h(px(28.))
+            .px(px(20.))
+            .py(px(5.))
+            .border_t_1()
+            .border_color(t.line)
+            .child(
+                // Messages can carry instructions, so they wrap instead of ending in dots.
+                t.small(if !self.status.is_empty() {
+                    self.status.clone()
+                } else if self.busy {
+                    "Working".into()
+                } else {
+                    "Ready".into()
                 })
-                .pl_3(),
+                .flex_1()
+                .min_w_0()
+                .when(!self.status.is_empty(), |d| d.text_color(t.ink)),
+            )
+            .child(
+                t.small(if cfg!(windows) {
+                    "Ctrl+Alt+Esc stops the task"
+                } else if cfg!(target_os = "linux") {
+                    "Alt+Esc stops the task"
+                } else {
+                    "⌥⎋ stops the task"
+                })
+                .flex_shrink_0(),
             )
     }
-    fn permissions(&self, cx: &mut Context<Self>) -> Div {
-        let mut ui = col().gap_1().child(heading(
-            if self.prefs.setup {
-                "Permissions"
-            } else {
-                "Set up your desktop"
-            },
-            "Enable only what you need. You can change access anytime.",
-        ));
-        for (i, (ic, name, hint)) in [
+
+    /// The overlay bar of a scrolling area. It appears when there is more to see.
+    fn scrollbar(&self, t: Theme, area: usize, cx: &mut Context<Self>) -> Div {
+        let handle = self.scrolls[area].clone();
+        let view = handle.bounds().size.height - px(4.);
+        let hidden = handle.max_offset().y;
+        if hidden < px(1.) || view < px(40.) {
+            return div();
+        }
+        let length = (view * (view / (view + hidden))).max(px(28.));
+        let travel = view - length;
+        let top = travel * (-handle.offset().y / hidden).clamp(0., 1.);
+        div()
+            .absolute()
+            .top(px(2.) + top)
+            .right(px(2.))
+            .w(px(7.))
+            .h(length)
+            .rounded_full()
+            .bg(t.ink.opacity(0.28))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    s.grab = Some((area, e.position.y, handle.offset().y, hidden / travel));
+                }),
+            )
+    }
+
+    fn scrolling(
+        &self,
+        t: Theme,
+        id: &'static str,
+        area: usize,
+        children: Vec<gpui::AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(
+                div()
+                    .id(id)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scrolls[area])
+                    .children(children),
+            )
+            .child(self.scrollbar(t, area, cx))
+    }
+
+    fn permissions(&self, t: Theme, cx: &mut Context<Self>) -> Div {
+        let rows: Vec<_> = [
             (
                 "screen",
                 "Screen Recording",
@@ -283,7 +403,7 @@ impl Panel {
             (
                 "mouse",
                 "Input Monitoring",
-                "Pause ACT when you move the mouse or press a key.",
+                "Pause Act when you move the mouse or press a key.",
             ),
             (
                 "mic",
@@ -298,124 +418,77 @@ impl Panel {
         ]
         .into_iter()
         .enumerate()
-        {
-            ui = ui.child(
-                line()
-                    .child(
-                        div()
-                            .p_2()
-                            .rounded_lg()
-                            .bg(rgb(0x182a44))
-                            .child(glyph(ic, 0xc0d1ed, 19.)),
-                    )
-                    .child(desc(name, hint))
-                    .when(self.scan.access[i], |d| {
-                        d.child(txt("✓  Allowed").text_color(rgb(ACCENT)).text_sm())
-                    })
-                    .when(!self.scan.access[i], |d| {
-                        d.child(button(
-                            cx,
-                            ("permission", i),
-                            if cfg!(target_os = "linux") {
-                                "Show instructions"
-                            } else {
-                                "Open settings ↗"
-                            },
-                            false,
-                            Cmd::Permission(i),
-                        ))
-                    }),
-            );
-        }
-        ui.child(
-            row()
-                .mt_5()
-                .justify_between()
-                .child(button(cx, "refresh", "Check again", false, Cmd::Refresh))
-                .child(button(cx, "next", "New task  →", true, Cmd::Finish)),
-        )
-    }
-    fn brains(&self, cx: &mut Context<Self>) -> Div {
-        let mut ui = col()
-            .child(heading(
-                "Brains",
-                "Use built-in commands or pin a model for more complex tasks.",
-            ))
-            .child(
-                line()
-                    .child(desc(
-                        "Built-in commands",
-                        "Point, click, type or scroll. No account or model needed.",
-                    ))
-                    .when(self.using_commands(), |d| {
-                        d.child(label("Active").text_color(rgb(ACCENT)))
-                    })
-                    .when(!self.using_commands(), |d| {
-                        d.child(button(
-                            cx,
-                            "commands",
-                            "Use commands",
-                            false,
-                            Cmd::Pin(COMMANDS.into()),
-                        ))
-                    }),
-            )
-            .child(
-                row()
-                    .justify_between()
-                    .child(button(
-                        cx,
-                        "local",
-                        format!("Local only   {}", on(self.prefs.local_only)),
-                        self.prefs.local_only,
-                        Cmd::Local,
-                    ))
-                    .child(button(
-                        cx,
-                        "scan",
-                        if self.checking {
-                            "Checking…"
+        .map(|(i, (symbol, name, hint))| {
+            line()
+                .child(glyph(symbol, t.tint, 20.))
+                .child(t.setting(name, hint).flex_1().px_0().py_0().min_h_0())
+                .child(if self.scan.access[i] {
+                    row()
+                        .gap(px(4.))
+                        .text_color(t.muted)
+                        .child(glyph("check", t.good, 14.))
+                        .child("Allowed")
+                        .into_any_element()
+                } else {
+                    t.button(
+                        ("permission", i),
+                        if cfg!(target_os = "linux") {
+                            "Show instructions"
                         } else {
-                            "Detect again"
+                            "Open settings…"
                         },
-                        false,
-                        Cmd::Refresh,
-                    )),
-            );
-        if self.scan.brains.is_empty() && !self.checking {
-            ui = ui.child(
-                card()
-                    .child(txt("Optional models"))
-                    .child(label(
-                        "Start a local vision server, then choose Detect again.",
-                    ))
-                    .when(
-                        skyhand_inference::builtin::SUPPORTED && !self.prefs.local_only,
-                        |d| {
-                            d.child(button(
-                                cx,
-                                "model",
-                                "Download local model · 563 MB",
-                                false,
-                                Cmd::Builtin,
-                            ))
-                        },
-                    ),
+                    )
+                    .on_click(run(cx, Cmd::Permission(i)))
+                    .into_any_element()
+                })
+        })
+        .collect();
+        col()
+            .when(!self.prefs.setup, |d| {
+                d.child(
+                    div()
+                        .mb(px(12.))
+                        .child("Choose what Skyhand may use. You can change this at any time."),
+                )
+            })
+            .child(t.group("", rows))
+            .when(!self.prefs.setup, |d| {
+                d.child(
+                    row()
+                        .justify_end()
+                        .child(t.primary("next", "Continue").on_click(run(cx, Cmd::Finish))),
+                )
+            })
+    }
+
+    fn brains(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let mut models: Vec<gpui::AnyElement> = vec![
+            t.setting(
+                "Built-in commands",
+                "Point, click, type or scroll. No account or model needed.",
             )
-        }
+            .child(if self.using_commands() {
+                row()
+                    .gap(px(4.))
+                    .text_color(t.muted)
+                    .child(glyph("check", t.good, 14.))
+                    .child("Active")
+                    .into_any_element()
+            } else {
+                t.button("commands", "Use commands")
+                    .on_click(run(cx, Cmd::Pin(COMMANDS.into())))
+                    .into_any_element()
+            })
+            .into_any_element(),
+        ];
         for (i, brain) in self.scan.brains.iter().enumerate() {
             let selected = self.prefs.pinned == brain.id;
             let allowed = self.prefs.consent.contains(&brain.id);
-            ui = ui.child(
-                line()
+            models.push(
+                t.setting(brain.label(), brain.model.clone())
                     .id(("provider", i))
-                    .child(
-                        label("⠿")
-                            .text_lg()
-                            .cursor_move()
-                            .id(("grip", i))
-                            .on_drag(Move(i, brain.label()), |v, _, _, cx| cx.new(|_| v.clone())),
-                    )
+                    .on_drag(Move(i, brain.label()), |v, _, _, cx| cx.new(|_| v.clone()))
+                    .drag_over::<Move>(move |s, _, _, _| s.bg(t.fill))
                     .on_drop(cx.listener(move |s, m: &Move, _, cx| {
                         if m.0 < s.scan.brains.len() {
                             let item = s.scan.brains.remove(m.0);
@@ -425,386 +498,585 @@ impl Panel {
                             cx.notify();
                         }
                     }))
-                    .child(desc(brain.label(), brain.model.clone()))
                     .when(!brain.local, |d| {
-                        d.child(button(
-                            cx,
-                            ("share", i),
-                            if allowed {
-                                "Revoke access"
-                            } else {
-                                "Allow screen"
-                            },
-                            false,
-                            Cmd::Share(brain.id.clone()),
-                        ))
+                        d.child(
+                            t.button(
+                                ("share", i),
+                                if allowed {
+                                    "Revoke access"
+                                } else {
+                                    "Allow screen"
+                                },
+                            )
+                            .on_click(run(cx, Cmd::Share(brain.id.clone()))),
+                        )
                     })
-                    .child(button(
-                        cx,
-                        ("pin", i),
-                        if selected { "Pinned" } else { "Pin" },
-                        selected,
-                        Cmd::Pin(brain.id.clone()),
-                    )),
+                    .child(if selected {
+                        t.primary(("pin", i), "Pinned")
+                            .on_click(run(cx, Cmd::Pin(brain.id.clone())))
+                    } else {
+                        t.button(("pin", i), "Pin")
+                            .on_click(run(cx, Cmd::Pin(brain.id.clone())))
+                    })
+                    .into_any_element(),
             );
         }
-        if !self.prefs.local_only {
-            ui=ui.child(label("Allow screen shares your task, visible controls and marked screenshots with that provider.").my_2())
- .child(row().gap_1().children([("anthropic","Anthropic"),("openai","OpenAI"),("gemini","Gemini"),("openrouter","OpenRouter")].into_iter().map(|(id,name)|button(cx,id,name,self.api==id,Cmd::Api(id.into()))))).child(row().child(input(&self.key)).child(button(cx,"save","Save key",false,Cmd::SaveKey)));
+        if self.scan.brains.is_empty() {
+            models.push(
+                t.setting(
+                    if self.checking {
+                        "Looking for models…"
+                    } else {
+                        "No models found"
+                    },
+                    "Start a local vision server, then choose Detect again.",
+                )
+                .when(
+                    skyhand_inference::builtin::SUPPORTED && !self.prefs.local_only,
+                    |d| {
+                        d.child(
+                            t.button("model", "Download local model (563 MB)")
+                                .on_click(run(cx, Cmd::Builtin)),
+                        )
+                    },
+                )
+                .into_any_element(),
+            );
         }
-        ui.child(
-            row()
-                .mt_5()
-                .justify_between()
-                .child(button(
-                    cx,
-                    "login",
-                    format!("Start at login   {}", on(self.prefs.login)),
-                    false,
-                    Cmd::Login,
-                ))
-                .child(button(cx, "finish", "New task  →", true, Cmd::Finish)),
+        let several = self.scan.brains.len() > 1;
+        let ui = col()
+            .child(t.group("Available", models))
+            .when(several, |d| {
+                d.child(
+                    t.small("If one model fails, the next one is tried. Drag to change the order.")
+                        .mt(px(-12.))
+                        .mb(px(18.)),
+                )
+            })
+            .child(
+                t.group(
+                    "Privacy",
+                    [t.setting(
+                        "Local only",
+                        "Turn off cloud models and block model downloads.",
+                    )
+                    .child(
+                        t.switch("local", "Local only", self.prefs.local_only)
+                            .on_click(run(cx, Cmd::Local)),
+                    )],
+                ),
+            );
+        if self.prefs.local_only {
+            return ui;
+        }
+        const APIS: [(&str, &str); 4] = [
+            ("anthropic", "Anthropic"),
+            ("openai", "OpenAI"),
+            ("gemini", "Gemini"),
+            ("openrouter", "OpenRouter"),
+        ];
+        let focused = self.key.focus_handle(cx).is_focused(window);
+        let choices = APIS.map(|(id, name)| (name.into(), self.api == id));
+        ui.child(t.group(
+            "API keys",
+            [
+                line()
+                    .child(div().flex_1().child("Provider"))
+                    .child(t.segments("api", cx, choices, |s: &mut Panel, i, w, cx| {
+                        s.command(Cmd::Api(APIS[i].0.into()), w, cx)
+                    })),
+                line()
+                    .child(t.frame(focused).child(self.key.clone()))
+                    .child(t.button("save", "Save key").on_click(run(cx, Cmd::SaveKey))),
+            ],
+        ))
+        .child(
+            t.small("Allow screen shares your task, visible controls and marked screenshots with that provider.")
+                .mt(px(-12.)),
         )
     }
-    fn tasks(&self, cx: &mut Context<Self>) -> Div {
+
+    fn tasks(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let point = self.mode == Mode::Point;
         let listening = self.mic.is_some();
-        let mut ui = col()
-            .pt_4()
-            .child(heading(
-                "New task",
-                if self.using_commands() && point {
-                    "Name a visible control to highlight it without clicking."
-                } else if self.using_commands() {
-                    "Give one command at a time. Sensitive actions pause for approval."
-                } else if point {
-                    "Highlight a control without clicking it."
-                } else {
-                    "Let the agent work. Sensitive actions pause for approval."
-                },
-            ))
-            .child(
-                card()
-                    .gap_5()
-                    .border_color(rgb(0x395372))
-                    .child(self.task.clone())
-                    .child(
-                        row()
-                            .gap_1()
-                            .child(button(
-                                cx,
-                                "point",
-                                "POINT",
-                                point,
-                                Cmd::Choose(Mode::Point),
-                            ))
-                            .child(button(cx, "act", "ACT", !point, Cmd::Choose(Mode::Act)))
-                            .child(div().flex_1())
-                            .child(
-                                button(
-                                    cx,
-                                    "mic",
-                                    if listening { "Listening…" } else { "Voice" },
-                                    listening,
-                                    Cmd::Mic,
-                                )
-                                .child(glyph(
-                                    "mic",
-                                    if listening { BASE } else { INK },
-                                    16.,
-                                )),
-                            )
-                            .child(button(
-                                cx,
-                                "go",
-                                if self.busy {
-                                    "Stop"
-                                } else if point {
-                                    "Point  ↗"
-                                } else {
-                                    "Run  ↗"
-                                },
-                                true,
-                                if self.busy { Cmd::Stop } else { Cmd::Submit },
-                            )),
-                    ),
-            )
-            .child(
-                row()
-                    .mt_1()
-                    .justify_between()
-                    .child(label(
-                        "Switch to the target app within 3 seconds of starting.",
-                    ))
-                    .child(button(cx, "pill", "Open pill", false, Cmd::Compact)),
-            )
-            .child(label("Try a task").mt_6());
-        let suggestions = if self.using_commands() && point {
-            ["Find Search", "Point to Settings", "Find Save"]
-        } else if self.using_commands() {
-            ["Click Search", "Type quarterly report", "Scroll down"]
-        } else if point {
-            [
+        let focused = self.task.focus_handle(cx).is_focused(window);
+        let hint = match (self.using_commands(), point) {
+            (true, true) => "Name a visible control. Skyhand highlights it without clicking.",
+            (true, false) => "Give one command at a time. Sensitive actions wait for approval.",
+            (false, true) => "Skyhand highlights a control without clicking it.",
+            (false, false) => "Skyhand works on its own. Sensitive actions wait for approval.",
+        };
+        let examples = match (self.using_commands(), point) {
+            (true, true) => ["Find Search", "Point to Settings", "Find Save"],
+            (true, false) => ["Click Search", "Type quarterly report", "Scroll down"],
+            (false, true) => [
                 "Where do I turn on dark mode?",
                 "Show me the search field",
                 "Where can I change the view?",
-            ]
-        } else {
-            [
+            ],
+            (false, false) => [
                 "Turn on dark mode",
                 "Focus the search field",
                 "Scroll down one page",
-            ]
+            ],
         };
-        for (i, t) in suggestions.into_iter().enumerate() {
-            ui = ui.child(
+        let rows: Vec<_> = examples
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
                 line()
                     .id(("example", i))
-                    .cursor_pointer()
-                    .hover(|d| d.text_color(rgb(ACCENT)))
-                    .child(glyph("mark", MUTED, 16.))
-                    .child(t)
-                    .child(div().flex_1())
-                    .child(label("↖"))
-                    .on_click(cx.listener(move |s, _, w, cx| s.command(Cmd::Example(t), w, cx))),
-            );
-        }
-        ui
-    }
-    fn schedules(&self, cx: &mut Context<Self>) -> Div {
-        let mut ui=col().child(heading("Schedules","Run ACT tasks in the background, even with this window closed."))
- .child(card().child(txt("Task")).child(self.task.clone()).child(txt("When")).child(self.cron.clone())
- .child(label("Weekdays at 8 AM by default. Enter a five-field cron expression, time:08:00, app:Finder or folder:~/Downloads."))
- .child(row().justify_end().child(button(cx,"schedule","Add schedule",true,Cmd::Schedule))));
-        ui = ui
-            .child(
-                line()
-                    .child(desc(
-                        "Preapprove PDF sorting",
-                        "Only move PDFs from Downloads to Documents/PDFs. Never overwrite files.",
-                    ))
-                    .child(button(
-                        cx,
-                        "sort",
-                        on(self.prefs.sort_pdfs),
-                        self.prefs.sort_pdfs,
-                        Cmd::Sort,
-                    )),
-            )
-            .child(button(
-                cx,
-                "fillpdf",
-                "Use PDF sorting task",
-                false,
-                Cmd::Example(skyhand_daemon::PDF_RULE),
-            ));
-        for (i, (id, goal, expr)) in self.schedules.iter().enumerate() {
-            ui = ui.child(line().child(desc(goal.clone(), expr.clone())).child(button(
-                cx,
-                ("remove", i),
-                "Remove",
-                false,
-                Cmd::Remove(*id),
-            )))
-        }
-        ui
-    }
-    fn settings(&self, cx: &mut Context<Self>) -> Div {
+                    .role(Role::Button)
+                    .aria_label(text)
+                    .tab_index(0)
+                    .focusable()
+                    .focus_visible(move |s| s.bg(t.fill))
+                    .cursor_default()
+                    .hover(move |s| s.bg(t.fill))
+                    .active(move |s| s.bg(t.pressed))
+                    .min_h(px(M.nav))
+                    .py(px(3.))
+                    .child(glyph("mark", t.muted, 14.))
+                    .child(text)
+                    .on_click(run(cx, Cmd::Example(text)))
+            })
+            .collect();
         col()
-            .child(heading(
-                "Settings",
-                "Adjust guidance, voice and background activity.",
-            ))
             .child(
-                line()
-                    .child(desc(
-                        "Start at login",
-                        "Keep the task agent running after sign-in.",
-                    ))
-                    .child(button(
-                        cx,
-                        "login",
-                        on(self.prefs.login),
-                        self.prefs.login,
-                        Cmd::Login,
-                    )),
+                t.frame(focused)
+                    .flex_none()
+                    .w_full()
+                    .h(px(M.button + 8.))
+                    .child(self.task.clone()),
             )
             .child(
-                line()
-                    .child(desc(
-                        "Local grounding",
-                        "Ask a local model to resolve direct-mode clicks.",
-                    ))
-                    .child(button(
+                row()
+                    .mt(px(10.))
+                    .child(t.segments(
+                        "mode",
                         cx,
-                        "router",
-                        on(self.prefs.router),
-                        self.prefs.router,
-                        Cmd::Router,
-                    )),
-            )
-            .child(
-                line()
-                    .child(desc(
-                        "API budget",
-                        "Stop after reaching the estimated spend per task.",
+                        [("Point".into(), point), ("Act".into(), !point)],
+                        |s: &mut Panel, i, w, cx| {
+                            let mode = if i == 0 { Mode::Point } else { Mode::Act };
+                            s.command(Cmd::Choose(mode), w, cx)
+                        },
                     ))
-                    .child(button(
-                        cx,
-                        "spend",
-                        format!("${:.2}", self.prefs.spend),
-                        false,
-                        Cmd::Spend,
-                    )),
-            )
-            .child(
-                line()
-                    .child(desc("Cursor speed", "Speed of the ghost cursor animation."))
-                    .child(button(
-                        cx,
-                        "speed",
-                        format!("{}×", self.prefs.speed),
-                        false,
-                        Cmd::Speed,
-                    )),
-            )
-            .child(
-                line()
-                    .child(desc(
-                        "Idle time",
-                        "Wait before using the pointer during scheduled work.",
-                    ))
-                    .child(button(
-                        cx,
-                        "idle",
-                        format!("{} sec", self.prefs.idle),
-                        false,
-                        Cmd::Idle,
-                    )),
-            )
-            .child(
-                line()
-                    .child(desc(
-                        "Voice input",
-                        "Transcribe your microphone on this computer.",
-                    ))
-                    .when(self.scan.speech, |d| d.child(label("Installed")))
-                    .when(!self.scan.speech, |d| {
-                        d.child(button(cx, "speech", "Download model", false, Cmd::Download))
+                    .child(div().flex_1())
+                    .child(
+                        t.tool(
+                            "mic",
+                            if listening { "Stop listening" } else { "Voice" },
+                            "mic",
+                            listening,
+                        )
+                        .on_click(run(cx, Cmd::Mic)),
+                    )
+                    .child(if self.busy {
+                        t.button("go", "Stop").on_click(run(cx, Cmd::Stop))
+                    } else {
+                        t.primary("go", "Start").on_click(run(cx, Cmd::Submit))
                     }),
             )
             .child(
-                line()
-                    .child(desc(
-                        "Read results aloud",
-                        "Requires local Kokoro voice files.",
-                    ))
-                    .child(button(
-                        cx,
-                        "voice",
-                        on(self.prefs.voice),
-                        self.prefs.voice,
-                        Cmd::Voice,
+                col()
+                    .mt(px(10.))
+                    .mb(px(22.))
+                    .child(t.small(hint))
+                    .child(t.small(
+                        "After you start, you have 3 seconds to switch to the app you want to use.",
                     )),
             )
-            .child(txt("Additional blocked apps").mt_4())
-            .child(row().child(input(&self.filter)).child(button(
-                cx,
-                "save",
-                "Save",
-                false,
-                Cmd::SaveFilter,
-            )))
-            .child(label(
-                "Password managers and banking apps are blocked by default.",
-            ))
+            .child(t.group("Examples", rows))
+    }
+
+    fn schedules(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let field = |name: &'static str, f: &Entity<Field>, cx: &App| {
+            line()
+                .child(div().w(px(48.)).flex_shrink_0().child(name))
+                .child(
+                    t.frame(f.focus_handle(cx).is_focused(window))
+                        .child(f.clone()),
+                )
+        };
+        let form = [
+            field("Task", &self.task, cx),
+            field("When", &self.cron, cx),
+            line()
+                .child(
+                    t.small("Weekdays at 8 AM if left empty. Enter a five-field cron expression, time:08:00, app:Finder or folder:~/Downloads.")
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .child(
+                    t.primary("schedule", "Add schedule")
+                        .on_click(run(cx, Cmd::Schedule)),
+                ),
+        ];
+        let saved: Vec<_> = self
+            .schedules
+            .iter()
+            .enumerate()
+            .map(|(i, (id, goal, rule))| {
+                t.setting(goal.clone(), rule.clone()).child(
+                    t.button(("remove", i), "Remove")
+                        .on_click(run(cx, Cmd::Remove(*id))),
+                )
+            })
+            .collect();
+        col()
+            .child(t.group("New schedule", form))
+            .child(if saved.is_empty() {
+                t.group(
+                    "Scheduled",
+                    [line().text_color(t.muted).child("No schedules yet")],
+                )
+            } else {
+                t.group("Scheduled", saved)
+            })
             .child(
-                row()
-                    .mt_4()
-                    .justify_between()
-                    .child(label(format!("{PRODUCT} {}", skyhand_core::VERSION)))
-                    .child(
-                        label("skyhand.nexttek.io ↗")
-                            .text_color(rgb(ACCENT))
-                            .id("website")
-                            .cursor_pointer()
-                            .on_click(|_, _, cx| cx.open_url(env!("CARGO_PKG_HOMEPAGE"))),
-                    ),
+                t.group(
+                    "PDF sorting",
+                    [
+                        t.setting(
+                            "Preapprove PDF sorting",
+                            "Only move PDFs from Downloads to Documents/PDFs. Never overwrite files.",
+                        )
+                        .child(
+                            t.switch("sort", "Preapprove PDF sorting", self.prefs.sort_pdfs)
+                                .on_click(run(cx, Cmd::Sort)),
+                        ),
+                        t.setting("Sorting task", "Fill in the task above.").child(
+                            t.button("fillpdf", "Use PDF sorting task")
+                                .on_click(run(cx, Cmd::Example(skyhand_daemon::PDF_RULE))),
+                        ),
+                    ],
+                ),
+            )
+            .child(
+                t.small("Schedules run Act tasks in the background, even with this window closed.")
+                    .mt(px(-8.)),
             )
     }
-    fn inbox(&self, cx: &mut Context<Self>) -> Div {
-        let mut ui = col().gap_3().child(heading(
-            "Task inbox",
-            "Review requests, outcomes and model usage.",
-        ));
-        if self.jobs.is_empty() {
-            ui = ui.child(
-                card()
-                    .items_center()
-                    .py_8()
-                    .gap_3()
-                    .child(glyph("inbox", ACCENT, 30.))
-                    .child(txt("No tasks yet"))
-                    .child(button(
-                        cx,
-                        "new",
-                        "Start a task",
-                        true,
-                        Cmd::Visit(Page::Tasks),
-                    )),
+
+    fn settings(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        const SPEND: [(f64, &str); 4] = [(0.25, "$0.25"), (1., "$1"), (2., "$2"), (5., "$5")];
+        const SPEED: [(f32, &str); 4] = [(0.5, "0.5×"), (1., "1×"), (1.5, "1.5×"), (2., "2×")];
+        const IDLE: [(u64, &str); 4] =
+            [(30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")];
+        let p = &self.prefs;
+        let spend = SPEND.map(|(v, name)| (name.into(), p.spend == v));
+        let speed = SPEED.map(|(v, name)| (name.into(), p.speed == v));
+        let idle = IDLE.map(|(v, name)| (name.into(), p.idle == v));
+        let focused = self.filter.focus_handle(cx).is_focused(window);
+        col()
+            .child(
+                t.group(
+                    "General",
+                    [
+                        t.setting(
+                            "Start at login",
+                            "Keep the task agent running after sign-in.",
+                        )
+                        .child(
+                            t.switch("login", "Start at login", p.login)
+                                .on_click(run(cx, Cmd::Login)),
+                        ),
+                        t.setting(
+                            "Local grounding",
+                            "Ask a local model to resolve direct-mode clicks.",
+                        )
+                        .child(
+                            t.switch("router", "Local grounding", p.router)
+                                .on_click(run(cx, Cmd::Router)),
+                        ),
+                        t.setting("API budget", "Stop a task at this estimated cost.")
+                            .child(t.segments("spend", cx, spend, |s: &mut Panel, i, w, cx| {
+                                s.command(Cmd::Spend(SPEND[i].0), w, cx)
+                            })),
+                    ],
+                ),
             )
-        }
-        for r in &self.jobs {
-            let task = &r.task;
-            let mut box_ = card()
-                .child(
-                    row()
-                        .child(txt(task.goal.clone()).flex_1())
-                        .child(label(r.state.to_uppercase()).text_color(rgb(ACCENT))),
-                )
-                .when(
-                    !task.summary.is_empty()
-                        && !(r.state == "approval" && task.summary == "Approval required"),
-                    |d| d.child(task.summary.clone()),
-                )
-                .child(label(task_details(task)));
-            if !task.latency_ms.is_empty() {
-                box_ = box_.child(label(format!("Latency in ms   {:?}", task.latency_ms)))
-            }
-            if let Some(a) = &task.held {
-                box_ = box_.child(txt(approval_detail(a)))
-            }
-            if r.state == "approval" || r.state == "paused" {
-                box_ = box_.child(
-                    row()
-                        .child(button(
+            .child(
+                t.group(
+                    "Pointer",
+                    [
+                        t.setting("Cursor speed", "How fast the on-screen pointer moves.")
+                            .child(t.segments("speed", cx, speed, |s: &mut Panel, i, w, cx| {
+                                s.command(Cmd::Speed(SPEED[i].0), w, cx)
+                            })),
+                        t.setting(
+                            "Idle time",
+                            "Wait this long before using the pointer for scheduled work.",
+                        )
+                        .child(t.segments(
+                            "idle",
                             cx,
-                            ("deny", r.id as usize),
-                            "Deny",
-                            false,
-                            Cmd::Review(r.id, false),
-                        ))
-                        .child(button(
-                            cx,
-                            ("resume", r.id as usize),
-                            if r.state == "approval" {
-                                "Approve once"
-                            } else {
-                                "Resume"
-                            },
-                            true,
-                            Cmd::Review(r.id, true),
+                            idle,
+                            |s: &mut Panel, i, w, cx| s.command(Cmd::Idle(IDLE[i].0), w, cx),
                         )),
+                    ],
+                ),
+            )
+            .child(
+                t.group(
+                    "Voice",
+                    [
+                        t.setting(
+                            "Voice input",
+                            "Transcribe your microphone on this computer.",
+                        )
+                        .child(if self.scan.speech {
+                            row()
+                                .gap(px(4.))
+                                .text_color(t.muted)
+                                .child(glyph("check", t.good, 14.))
+                                .child("Installed")
+                                .into_any_element()
+                        } else {
+                            t.button("speech", "Download model")
+                                .on_click(run(cx, Cmd::Download))
+                                .into_any_element()
+                        }),
+                        t.setting("Read results aloud", "Requires local Kokoro voice files.")
+                            .child(
+                                t.switch("voice", "Read results aloud", p.voice)
+                                    .on_click(run(cx, Cmd::Voice)),
+                            ),
+                    ],
+                ),
+            )
+            .child(
+                t.group(
+                    "Additional blocked apps",
+                    [line()
+                        .child(t.frame(focused).child(self.filter.clone()))
+                        .child(t.button("save", "Save").on_click(run(cx, Cmd::SaveFilter)))],
+                ),
+            )
+            .child(
+                t.small("Password managers and banking apps are blocked by default.")
+                    .mt(px(-12.))
+                    .mb(px(18.)),
+            )
+            .child(
+                t.group(
+                    "About",
+                    [
+                        t.setting(PRODUCT, format!("Version {}", skyhand_core::VERSION))
+                            .child(
+                                t.button("website", "Open GitHub page")
+                                    .on_click(|_, _, cx| cx.open_url(env!("CARGO_PKG_REPOSITORY"))),
+                            ),
+                    ],
+                ),
+            )
+    }
+
+    /// The task shown beside the list: the chosen one, else the first that
+    /// needs an answer, else the newest.
+    pub(super) fn picked(&self) -> Option<usize> {
+        self.jobs
+            .iter()
+            .position(|r| Some(r.id) == self.choice)
+            .or_else(|| self.jobs.iter().position(|r| r.state == "approval"))
+            .or((!self.jobs.is_empty()).then_some(0))
+    }
+
+    fn inbox(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let Some(picked) = self.picked() else {
+            return col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .child(glyph("inbox", t.muted, 34.))
+                .child(
+                    div()
+                        .text_size(px(M.title))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("No tasks yet"),
                 )
-            }
-            ui = ui.child(box_);
+                .child(t.small("Tasks you start appear here.").mb(px(8.)))
+                .child(
+                    t.button("new", "Start a task")
+                        .on_click(run(cx, Cmd::Visit(Page::Tasks))),
+                );
+        };
+        let focused = self.list.is_focused(window) && t.active;
+        let mut tasks = vec![];
+        for (i, r) in self.jobs.iter().enumerate() {
+            let (state, symbol, color) = progress(&r.state, t);
+            let on = i == picked;
+            let solid = on && focused;
+            let id = r.id;
+            tasks.push(
+                row()
+                    .id(("task", i))
+                    .role(Role::ListBoxOption)
+                    .aria_label(format!("{}, {state}", r.task.goal))
+                    .aria_selected(on)
+                    .flex_shrink_0()
+                    .mx(px(6.))
+                    .mt(px(if i == 0 { 6. } else { 1. }))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(M.radius))
+                    .cursor_default()
+                    .when(on, |d| d.bg(if solid { t.accent } else { t.fill }))
+                    .when(solid, |d| d.text_color(t.on_accent))
+                    .child(glyph(symbol, if solid { t.on_accent } else { color }, 15.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(r.task.goal.clone()))
+                            .child(
+                                t.small(state)
+                                    .truncate()
+                                    .when(solid, |d| d.text_color(t.on_accent.opacity(0.85))),
+                            ),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.choice = Some(id);
+                        cx.notify()
+                    }))
+                    .into_any_element(),
+            );
+        }
+        row()
+            .items_stretch()
+            .gap_0()
+            .flex_1()
+            .min_h_0()
+            .child(
+                col()
+                    .id("list")
+                    .role(Role::ListBox)
+                    .aria_label("Tasks")
+                    .track_focus(&self.list)
+                    .tab_index(0)
+                    .w(px(M.sidebar + 20.))
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(t.line)
+                    .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                        let Some(at) = s.picked() else { return };
+                        let next = match e.keystroke.key.as_str() {
+                            "up" => at.saturating_sub(1),
+                            "down" => (at + 1).min(s.jobs.len() - 1),
+                            "home" => 0,
+                            "end" => s.jobs.len() - 1,
+                            _ => return,
+                        };
+                        s.choice = Some(s.jobs[next].id);
+                        s.scrolls[1].scroll_to_item(next);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(self.scrolling(t, "tasks", 1, tasks, cx)),
+            )
+            .child(self.scrolling(
+                t,
+                "detail",
+                2,
+                vec![self.detail(t, picked, cx).into_any_element()],
+                cx,
+            ))
+    }
+
+    fn detail(&self, t: Theme, picked: usize, cx: &mut Context<Self>) -> Div {
+        let r = &self.jobs[picked];
+        let task = &r.task;
+        let (state, symbol, color) = progress(&r.state, t);
+        let when = ago(r.updated);
+        let held = r.state == "approval";
+        let mut ui = col()
+            .p(px(20.))
+            .child(
+                div()
+                    .text_size(px(M.title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(task.goal.clone()),
+            )
+            .child(
+                row()
+                    .gap(px(5.))
+                    .mt(px(3.))
+                    .mb(px(14.))
+                    .text_color(t.muted)
+                    .child(glyph(symbol, color, 14.))
+                    .child(if when.is_empty() {
+                        state.to_string()
+                    } else {
+                        format!("{state}  ·  {when}")
+                    }),
+            );
+        if held || r.state == "paused" {
+            ui = ui.child(
+                col()
+                    .mb(px(18.))
+                    .p(px(14.))
+                    .gap(px(12.))
+                    .rounded(px(M.group))
+                    .border_1()
+                    .border_color(t.warn.opacity(0.6))
+                    .bg(t.warn.opacity(0.1))
+                    .child(match &task.held {
+                        Some(a) => col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Skyhand wants to:"),
+                            )
+                            .child(approval_detail(a)),
+                        None => col().child("This task is paused."),
+                    })
+                    .child(
+                        row()
+                            .justify_end()
+                            .child(
+                                t.button(("deny", r.id as usize), "Deny")
+                                    .on_click(run(cx, Cmd::Review(r.id, false))),
+                            )
+                            .child(
+                                t.primary(
+                                    ("resume", r.id as usize),
+                                    if held { "Approve once" } else { "Resume" },
+                                )
+                                .on_click(run(cx, Cmd::Review(r.id, true))),
+                            ),
+                    ),
+            );
+        } else if let Some(a) = &task.held {
+            ui = ui.child(div().mb(px(14.)).child(approval_detail(a)));
+        }
+        if !task.summary.is_empty() && !(held && task.summary == "Approval required") {
+            ui = ui.child(div().mb(px(18.)).child(task.summary.clone()));
+        }
+        if !task.steps.is_empty() {
+            ui = ui.child(t.group(
+                "Steps",
+                task.steps.iter().enumerate().map(|(i, step)| {
+                    line()
+                        .min_h(px(M.nav))
+                        .py(px(4.))
+                        .child(t.small(format!("{}", i + 1)).w(px(14.)))
+                        .child(div().flex_1().min_w_0().child(step.clone()))
+                }),
+            ));
+        }
+        ui = ui.child(t.small(task_details(task)));
+        if !task.latency_ms.is_empty() {
+            let times: Vec<_> = task.latency_ms.iter().map(u64::to_string).collect();
+            ui = ui.child(t.small(format!("Response times: {} ms", times.join(", "))));
         }
         ui
     }
 }
 
 impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = |state: &str| self.jobs.iter().filter(|r| r.state == state).count();
         if let Some(t) = &self.tray {
             t.update(
@@ -813,67 +1085,70 @@ impl Render for Panel {
                 count("approval"),
             )
         }
-        let view = match self.page {
-            Page::Start => col().child(glyph("mark", ACCENT, 45.)),
-            Page::Permissions => self.permissions(cx),
-            Page::Brains => self.brains(cx),
-            Page::Tasks => self.tasks(cx),
-            Page::Settings => self.settings(cx),
-            Page::Inbox => self.inbox(cx),
-            Page::Schedules => self.schedules(cx),
+        let t = Theme::get(cx);
+        let page = match self.page {
+            Page::Start => col(),
+            Page::Permissions => self.permissions(t, cx),
+            Page::Brains => self.brains(t, window, cx),
+            Page::Tasks => self.tasks(t, window, cx),
+            Page::Settings => self.settings(t, window, cx),
+            Page::Schedules => self.schedules(t, window, cx),
+            Page::Inbox => self.inbox(t, window, cx),
+        };
+        let page = if self.page == Page::Inbox {
+            page
+        } else {
+            // Forms stay readable in a wide window.
+            let form = div()
+                .p(px(20.))
+                .flex()
+                .justify_center()
+                .child(page.w_full().max_w(px(680.)));
+            self.scrolling(t, "content", 0, vec![form.into_any_element()], cx)
         };
         row()
             .gap_0()
+            .items_stretch()
             .size_full()
-            .bg(rgb(BASE))
-            .text_color(rgb(INK))
-            .text_size(px(15.))
+            .text_color(t.ink)
+            .text_size(px(M.text))
+            .line_height(px(M.text + 5.))
             .font_family(".SystemUIFont")
+            .track_focus(&self.focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                if e.keystroke.key == "enter" && s.page == Page::Tasks {
+                if e.keystroke.key == "enter"
+                    && s.page == Page::Tasks
+                    && s.task.focus_handle(cx).is_focused(w)
+                {
                     s.command(Cmd::Submit, w, cx)
                 }
             }))
-            .child(self.sidebar(cx))
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if let Some((area, from, offset, ratio)) = s.grab {
+                    let handle = &s.scrolls[area];
+                    let y = offset - (e.position.y - from) * ratio;
+                    handle.set_offset(point(px(0.), y.clamp(-handle.max_offset().y, px(0.))));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _: &MouseUpEvent, _, _| s.grab = None),
+            )
+            .child(self.sidebar(t, cx))
             .child(
                 col()
                     .flex_1()
-                    .h_full()
                     .min_w_0()
-                    .px(px(38.))
-                    .pt(px(54.))
-                    .pb_6()
-                    .child(
-                        div()
-                            .id("content")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .pr_2()
-                            .child(view),
-                    )
-                    .when(!self.status.is_empty(), |d| {
-                        d.child(label(self.status.clone()).text_color(rgb(0xffd699)))
-                    })
-                    .child(
-                        row()
-                            .mt_2()
-                            .justify_between()
-                            .child(label(if self.prefs.setup {
-                                "Desktop controls"
-                            } else {
-                                "First-time setup"
-                            }))
-                            .child(label(if cfg!(windows) {
-                                "Ctrl + Alt + Esc   Stop task"
-                            } else if cfg!(target_os = "linux") {
-                                "Alt + Esc   Stop task"
-                            } else {
-                                "⌥  Esc   Stop task"
-                            })),
-                    ),
+                    .h_full()
+                    .bg(t.window)
+                    .child(self.toolbar(t, cx))
+                    .child(page)
+                    .child(self.status_bar(t)),
             )
     }
 }
+
 pub struct Pill(pub WeakEntity<Panel>);
 impl Render for Pill {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -886,12 +1161,12 @@ impl Render for Pill {
             window.remove_window();
             return row();
         }
-        let name = s.provider_label();
+        let t = Theme::get(cx);
         let active = s.jobs.iter().find(|r| r.state == "running");
         let name = active
             .filter(|r| !r.task.active.is_empty())
             .map(|r| format!("{}  ·  Step {}", r.task.active, r.task.steps.len() + 1))
-            .unwrap_or(name);
+            .unwrap_or_else(|| s.provider_label());
         let status = if s.mic.is_some() {
             "Listening…"
         } else if s.pending {
@@ -904,45 +1179,77 @@ impl Render for Pill {
             "Open task inbox"
         } else {
             "Ready"
-        };
-        let mode = s.mode;
+        }
+        .to_owned();
+        let listening = s.mic.is_some();
+        let point = s.mode == Mode::Point;
         let click = |cmd: Cmd| {
             let weak = self.0.clone();
             move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |s, cx| s.command(cmd.clone(), w, cx));
             }
         };
+        let weak = self.0.clone();
+        let modes = t.segments(
+            "mode",
+            cx,
+            [("Point".into(), point), ("Act".into(), !point)],
+            move |_: &mut Pill, i, w, cx| {
+                let mode = if i == 0 { Mode::Point } else { Mode::Act };
+                let _ = weak.update(cx, |s, cx| s.command(Cmd::Choose(mode), w, cx));
+            },
+        );
         row()
             .size_full()
-            .px_4()
-            .gap_2()
-            .bg(rgb(BASE))
+            .px(px(12.))
+            .bg(t.window)
             .border_1()
-            .border_color(rgb(LINE))
-            .rounded_full()
-            .text_color(rgb(INK))
-            .text_sm()
-            .child(glyph("mark", ACCENT, 23.))
+            .border_color(t.edge)
+            .rounded(px(if cfg!(windows) { 8. } else { 14. }))
+            .overflow_hidden()
+            .text_color(t.ink)
+            .text_size(px(M.text))
+            .line_height(px(M.text + 4.))
+            .font_family(".SystemUIFont")
+            .child(
+                // Drag the bar by its symbol. The text beside it opens the window.
+                div()
+                    .py(px(10.))
+                    .pr(px(2.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
+                    .child(glyph("mark", t.tint, 20.)),
+            )
             .child(
                 col()
                     .id("open")
+                    .role(Role::Button)
+                    .aria_label("Open Skyhand")
                     .flex_1()
-                    .gap_0()
-                    .overflow_hidden()
-                    .cursor_pointer()
+                    .min_w_0()
+                    .cursor_default()
                     .on_click(click(Cmd::Open))
-                    .child(txt(status.to_owned()).truncate())
-                    .child(label(name).truncate()),
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(status),
+                    )
+                    .child(t.small(name).truncate()),
             )
-            .child(control("voice", "Voice", s.mic.is_some()).on_click(click(Cmd::Mic)))
             .child(
-                control("point", "POINT", mode == Mode::Point)
-                    .on_click(click(Cmd::Choose(Mode::Point))),
+                t.tool(
+                    "voice",
+                    if listening { "Stop listening" } else { "Voice" },
+                    "mic",
+                    listening,
+                )
+                .on_click(click(Cmd::Mic)),
             )
-            .child(control("act", "ACT", mode == Mode::Act).on_click(click(Cmd::Choose(Mode::Act))))
+            .child(modes)
             .child(
-                control("stop", "■  Stop", false)
-                    .text_color(rgb(0xff948b))
+                t.button("stop", "Stop")
+                    .text_color(t.bad)
                     .on_click(click(Cmd::Stop)),
             )
     }
@@ -961,7 +1268,7 @@ mod tests {
             steps: vec!["Click Search in Finder".into()],
             ..Default::default()
         };
-        assert_eq!(task_details(&job), "ACT  ·  Built-in commands  ·  1 step");
+        assert_eq!(task_details(&job), "Act  ·  Built-in commands  ·  1 step");
         let mut request = Approval {
             action: Action::Click { id: 4 },
             target: "Mail · New Message · AXButton Send".into(),

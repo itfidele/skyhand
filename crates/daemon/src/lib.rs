@@ -486,6 +486,15 @@ fn worker(ctl: Control) -> Result<()> {
     }
 }
 pub fn serve() -> Result<()> {
+    // The app starts the agent from a macOS worker thread, where signals are
+    // blocked, and the agent inherits that. It must still stop at logout.
+    #[cfg(unix)]
+    unsafe {
+        let mut stop: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut stop);
+        libc::sigaddset(&mut stop, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &stop, std::ptr::null_mut());
+    }
     let root = home()?;
     let lock = OpenOptions::new()
         .create(true)

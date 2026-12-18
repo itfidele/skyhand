@@ -160,6 +160,15 @@ pub fn approve_notification(id: i64, updated: i64, detail: &str) -> Result<()> {
     Ok(())
 }
 
+/// Desktops have no common place for this, so the default blue is used.
+pub fn accent() -> Option<u32> {
+    None
+}
+
+/// Settings shows the version here. Only macOS has a standard About panel.
+pub fn about() {}
+pub fn finish_menus() {}
+
 /// The microphone has no per-app permission here, so report a usable device.
 pub fn extra_status() -> (bool, bool) {
     let (tx, rx) = mpsc::channel();

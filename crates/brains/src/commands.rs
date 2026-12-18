@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use skyhand_core::{Action, Element, Mode, Observation, Task};
 
-const HELP: &str = "Try “Find Search” in POINT, or “Click Search”, “Focus Name”, “Type hello”, “Scroll down” or “Open Calculator” in ACT.";
+const HELP: &str = "Try “Find Search” in Point, or “Click Search”, “Focus Name”, “Type hello”, “Scroll down” or “Open Calculator” in Act.";
 
 pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
     ensure!(

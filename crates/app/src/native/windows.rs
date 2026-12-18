@@ -253,6 +253,30 @@ pub fn approve_notification(id: i64, updated: i64, detail: &str) -> Result<()> {
     Ok(())
 }
 
+/// The accent color chosen in Windows Settings, as 0xRRGGBB.
+pub fn accent() -> Option<u32> {
+    let mut color = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: reads one DWORD of the user's own theme into a buffer of that size.
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\DWM"),
+            w!("AccentColor"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut color).cast(),
+            &mut size,
+        )
+    };
+    // Stored as 0xAABBGGRR.
+    (code == 0).then(|| color.swap_bytes() >> 8)
+}
+
+/// Settings shows the version here. Only macOS has a standard About panel.
+pub fn about() {}
+pub fn finish_menus() {}
+
 pub fn extra_status() -> (bool, bool) {
     let mut mic = [0u16; 16];
     let mut size = size_of_val(&mic) as u32;

@@ -1,14 +1,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod field;
 mod native;
+mod ui;
 mod views;
 use anyhow::Result;
 use field::Field;
 use gpui::{
-    AnyWindowHandle, App, AssetSource, Bounds, ClickEvent, Context, Div, ElementId, Entity,
-    Focusable, FontWeight, KeyDownEvent, SharedString, Stateful, Svg, TitlebarOptions, WeakEntity,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point,
-    prelude::*, px, rgb, size, svg,
+    Action, AnyWindowHandle, App, AssetSource, Bounds, ClickEvent, Context, Div, Entity,
+    FocusHandle, Focusable, FontWeight, Global, KeyBinding, KeyDownEvent, Menu, MenuItem,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, OsAction, Pixels, Role,
+    ScrollHandle, SharedString, SystemMenuType, TitlebarOptions, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowKind,
+    WindowOptions, actions, div, point, prelude::*, px, size,
 };
 use skyhand_core::{
     COMMANDS, Mode, PRODUCT, Task as Job,
@@ -24,6 +27,33 @@ use std::{
     },
     time::Duration,
 };
+
+actions!(
+    skyhand,
+    [
+        About,
+        Preferences,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Quit,
+        NewTask,
+        CloseWindow,
+        StartTask,
+        StopTask,
+        FloatingBar,
+        Dictate,
+        ShowInbox,
+        ShowSchedules,
+        ShowBrains,
+        ShowPermissions,
+        Minimize,
+        Zoom,
+        Website,
+        FocusNext,
+        FocusPrevious
+    ]
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -116,6 +146,15 @@ struct Panel {
     notified: std::collections::HashSet<(i64, i64)>,
     tracking: Option<i64>,
     persist_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// The task open beside the inbox list.
+    choice: Option<i64>,
+    list: FocusHandle,
+    focus: FocusHandle,
+    /// Page, task list and task detail.
+    scrolls: [ScrollHandle; 3],
+    /// A scrollbar being dragged: its area, the starting pointer and content
+    /// positions, and how far the content moves for each pixel.
+    grab: Option<(usize, Pixels, Pixels, f32)>,
 }
 #[derive(Clone)]
 enum Cmd {
@@ -134,8 +173,8 @@ enum Cmd {
     Pin(String),
     Api(String),
     SaveKey,
-    Speed,
-    Idle,
+    Speed(f32),
+    Idle(u64),
     SaveFilter,
     Example(&'static str),
     Compact,
@@ -146,7 +185,7 @@ enum Cmd {
     Remove(i64),
     Builtin,
     Router,
-    Spend,
+    Spend(f64),
     Sort,
 }
 impl Panel {
@@ -164,7 +203,7 @@ impl Panel {
                 brains: vec![],
                 speech: false,
             },
-            status: "Opening your workspace…".into(),
+            status: "Opening…".into(),
             jobs: vec![],
             mic: None,
             busy: false,
@@ -181,6 +220,11 @@ impl Panel {
             notified: Default::default(),
             tracking: None,
             persist_seq: Default::default(),
+            choice: None,
+            list: cx.focus_handle(),
+            focus: cx.focus_handle(),
+            scrolls: Default::default(),
+            grab: None,
         };
         if cx.is_test() {
             panel.checking = false;
@@ -219,7 +263,7 @@ impl Panel {
                                 "quit" => cx.quit(),
                                 "open" => s.open(cx),
                                 "inbox" => {
-                                    s.page = Page::Inbox;
+                                    s.show_inbox();
                                     s.open(cx)
                                 }
                                 "stop" => s.stop(cx),
@@ -322,6 +366,7 @@ impl Panel {
         if let Some(result) = done {
             self.tracking = None;
             self.page = Page::Inbox;
+            self.choice = Some(result.id);
             self.status.clear();
             // Leave the marker and its target visible. Clicking the floating
             // bar opens the inbox when the user is ready to return.
@@ -331,7 +376,16 @@ impl Panel {
         }
         self.jobs = status.jobs;
         self.schedules = status.schedules;
+        // Keep the open task in place when newer ones arrive, so that nothing
+        // moves under the pointer on its way to a button.
+        self.choice = self.picked().map(|i| self.jobs[i].id);
         cx.notify()
+    }
+    /// Open the inbox at the first task that needs an answer.
+    fn show_inbox(&mut self) {
+        self.page = Page::Inbox;
+        self.choice = None;
+        self.choice = self.picked().map(|i| self.jobs[i].id);
     }
     fn send(&self, req: Request, cx: &mut Context<Self>) {
         self.work(cx, move || request(req), |s, res, cx| s.sync(res, cx));
@@ -433,7 +487,18 @@ impl Panel {
         }
         self.pill = true;
         let owner = cx.weak_entity();
-        let mut bounds = Bounds::centered(None, size(px(546.), px(60.)), cx);
+        let mut bounds = Bounds::centered(
+            None,
+            size(
+                px(if cfg!(target_os = "macos") {
+                    460.
+                } else {
+                    540.
+                }),
+                px(56.),
+            ),
+            cx,
+        );
         bounds.origin.y = px(58.);
         let options = WindowOptions {
             kind: WindowKind::Floating,
@@ -441,6 +506,8 @@ impl Panel {
             focus: false,
             titlebar: None,
             window_background: WindowBackgroundAppearance::Transparent,
+            // The bar draws its own frame. Linux would add a title bar otherwise.
+            window_decorations: Some(WindowDecorations::Client),
             is_resizable: false,
             app_owns_titlebar_drag: true,
             ..Default::default()
@@ -476,7 +543,7 @@ impl Panel {
         }
         if !self.scan.access[1] || (job.mode == Mode::Act && !self.scan.access[2]) {
             self.page = Page::Permissions;
-            self.status = "Enable Accessibility and, for ACT, Input Monitoring.".into();
+            self.status = "Allow Accessibility and, for Act, Input Monitoring.".into();
             return;
         }
         let commands = job.brain == COMMANDS || self.using_commands();
@@ -552,7 +619,27 @@ impl Panel {
         self.status.clear();
         match cmd {
             Cmd::Visit(page) => {
+                if page == Page::Inbox {
+                    self.show_inbox()
+                }
                 self.page = page;
+                let target = match page {
+                    Page::Tasks => self.task.focus_handle(cx),
+                    Page::Inbox => self.list.clone(),
+                    _ => self.focus.clone(),
+                };
+                // Someone moving through the sidebar with Tab keeps their place.
+                let mine = [
+                    self.task.focus_handle(cx),
+                    self.key.focus_handle(cx),
+                    self.filter.focus_handle(cx),
+                    self.cron.focus_handle(cx),
+                    self.list.clone(),
+                    self.focus.clone(),
+                ];
+                if window.focused(cx).is_none_or(|f| mine.contains(&f)) {
+                    window.focus(&target, cx);
+                }
                 if page == Page::Brains && !cx.is_test() {
                     self.refresh(cx);
                 }
@@ -671,22 +758,12 @@ impl Panel {
                     );
                 }
             }
-            Cmd::Speed => {
-                self.prefs.speed = match self.prefs.speed {
-                    1. => 1.5,
-                    1.5 => 2.,
-                    2. => 0.5,
-                    _ => 1.,
-                };
+            Cmd::Speed(v) => {
+                self.prefs.speed = v;
                 self.persist(cx);
             }
-            Cmd::Idle => {
-                self.prefs.idle = match self.prefs.idle {
-                    60 => 120,
-                    120 => 300,
-                    300 => 30,
-                    _ => 60,
-                };
+            Cmd::Idle(v) => {
+                self.prefs.idle = v;
                 self.persist(cx);
             }
             Cmd::SaveFilter => {
@@ -749,13 +826,8 @@ impl Panel {
                 self.prefs.sort_pdfs = !self.prefs.sort_pdfs;
                 self.persist(cx);
             }
-            Cmd::Spend => {
-                self.prefs.spend = match self.prefs.spend {
-                    1. => 2.,
-                    2. => 5.,
-                    5. => 0.25,
-                    _ => 1.,
-                };
+            Cmd::Spend(v) => {
+                self.prefs.spend = v;
                 self.persist(cx);
             }
             Cmd::Builtin => {
@@ -800,38 +872,223 @@ fn main() -> Result<()> {
         Some("__daemon") => return skyhand_daemon::serve(),
         _ => {}
     }
-    gpui_platform::application().with_assets(Art).run(|cx| {
+    let app = gpui_platform::application().with_assets(Art);
+    // Clicking the Dock icon brings back a window that was closed.
+    app.on_reopen(|cx| with_panel(cx, |s, _, cx| s.open(cx)));
+    app.run(|cx| {
         field::bind(cx);
-        let bounds = Bounds::centered(None, size(px(930.), px(676.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(815.), px(590.))),
-            app_id: Some(skyhand_core::APP_ID.into()),
-            titlebar: Some(TitlebarOptions {
-                title: Some(PRODUCT.into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(20.), px(20.))),
-            }),
-            ..Default::default()
-        };
-        cx.open_window(options, |window, cx| {
-            let panel = cx.new(|cx| Panel::init(window.window_handle(), cx));
-            let weak = panel.downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                // Without a tray there would be no way back, nor a way to quit.
-                if weak.upgrade().is_none_or(|p| p.read(cx).tray.is_none()) {
-                    cx.quit();
-                    return true;
-                }
-                window.minimize_window();
-                false
-            });
-            panel
-        })
-        .detach_and_log_err(cx);
+        commands(cx);
+        cx.open_window(window_options(cx), front)
+            .detach_and_log_err(cx);
         cx.activate(true);
     });
     Ok(())
+}
+
+/// The main window's content, for commands that come from outside it.
+struct Front(WeakEntity<Panel>);
+impl Global for Front {}
+
+fn with_panel(
+    cx: &mut App,
+    f: impl FnOnce(&mut Panel, &mut Window, &mut Context<Panel>) + 'static,
+) {
+    let Some(panel) = cx.try_global::<Front>().and_then(|f| f.0.upgrade()) else {
+        return;
+    };
+    // A shortcut arrives while its window is being updated, and a click on the
+    // Dock icon arrives outside any update. Its own task suits both.
+    cx.spawn(async move |cx| {
+        cx.update(|cx| {
+            let main = panel.read(cx).main;
+            let _ = main.update(cx, |_, window, cx| {
+                panel.update(cx, |s, cx| f(s, window, cx))
+            });
+        })
+    })
+    .detach();
+}
+
+fn on<A: Action>(
+    cx: &mut App,
+    f: impl Fn(&mut Panel, &mut Window, &mut Context<Panel>) + Copy + 'static,
+) {
+    cx.on_action(move |_: &A, cx| with_panel(cx, f));
+}
+
+/// Register a command that brings the window forward at a page.
+fn visits<A: Action>(cx: &mut App, page: Page) {
+    on::<A>(cx, move |s, w, cx| {
+        s.command(Cmd::Visit(page), w, cx);
+        s.open(cx);
+    });
+}
+
+/// Shortcuts for every system, and the menu bar on the Mac.
+fn commands(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &About, _| native::about());
+    cx.on_action(|_: &Website, cx| cx.open_url(env!("CARGO_PKG_REPOSITORY")));
+    visits::<NewTask>(cx, Page::Tasks);
+    visits::<ShowInbox>(cx, Page::Inbox);
+    visits::<ShowSchedules>(cx, Page::Schedules);
+    visits::<ShowBrains>(cx, Page::Brains);
+    visits::<ShowPermissions>(cx, Page::Permissions);
+    visits::<Preferences>(cx, Page::Settings);
+    on::<CloseWindow>(cx, |s, w, cx| {
+        if put_away(s.tray.is_some(), w, cx) {
+            w.remove_window()
+        }
+    });
+    on::<StartTask>(cx, |s, w, cx| {
+        // Elsewhere the task text is out of sight.
+        if s.page == Page::Tasks {
+            s.command(Cmd::Submit, w, cx)
+        }
+    });
+    on::<StopTask>(cx, |s, w, cx| s.command(Cmd::Stop, w, cx));
+    on::<FloatingBar>(cx, |s, w, cx| s.command(Cmd::Compact, w, cx));
+    on::<Dictate>(cx, |s, w, cx| s.command(Cmd::Mic, w, cx));
+    on::<Minimize>(cx, |_, w, _| w.minimize_window());
+    on::<Zoom>(cx, |_, w, _| w.zoom_window());
+    on::<FocusNext>(cx, |_, w, cx| w.focus_next(cx));
+    on::<FocusPrevious>(cx, |_, w, cx| w.focus_prev(cx));
+    cx.bind_keys([
+        KeyBinding::new(ui::chord!("n"), NewTask, None),
+        KeyBinding::new(ui::chord!("w"), CloseWindow, None),
+        KeyBinding::new(ui::chord!("q"), Quit, None),
+        KeyBinding::new(ui::chord!(","), Preferences, None),
+        KeyBinding::new(ui::chord!("enter"), StartTask, None),
+        KeyBinding::new(ui::chord!("."), StopTask, None),
+        KeyBinding::new(ui::chord!("shift-f"), FloatingBar, None),
+        KeyBinding::new(ui::chord!("shift-d"), Dictate, None),
+        KeyBinding::new(ui::chord!("1"), NewTask, None),
+        KeyBinding::new(ui::chord!("2"), ShowInbox, None),
+        KeyBinding::new(ui::chord!("3"), ShowSchedules, None),
+        KeyBinding::new(ui::chord!("4"), ShowBrains, None),
+        KeyBinding::new(ui::chord!("5"), ShowPermissions, None),
+        KeyBinding::new("tab", FocusNext, None),
+        KeyBinding::new("shift-tab", FocusPrevious, None),
+    ]);
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    cx.bind_keys([
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+    ]);
+    cx.set_menus([
+        Menu::new(PRODUCT).items([
+            MenuItem::action("About Skyhand", About),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", Preferences),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Skyhand", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit Skyhand", Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("New Task", NewTask),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", field::Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", field::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", field::CutText, OsAction::Cut),
+            MenuItem::os_action("Copy", field::CopyText, OsAction::Copy),
+            MenuItem::os_action("Paste", field::Insert, OsAction::Paste),
+            MenuItem::os_action("Select All", field::All, OsAction::SelectAll),
+        ]),
+        Menu::new("Task").items([
+            MenuItem::action("Start", StartTask),
+            MenuItem::action("Stop", StopTask),
+            MenuItem::separator(),
+            MenuItem::action("Dictate", Dictate),
+            MenuItem::action("Show Floating Bar", FloatingBar),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Task Inbox", ShowInbox),
+            MenuItem::action("Schedules", ShowSchedules),
+            MenuItem::action("Brains", ShowBrains),
+            MenuItem::action("Permissions", ShowPermissions),
+        ]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+        ]),
+        Menu::new("Help").items([MenuItem::action("Skyhand on GitHub", Website)]),
+    ]);
+    native::finish_menus();
+}
+
+fn window_options(cx: &App) -> WindowOptions {
+    let mac = cfg!(target_os = "macos");
+    let bounds = Bounds::centered(None, size(px(860.), px(600.)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(720.), px(480.))),
+        app_id: Some(skyhand_core::APP_ID.into()),
+        // On the Mac the toolbar shares the title bar. Windows and Linux keep
+        // the title bar that the system draws, with its own buttons.
+        titlebar: Some(TitlebarOptions {
+            title: Some(PRODUCT.into()),
+            appears_transparent: mac,
+            traffic_light_position: mac.then(|| point(px(19.), px(19.))),
+        }),
+        app_owns_titlebar_drag: mac,
+        window_background: if mac {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
+        ..Default::default()
+    }
+}
+
+/// Hide the window but keep the app available. Returns true when the window
+/// should close for good.
+fn put_away(tray: bool, window: &mut Window, cx: &mut App) -> bool {
+    // Without a tray there would be no way back, nor a way to quit.
+    if !tray {
+        cx.quit();
+        return true;
+    }
+    if cfg!(target_os = "macos") {
+        cx.hide()
+    } else {
+        window.minimize_window()
+    }
+    false
+}
+
+/// Fill the main window.
+fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
+    let panel = cx.new(|cx| {
+        cx.observe_window_appearance(window, |_, w, cx| ui::Theme::sync(w, cx))
+            .detach();
+        cx.observe_window_activation(window, |_, w, cx| ui::Theme::sync(w, cx))
+            .detach();
+        Panel::init(window.window_handle(), cx)
+    });
+    cx.set_global(Front(panel.downgrade()));
+    ui::Theme::sync(window, cx);
+    window.focus(&panel.read(cx).task.focus_handle(cx), cx);
+    let weak = panel.downgrade();
+    window.on_window_should_close(cx, move |window, cx| {
+        let tray = weak.upgrade().is_some_and(|p| p.read(cx).tray.is_some());
+        put_away(tray, window, cx)
+    });
+    panel
 }
 
 #[cfg(test)]
@@ -858,7 +1115,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("New task  →").is_some());
+        assert!(cx.debug_bounds("Continue").is_some());
     }
     #[gpui::test]
     fn pointing_leaves_the_target_visible(cx: &mut TestAppContext) {
@@ -890,9 +1147,9 @@ mod tests {
         let (p, _) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update(cx, |p, _| p.pill = true);
         let (_, cx) = cx.add_window_view(|_, _| views::Pill(p.downgrade()));
-        click(cx, "ACT");
+        click(cx, "Act");
         p.update(cx, |p, _| assert_eq!(p.mode, Mode::Act));
-        click(cx, "POINT");
+        click(cx, "Point");
         p.update(cx, |p, _| assert_eq!(p.mode, Mode::Point));
     }
     #[gpui::test]
@@ -901,6 +1158,65 @@ mod tests {
         click(cx, "Brains");
         p.update(cx, |p, _| assert!(p.page == Page::Brains));
         assert!(cx.debug_bounds("Detect again").is_some());
+    }
+    #[gpui::test]
+    fn menu_commands_reach_the_window(cx: &mut TestAppContext) {
+        cx.update(commands);
+        let (p, cx) = cx.add_window_view(|w, cx| {
+            let panel = Panel::init(w.window_handle(), cx);
+            let weak = cx.weak_entity();
+            cx.set_global(Front(weak));
+            panel
+        });
+        cx.simulate_keystrokes(ui::chord!("3"));
+        p.update(cx, |p, _| assert!(p.page == Page::Schedules));
+        cx.dispatch_action(Preferences);
+        p.update(cx, |p, _| assert!(p.page == Page::Settings));
+        // A new task is ready for typing, and Enter starts it.
+        cx.simulate_keystrokes(ui::chord!("n"));
+        cx.simulate_input("Find Save");
+        cx.simulate_keystrokes("enter");
+        p.update(cx, |p, cx| {
+            assert_eq!(p.task.read(cx).value(), "Find Save");
+            assert!(p.page == Page::Permissions && !p.status.is_empty());
+        });
+    }
+    #[gpui::test]
+    fn the_open_task_stays_put_and_return_never_approves(cx: &mut TestAppContext) {
+        let record = |id, state: &str| Record {
+            id,
+            state: state.into(),
+            updated: id,
+            task: Job::default(),
+        };
+        let status = |jobs| Status {
+            jobs,
+            ..Default::default()
+        };
+        cx.update(commands);
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            p.sync(status(vec![record(2, "done"), record(1, "approval")]), cx)
+        });
+        click(cx, "Task inbox");
+        p.update(cx, |p, cx| {
+            assert_eq!(p.choice, Some(1));
+            let jobs = vec![
+                record(3, "approval"),
+                record(2, "done"),
+                record(1, "approval"),
+            ];
+            p.sync(status(jobs), cx);
+            assert_eq!(p.choice, Some(1));
+            p.status = "untouched".into();
+        });
+        cx.simulate_keystrokes("enter");
+        p.update(cx, |p, _| {
+            assert_eq!(p.status, "untouched");
+            assert!(p.page == Page::Inbox && !p.pill && !p.busy);
+        });
+        cx.simulate_keystrokes("up");
+        p.update(cx, |p, _| assert_eq!(p.choice, Some(2)));
     }
     #[gpui::test]
     fn inbox(cx: &mut TestAppContext) {

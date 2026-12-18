@@ -2,30 +2,41 @@
 //! pattern (see gpui 0.3.0 examples/input.rs, copyright 2022–2025 Zed
 //! Industries, Inc., Apache-2.0, https://www.apache.org/licenses/LICENSE-2.0).
 //! The canvas, scrolling, secret handling and anchor/caret model are local.
+use crate::ui::{M, Theme, chord, word};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
     FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ShapedLine, TextAlign, TextRun, UTF16Selection, Window, actions, canvas, div,
-    fill, point, prelude::*, px, rgb, rgba, size,
+    Pixels, Point, ShapedLine, Task, TextAlign, TextRun, UTF16Selection, Window, actions, canvas,
+    div, fill, point, prelude::*, px, size,
 };
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     skyhand_field,
     [
         Erase,
+        EraseWord,
+        EraseLine,
         Remove,
         Previous,
         Next,
+        PreviousWord,
+        NextWord,
         ExtendLeft,
         ExtendRight,
+        ExtendWordLeft,
+        ExtendWordRight,
+        ExtendStart,
+        ExtendEnd,
         All,
         Start,
         End,
         Insert,
         CopyText,
-        CutText
+        CutText,
+        Undo,
+        Redo
     ]
 );
 
@@ -40,19 +51,34 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("shift-right", ExtendRight, context),
         KeyBinding::new("home", Start, context),
         KeyBinding::new("end", End, context),
-        KeyBinding::new("cmd-left", Start, context),
-        KeyBinding::new("cmd-right", End, context),
+        KeyBinding::new("shift-home", ExtendStart, context),
+        KeyBinding::new("shift-end", ExtendEnd, context),
+        KeyBinding::new(chord!("z"), Undo, context),
+        KeyBinding::new(chord!("shift-z"), Redo, context),
     ]);
-    let [all, copy, paste, cut] = if cfg!(target_os = "macos") {
-        ["cmd-a", "cmd-c", "cmd-v", "cmd-x"]
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("cmd-left", Start, context),
+            KeyBinding::new("cmd-right", End, context),
+            KeyBinding::new("up", Start, context),
+            KeyBinding::new("down", End, context),
+            KeyBinding::new("cmd-shift-left", ExtendStart, context),
+            KeyBinding::new("cmd-shift-right", ExtendEnd, context),
+            KeyBinding::new("cmd-backspace", EraseLine, context),
+        ]);
     } else {
-        ["ctrl-a", "ctrl-c", "ctrl-v", "ctrl-x"]
-    };
+        cx.bind_keys([KeyBinding::new("ctrl-y", Redo, context)]);
+    }
     cx.bind_keys([
-        KeyBinding::new(all, All, context),
-        KeyBinding::new(copy, CopyText, context),
-        KeyBinding::new(paste, Insert, context),
-        KeyBinding::new(cut, CutText, context),
+        KeyBinding::new(word!("left"), PreviousWord, context),
+        KeyBinding::new(word!("right"), NextWord, context),
+        KeyBinding::new(word!("shift-left"), ExtendWordLeft, context),
+        KeyBinding::new(word!("shift-right"), ExtendWordRight, context),
+        KeyBinding::new(word!("backspace"), EraseWord, context),
+        KeyBinding::new(chord!("a"), All, context),
+        KeyBinding::new(chord!("c"), CopyText, context),
+        KeyBinding::new(chord!("v"), Insert, context),
+        KeyBinding::new(chord!("x"), CutText, context),
     ]);
 }
 
@@ -68,7 +94,18 @@ pub struct Field {
     dragging: bool,
     scroll: Pixels,
     layout: Option<(ShapedLine, Point<Pixels>)>,
+    /// Earlier texts with their caret. Secrets are never kept here.
+    undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
+    /// The last edit typed one character, so the next one extends it.
+    typing: bool,
+    lit: bool,
+    touched: bool,
+    blink: Option<Task<()>>,
 }
+
+/// Height of the text line inside a field.
+const LINE: f32 = M.text + 7.;
 
 fn byte(text: &str, units: usize) -> usize {
     let mut count = 0;
@@ -99,6 +136,12 @@ impl Field {
             dragging: false,
             scroll: px(0.),
             layout: None,
+            undo: vec![],
+            redo: vec![],
+            typing: false,
+            lit: true,
+            touched: false,
+            blink: None,
         }
     }
     pub fn value(&self) -> String {
@@ -111,6 +154,9 @@ impl Field {
         self.marked = None;
         self.layout = None;
         self.scroll = px(0.);
+        self.undo.clear();
+        self.redo.clear();
+        self.typing = false;
         cx.notify();
     }
     fn shown(&self, s: &str) -> String {
@@ -155,6 +201,8 @@ impl Field {
         if !extend {
             self.anchor = index;
         }
+        self.typing = false;
+        self.wake();
         w.notify_text_selection_changed(&self.focus);
         cx.notify()
     }
@@ -177,6 +225,69 @@ impl Field {
         };
         self.move_to(target, extend, w, cx)
     }
+    /// The start of the word before the caret, or the end of the one after it.
+    /// Word positions inside a secret would reveal its structure.
+    fn word(&self, forward: bool) -> usize {
+        if self.secret {
+            return if forward { self.text.len() } else { 0 };
+        }
+        let mut words = self.text.unicode_word_indices();
+        if forward {
+            words
+                .map(|(i, w)| i + w.len())
+                .find(|end| *end > self.caret)
+                .unwrap_or(self.text.len())
+        } else {
+            words.rfind(|(i, _)| *i < self.caret).map_or(0, |(i, _)| i)
+        }
+    }
+    fn erase_to(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.anchor == self.caret {
+            self.anchor = index;
+        }
+        self.replace_text_in_range(None, "", w, cx);
+    }
+    /// Keep the caret visible while it moves, then resume blinking.
+    fn wake(&mut self) {
+        self.lit = true;
+        self.touched = true;
+    }
+    fn beat(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if !focused {
+            self.blink = None;
+            self.lit = true;
+        } else if self.blink.is_none() {
+            self.blink = Some(cx.spawn(async move |field, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(530))
+                        .await;
+                    let next = field.update(cx, |f, cx| {
+                        f.lit = std::mem::take(&mut f.touched) || !f.lit;
+                        cx.notify();
+                    });
+                    if next.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+    fn restore(&mut self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let (from, to) = if back {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        let Some((text, caret)) = from.pop() else {
+            return;
+        };
+        to.push((std::mem::replace(&mut self.text, text), self.caret));
+        self.marked = None;
+        self.layout = None;
+        self.move_to(caret, false, w, cx);
+        w.notify_text_input_changed(&self.focus);
+    }
     fn erase(&mut self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.anchor == self.caret {
             self.anchor = self.neighbor(forward);
@@ -196,6 +307,16 @@ impl Field {
             .or(self.marked.take())
             .unwrap_or_else(|| self.selection());
         let insert = single_line(s);
+        let typing = range.is_empty() && insert.graphemes(true).count() == 1;
+        if !self.secret && !(typing && self.typing) {
+            self.undo.push((self.text.clone(), self.caret));
+            if self.undo.len() > 100 {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.typing = typing;
+        self.wake();
         self.text.replace_range(range.clone(), &insert);
         self.caret = range.start + insert.len();
         self.anchor = self.caret;
@@ -267,6 +388,10 @@ impl EntityInputHandler for Field {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Some systems send Enter as text once its key press is handled.
+        if matches!(s, "\n" | "\r" | "\r\n") {
+            return;
+        }
         self.edit(r, s);
         w.notify_text_input_changed(&self.focus);
         cx.notify()
@@ -325,6 +450,7 @@ impl EntityInputHandler for Field {
 
 impl Field {
     fn paint(&mut self, b: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
+        let t = Theme::get(cx);
         let empty = self.text.is_empty();
         let text = if empty {
             self.placeholder.clone()
@@ -334,14 +460,14 @@ impl Field {
         let run = TextRun {
             len: text.len(),
             font: w.text_style().font(),
-            color: rgb(if empty { 0x8596b0 } else { 0xf6f8fc }).into(),
+            color: if empty { t.muted } else { t.ink }.into(),
             background_color: None,
             underline: None,
             strikethrough: None,
         };
         let line = w
             .text_system()
-            .shape_line(text.into(), px(16.), &[run], None);
+            .shape_line(text.into(), px(M.text), &[run], None);
         let caret = line.x_for_index(self.shown_index(self.caret));
         let width = (b.size.width - px(2.)).max(px(0.));
         self.scroll = self
@@ -359,24 +485,34 @@ impl Field {
             )
         };
         if self.focus.is_focused(w) {
-            if self.caret == self.anchor {
+            if self.caret != self.anchor {
+                let color = if t.active {
+                    t.accent.opacity(0.35)
+                } else {
+                    t.fill
+                };
+                w.paint_quad(fill(
+                    highlight(self.selection(), px(1.), b.size.height - px(2.)),
+                    color,
+                ));
+            } else if self.lit && t.active {
+                let color = if cfg!(target_os = "macos") {
+                    t.accent
+                } else {
+                    t.ink
+                };
                 w.paint_quad(fill(
                     Bounds::new(
-                        point(origin.x + caret, b.top() + px(4.)),
-                        size(px(2.), px(20.)),
+                        point(origin.x + caret, b.top() + px(2.)),
+                        size(px(1.5), b.size.height - px(4.)),
                     ),
-                    rgb(0xb9f65a),
-                ));
-            } else {
-                w.paint_quad(fill(
-                    highlight(self.selection(), px(2.), px(24.)),
-                    rgba(0xb9f65a42),
+                    color,
                 ));
             }
             if let Some(range) = &self.marked {
                 w.paint_quad(fill(
-                    highlight(range.clone(), px(24.), px(1.)),
-                    rgb(0xb9f65a),
+                    highlight(range.clone(), b.size.height - px(2.), px(1.)),
+                    t.ink,
                 ));
             }
         }
@@ -389,7 +525,9 @@ impl Field {
 }
 
 impl Render for Field {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus.is_focused(window) && Theme::get(cx).active;
+        self.beat(focused, cx);
         let handle = self.focus.clone();
         let field = cx.entity();
         div()
@@ -397,9 +535,9 @@ impl Render for Field {
             .track_focus(&self.focus)
             .w_full()
             .min_w_0()
-            .h(px(28.))
+            .h(px(LINE))
+            .line_height(px(LINE))
             .overflow_hidden()
-            .bg(rgb(0x101e34))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(|f, _: &Erase, w, cx| f.erase(false, w, cx)))
             .on_action(cx.listener(|f, _: &Remove, w, cx| f.erase(true, w, cx)))
@@ -407,6 +545,22 @@ impl Render for Field {
             .on_action(cx.listener(|f, _: &Next, w, cx| f.step(true, false, w, cx)))
             .on_action(cx.listener(|f, _: &ExtendLeft, w, cx| f.step(false, true, w, cx)))
             .on_action(cx.listener(|f, _: &ExtendRight, w, cx| f.step(true, true, w, cx)))
+            .on_action(
+                cx.listener(|f, _: &PreviousWord, w, cx| f.move_to(f.word(false), false, w, cx)),
+            )
+            .on_action(cx.listener(|f, _: &NextWord, w, cx| f.move_to(f.word(true), false, w, cx)))
+            .on_action(
+                cx.listener(|f, _: &ExtendWordLeft, w, cx| f.move_to(f.word(false), true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|f, _: &ExtendWordRight, w, cx| f.move_to(f.word(true), true, w, cx)),
+            )
+            .on_action(cx.listener(|f, _: &ExtendStart, w, cx| f.move_to(0, true, w, cx)))
+            .on_action(cx.listener(|f, _: &ExtendEnd, w, cx| f.move_to(f.text.len(), true, w, cx)))
+            .on_action(cx.listener(|f, _: &EraseWord, w, cx| f.erase_to(f.word(false), w, cx)))
+            .on_action(cx.listener(|f, _: &EraseLine, w, cx| f.erase_to(0, w, cx)))
+            .on_action(cx.listener(|f, _: &Undo, w, cx| f.restore(true, w, cx)))
+            .on_action(cx.listener(|f, _: &Redo, w, cx| f.restore(false, w, cx)))
             .on_action(cx.listener(|f, _: &All, w, cx| {
                 f.anchor = 0;
                 f.move_to(f.text.len(), true, w, cx)
@@ -431,7 +585,15 @@ impl Render for Field {
                     w.focus(&f.focus, cx);
                     w.request_virtual_keyboard();
                     f.dragging = true;
-                    if event.click_count >= 2 {
+                    cx.stop_propagation();
+                    if event.click_count == 2 {
+                        f.caret = f.hit(event.position);
+                        // Step past the click so that its own word is found.
+                        let end = f.word(true);
+                        f.caret = end;
+                        f.anchor = f.word(false);
+                        f.move_to(end, true, w, cx)
+                    } else if event.click_count > 2 {
                         f.anchor = 0;
                         f.move_to(f.text.len(), true, w, cx)
                     } else {
@@ -509,5 +671,35 @@ mod tests {
             "ctrl-v"
         });
         field.update(cx, |f, _| assert_eq!(f.value(), "absample"));
+    }
+    #[gpui::test]
+    fn undo_restores_whole_words_and_never_keeps_secrets(cx: &mut TestAppContext) {
+        cx.update(bind);
+        for secret in [false, true] {
+            let (field, cx) = cx.add_window_view(|_, cx| Field::new("Task", secret, cx));
+            field.update_in(cx, |f, w, cx| w.focus(&f.focus, cx));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("o n e space t w o");
+            let word = if cfg!(target_os = "macos") {
+                "alt"
+            } else {
+                "ctrl"
+            };
+            cx.simulate_keystrokes(&format!("{word}-backspace"));
+            field.update(cx, |f, _| {
+                assert_eq!(f.value(), if secret { "" } else { "one " });
+                assert!(!secret || f.undo.is_empty());
+            });
+            cx.simulate_keystrokes("secondary-z");
+            field.update(cx, |f, _| {
+                assert_eq!(f.value(), if secret { "" } else { "one two" })
+            });
+            if !secret {
+                cx.simulate_keystrokes("secondary-z");
+                field.update(cx, |f, _| assert_eq!(f.value(), ""));
+                cx.simulate_keystrokes("secondary-shift-z");
+                field.update(cx, |f, _| assert_eq!(f.value(), "one two"));
+            }
+        }
     }
 }

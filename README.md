@@ -25,18 +25,18 @@ AI models are optional.
 
 <p align="center">
   <a href="assets/screenshots/new-task.png">
-    <img src="assets/screenshots/new-task.png" width="780" alt="Skyhand on macOS with Find Search entered in New task and POINT selected.">
+    <img src="assets/screenshots/new-task.png" width="780" alt="Skyhand on macOS with Find Search entered in New task and Point selected.">
   </a>
 </p>
 
 | Mode | Try this | What happens |
 | --- | --- | --- |
-| **POINT** | `Find Search` | An on-screen pointer highlights the matching control without clicking it. |
-| **ACT** | `Click Search` | Skyhand clicks the named control if it can identify it. Sensitive actions pause for approval. |
+| **Point** | `Find Search` | An on-screen pointer highlights the matching control without clicking it. |
+| **Act** | `Click Search` | Skyhand clicks the named control if it can identify it. Sensitive actions pause for approval. |
 
 > [!IMPORTANT]
-> Start with **POINT** in a window that contains no sensitive information.
-> Supervise **ACT**. Models can choose the wrong control, and automatic checks
+> Start with **Point** in a window that contains no sensitive information.
+> Supervise **Act**. Models can choose the wrong control, and automatic checks
 > can miss sensitive content or risky actions.
 
 ## Installation
@@ -69,9 +69,9 @@ prompt before opening a download.
    different name, substitute that name in the command below.
 2. Launch Skyhand. In **Permissions**, enable **Accessibility** for finding
    controls. **Screen Recording** lets Skyhand use screenshots when needed.
-   **Input Monitoring** is required for ACT. Click **Check again** after changes.
-3. Click **New task**. Leave **POINT** selected and enter `Find Search`.
-4. Click **Point**, then switch back to the file manager within **three seconds**.
+   **Input Monitoring** is required for Act. Click **Check again** after changes.
+3. Click **New task**. Leave **Point** selected and enter `Find Search`.
+4. Click **Start**, then switch to that window within **three seconds**.
    Look for the pointer and caption. Click **Open task inbox** on the floating
    bar to see the result.
 
@@ -83,19 +83,19 @@ Skyhand stops if it cannot identify a unique match.
 
 | Mode | Example | Use it to |
 | --- | --- | --- |
-| POINT | `Find Save` or `Point to Settings` | Locate a visible control. |
-| ACT | `Focus Name` | Place focus in an editable field called Name. |
-| ACT | `Type quarterly report` | Enter plain text into the focused field. |
-| ACT | `Scroll down` or `Scroll up one page` | Scroll within the active window. |
-| ACT | `Open Calculator` | Open a supported app if available on the computer. |
+| Point | `Find Save` or `Point to Settings` | Locate a visible control. |
+| Act | `Focus Name` | Place focus in an editable field called Name. |
+| Act | `Type quarterly report` | Enter plain text into the focused field. |
+| Act | `Scroll down` or `Scroll up one page` | Scroll within the active window. |
+| Act | `Open Calculator` | Open a supported app if available on the computer. |
 
-Try ACT in a disposable document first. Read the proposed action and target
+Try Act in a disposable document first. Read the proposed action and target
 before choosing **Approve once** or **Deny**. If the window changes, Skyhand
 may ask you to start again.
 
 ### Stop or take over
 
-Mouse or keyboard input pauses ACT. A paused task can resume after you go idle.
+Mouse or keyboard input pauses Act. A paused task can resume after you go idle.
 Use **Stop** on the floating bar to cancel work, or use **Stop all** in the
 tray menu to clear pending work. With input monitoring active, the keyboard
 shortcut stops the active task.
@@ -103,6 +103,17 @@ shortcut stops the active task.
 | macOS | Windows | Linux |
 | --- | --- | --- |
 | <kbd>Option</kbd> + <kbd>Esc</kbd> | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Esc</kbd> | <kbd>Alt</kbd> + <kbd>Esc</kbd> |
+
+### Keyboard shortcuts
+
+| Action | macOS | Windows and Linux |
+| --- | --- | --- |
+| New task | <kbd>⌘</kbd> + <kbd>N</kbd> | <kbd>Ctrl</kbd> + <kbd>N</kbd> |
+| Task inbox, Schedules, Brains, Permissions | <kbd>⌘</kbd> + <kbd>2</kbd> to <kbd>5</kbd> | <kbd>Ctrl</kbd> + <kbd>2</kbd> to <kbd>5</kbd> |
+| Settings | <kbd>⌘</kbd> + <kbd>,</kbd> | <kbd>Ctrl</kbd> + <kbd>,</kbd> |
+| Dictate a task | <kbd>⌘</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd> | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd> |
+| Show the floating bar | <kbd>⌘</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> |
+| Quit | <kbd>⌘</kbd> + <kbd>Q</kbd> | <kbd>Ctrl</kbd> + <kbd>Q</kbd> |
 
 Closing the main window can leave the background agent running. Remove a
 recurring rule in **Schedules** to prevent future runs.
@@ -142,10 +153,10 @@ send data elsewhere.
 ### Voice and schedules
 
 - **Voice input** uses local Whisper transcription. In **Settings**, download
-  the speech model (about 78 MB), allow microphone access and choose **Voice**.
+  the speech model (about 78 MB), allow microphone access and click the microphone in **New task**.
   Review the text before submitting a new task. For spoken results, see
   [Kokoro setup](TTS.md).
-- **Schedules** runs ACT tasks through the background agent. Use a five-field
+- **Schedules** runs Act tasks through the background agent. Use a five-field
   cron expression such as `0 8 * * 1-5` for weekdays at 8 AM local time,
   `time:08:00` for every morning, `app:Finder` for a focus change or
   `folder:~/Downloads` for newly detected files. Review background activity in
@@ -196,7 +207,7 @@ skyhand run "Show me the search field" --brain commands
 skyhand mcp
 ```
 
-`run` defaults to POINT. In an interactive terminal, you have three seconds
+`run` defaults to Point. In an interactive terminal, you have three seconds
 to focus the target window. Scripts should focus the window before calling
 `run`. Use the desktop app for tasks that need interactive approvals.
 `skyhand mcp` starts a stdio server with input disabled by default. Run
@@ -208,7 +219,7 @@ to focus the target window. Scripts should focus the window before calling
 | --- | --- |
 | An optional model is missing | Start its server and choose **Detect again**. Built-in commands work on their own. |
 | The target window is blocked | Switch away from the terminal or protected app. Check **Permissions** and confirm the target exposes accessible controls. |
-| ACT pauses immediately | Check Input Monitoring. Switch to the target during the countdown, then leave the mouse and keyboard idle. |
+| Act pauses immediately | Check Input Monitoring. Switch to the target during the countdown, then leave the mouse and keyboard idle. |
 | The window stays black on Ubuntu 22.04 or Debian 12 | This happens without a graphics card, for example in a virtual machine. Start Skyhand with `VK_ICD_FILENAMES=/none skyhand-app`. |
 | An upgrade cannot replace the agent | Finish active tasks, quit Skyhand from the tray, then retry. If an older background process is still active, restart the computer. |
 

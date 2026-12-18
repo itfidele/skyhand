@@ -1,6 +1,8 @@
 //! Tray callbacks post commands to a local channel. Only the foreground GPUI
 //! executor drains it, so native callbacks cannot reenter GPUI during a menu action.
-pub use platform::{Tray, approve_notification, extra_status, install, permission};
+pub use platform::{
+    Tray, about, accent, approve_notification, extra_status, finish_menus, install, permission,
+};
 
 std::cfg_select! {
     target_os = "macos" => {
@@ -11,7 +13,7 @@ std::cfg_select! {
                 AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::{Bool, ProtocolObject}, sel,
             };
             use objc2_app_kit::{
-                NSCellImagePosition, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton,
+                NSApplication, NSCellImagePosition, NSColor, NSColorSpace, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton,
                 NSStatusItem, NSVariableStatusItemLength,
             };
             use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
@@ -159,6 +161,36 @@ std::cfg_select! {
                 center.addNotificationRequest_withCompletionHandler(&request, Some(&callback));
                 ensure!(rx.recv_timeout(Duration::from_secs(3))?, "macOS rejected the notification");
                 Ok(())
+            }
+
+            /// The accent color chosen in System Settings, as 0xRRGGBB.
+            pub fn accent() -> Option<u32> {
+                let color = NSColor::controlAccentColor()
+                    .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
+                let part = |v: f64| (v.clamp(0., 1.) * 255.).round() as u32;
+                Some(part(color.redComponent()) << 16 | part(color.greenComponent()) << 8 | part(color.blueComponent()))
+            }
+
+            pub fn about() {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    NSApplication::sharedApplication(mtm).orderFrontStandardAboutPanel(None);
+                }
+            }
+
+            /// GPUI names the Return key in menus, where macOS expects its character.
+            pub fn finish_menus() {
+                let Some(menu) = MainThreadMarker::new()
+                    .and_then(|mtm| NSApplication::sharedApplication(mtm).mainMenu())
+                else {
+                    return;
+                };
+                for submenu in menu.itemArray().iter().filter_map(|i| i.submenu()) {
+                    for item in submenu.itemArray() {
+                        if item.keyEquivalent().to_string() == "enter" {
+                            item.setKeyEquivalent(&NSString::from_str("\r"));
+                        }
+                    }
+                }
             }
 
             pub struct Tray {
@@ -382,6 +414,11 @@ std::cfg_select! {
     _ => {
         mod platform {
             pub struct Tray;
+            pub fn accent() -> Option<u32> {
+                None
+            }
+            pub fn about() {}
+            pub fn finish_menus() {}
             pub fn approve_notification(_: i64, _: i64, _: &str) -> anyhow::Result<()> {
                 anyhow::bail!("Open the task inbox to review approvals")
             }
