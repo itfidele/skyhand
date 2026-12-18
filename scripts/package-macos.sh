@@ -48,8 +48,7 @@ app="$work/image/Skyhand.app"
 exe="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
 plist="$app/Contents/Info.plist"
-icons="$work/Skyhand.iconset"
-mkdir -p "$exe" "$resources" "$icons"
+mkdir -p "$exe" "$resources"
 ln -s /Applications "$work/image/Applications"
 
 for name in skyhand-app skyhand skyhand-daemon; do
@@ -61,20 +60,15 @@ for name in skyhand-app skyhand skyhand-daemon; do
     install -m 755 "$bin/$name" "$exe/$name"
 done
 [[ -s "$bin/THIRD_PARTY_NOTICES.txt" ]] || fail "Generate THIRD_PARTY_NOTICES.txt with scripts/notices.py first."
-cp LICENSE "$bin/THIRD_PARTY_NOTICES.txt" "$resources/"
+# The icon is made from assets/logo.svg with rsvg-convert and iconutil. It is stored
+# because Homebrew no longer provides librsvg for Intel Macs.
+cp LICENSE "$bin/THIRD_PARTY_NOTICES.txt" packaging/macos/Skyhand.icns "$resources/"
 cp packaging/macos/Info.plist "$plist"
 plutil -replace CFBundleShortVersionString -string "$short_version" "$plist"
 plutil -replace CFBundleVersion -string "$2" "$plist"
 plutil -insert SkyhandVersion -string "$1" "$plist"
 plutil -lint "$plist" packaging/macos/Skyhand.entitlements
 bundle_id=$(plutil -extract CFBundleIdentifier raw "$plist")
-
-for size in 16 32 128 256 512; do
-    base="$icons/icon_${size}x${size}"
-    rsvg-convert -w "$size" -o "$base.png" assets/logo.svg
-    rsvg-convert -w "$((size * 2))" -o "$base@2x.png" assets/logo.svg
-done
-iconutil -c icns "$icons" -o "$resources/Skyhand.icns"
 
 sign=(--sign - --timestamp=none)
 if $signed; then

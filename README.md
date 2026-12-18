@@ -13,6 +13,7 @@
   <a href="https://skyhand.nexttek.io">Website</a> ·
   <a href="https://github.com/itfidele/skyhand/releases">Downloads</a> ·
   <a href="#first-task">First task</a> ·
+  <a href="#screenshots">Screenshots</a> ·
   <a href="#build-from-source">Build from source</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
@@ -22,9 +23,15 @@ without signing in, entering an API key or downloading a model. Type the name
 of a control to find it, or give one instruction at a time. Voice input and
 AI models are optional.
 
+<p align="center">
+  <a href="assets/screenshots/new-task.png">
+    <img src="assets/screenshots/new-task.png" width="780" alt="Skyhand on macOS with Find Search entered in New task and POINT selected.">
+  </a>
+</p>
+
 | Mode | Try this | What happens |
 | --- | --- | --- |
-| **POINT** | `Show me the search field` | An on-screen pointer highlights the matching control without clicking it. |
+| **POINT** | `Find Search` | An on-screen pointer highlights the matching control without clicking it. |
 | **ACT** | `Click Search` | Skyhand clicks the named control if it can identify it. Sensitive actions pause for approval. |
 
 > [!IMPORTANT]
@@ -99,6 +106,16 @@ shortcut stops the active task.
 
 Closing the main window can leave the background agent running. Remove a
 recurring rule in **Schedules** to prevent future runs.
+
+## Screenshots
+
+These macOS screenshots use example tasks and permissions. Select an image
+to view it at full size.
+
+| Permissions | Task inbox | Schedules |
+| :---: | :---: | :---: |
+| [![Setup with Accessibility and Input Monitoring enabled](assets/screenshots/permissions.png)](assets/screenshots/permissions.png) | [![Review a request to click Send in Mail, then approve once or deny](assets/screenshots/inbox.png)](assets/screenshots/inbox.png) | [![A draft weekday schedule for sorting PDFs from Downloads](assets/screenshots/schedules.png)](assets/screenshots/schedules.png) |
+| Choose which controls to enable. | Check the target before approving an action. | Set a time or trigger for recurring tasks. |
 
 ## Optional features
 
@@ -192,6 +209,7 @@ to focus the target window. Scripts should focus the window before calling
 | An optional model is missing | Start its server and choose **Detect again**. Built-in commands work on their own. |
 | The target window is blocked | Switch away from the terminal or protected app. Check **Permissions** and confirm the target exposes accessible controls. |
 | ACT pauses immediately | Check Input Monitoring. Switch to the target during the countdown, then leave the mouse and keyboard idle. |
+| The window stays black on Ubuntu 22.04 or Debian 12 | This happens without a graphics card, for example in a virtual machine. Start Skyhand with `VK_ICD_FILENAMES=/none skyhand-app`. |
 | An upgrade cannot replace the agent | Finish active tasks, quit Skyhand from the tray, then retry. If an older background process is still active, restart the computer. |
 
 ## Contributing

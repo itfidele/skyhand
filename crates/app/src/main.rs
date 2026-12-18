@@ -300,7 +300,7 @@ impl Panel {
             {
                 let id = r.id;
                 let stamp = r.updated;
-                let detail = format!("{:?} · {}", held.action, held.target);
+                let detail = views::approval_detail(held);
                 self.work(
                     cx,
                     move || native::approve_notification(id, stamp, &detail),

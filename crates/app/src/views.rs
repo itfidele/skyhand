@@ -132,6 +132,47 @@ fn desc(title: impl Into<SharedString>, sub: impl Into<SharedString>) -> Div {
 fn on(v: bool) -> &'static str {
     if v { "On" } else { "Off" }
 }
+
+pub(super) fn approval_detail(request: &skyhand_core::safety::Approval) -> String {
+    use skyhand_core::Action;
+    let action = match &request.action {
+        Action::Click { id } => format!("Click control {id}"),
+        Action::Key { key } => format!("Press {key}"),
+        Action::TypeText { text } => format!("Type {text:?}"),
+        other => format!("{other:?}"),
+    };
+    let target = &request.target;
+    if let Some((window, control)) = target.rsplit_once(" · ")
+        && let Some(name) = control.strip_prefix("AXButton ")
+        && !name.is_empty()
+    {
+        return format!("{action} · {window} · Button “{name}”");
+    }
+    format!("{action} · {target}")
+}
+
+fn task_details(task: &Job) -> String {
+    let mode = if task.mode == Mode::Point {
+        "POINT"
+    } else {
+        "ACT"
+    };
+    let count = task.steps.len();
+    let unit = if count == 1 { "step" } else { "steps" };
+    let mut parts = vec![mode.to_string()];
+    if task.active == COMMANDS {
+        parts.push("Built-in commands".into());
+    } else if !task.active.is_empty() {
+        parts.push(format!("{} {}", task.active, task.model).trim().to_string());
+        if matches!(task.active.as_str(), "codex" | "claude") {
+            parts.push("Plan usage".into());
+        } else if task.tokens > 0 || task.cost > 0. {
+            parts.push(format!("{} tokens · ${:.4}", task.tokens, task.cost));
+        }
+    }
+    parts.push(format!("{count} {unit}"));
+    parts.join("  ·  ")
+}
 #[derive(Clone)]
 struct Move(usize, String);
 impl Render for Move {
@@ -715,30 +756,23 @@ impl Panel {
         }
         for r in &self.jobs {
             let task = &r.task;
-            let usage = if matches!(task.active.as_str(), "codex" | "claude") {
-                "Plan usage".to_string()
-            } else {
-                format!("{} tokens · ${:.4}", task.tokens, task.cost)
-            };
             let mut box_ = card()
                 .child(
                     row()
                         .child(txt(task.goal.clone()).flex_1())
                         .child(label(r.state.to_uppercase()).text_color(rgb(ACCENT))),
                 )
-                .child(task.summary.clone())
-                .child(label(format!(
-                    "{}  {}    {}    {} steps",
-                    task.active,
-                    task.model,
-                    usage,
-                    task.steps.len()
-                )));
+                .when(
+                    !task.summary.is_empty()
+                        && !(r.state == "approval" && task.summary == "Approval required"),
+                    |d| d.child(task.summary.clone()),
+                )
+                .child(label(task_details(task)));
             if !task.latency_ms.is_empty() {
                 box_ = box_.child(label(format!("Latency in ms   {:?}", task.latency_ms)))
             }
             if let Some(a) = &task.held {
-                box_ = box_.child(txt(format!("{:?}  ·  {}", a.action, a.target)))
+                box_ = box_.child(txt(approval_detail(a)))
             }
             if r.state == "approval" || r.state == "paused" {
                 box_ = box_.child(
@@ -768,6 +802,7 @@ impl Panel {
         ui
     }
 }
+
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = |state: &str| self.jobs.iter().filter(|r| r.state == state).count();
@@ -910,5 +945,40 @@ impl Render for Pill {
                     .text_color(rgb(0xff948b))
                     .on_click(click(Cmd::Stop)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skyhand_core::{Action, safety::Approval};
+
+    #[test]
+    fn inbox_shows_local_steps_and_the_exact_approval_target() {
+        let job = Job {
+            mode: Mode::Act,
+            active: COMMANDS.into(),
+            steps: vec!["Click Search in Finder".into()],
+            ..Default::default()
+        };
+        assert_eq!(task_details(&job), "ACT  ·  Built-in commands  ·  1 step");
+        let mut request = Approval {
+            action: Action::Click { id: 4 },
+            target: "Mail · New Message · AXButton Send".into(),
+            fingerprint: 7,
+            pixels: false,
+        };
+        assert_eq!(
+            approval_detail(&request),
+            "Click control 4 · Mail · New Message · Button “Send”"
+        );
+        request.action = Action::TypeText {
+            text: "Confirm order".into(),
+        };
+        request.target = "Store · Checkout · Field Notes".into();
+        assert_eq!(
+            approval_detail(&request),
+            r#"Type "Confirm order" · Store · Checkout · Field Notes"#
+        );
     }
 }
