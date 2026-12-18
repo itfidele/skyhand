@@ -253,7 +253,9 @@ impl Panel {
                 let status = cx
                     .background_executor()
                     .spawn(async move {
-                        if let Ok(r) = request(Request::Status) {
+                        if let Ok(r) = request(Request::Status)
+                            && !r.outdated()
+                        {
                             return Ok(r);
                         }
                         skyhand_daemon::start()?;

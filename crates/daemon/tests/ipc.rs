@@ -46,13 +46,22 @@ fn schedules_survive_a_process_restart() {
     let result = send(Request::Schedule("fixture".into(), "0 0 31 2 *".into()));
     assert_eq!(result.schedules.len(), 1);
     drop(first);
-    let _second = start();
+    let mut second = start();
     let after = send(Request::Status);
     assert_eq!(after.schedules, result.schedules);
+    assert_eq!(after.version, skyhand_core::VERSION);
+    assert!(!after.outdated());
     assert!(
         send(Request::Remove(after.schedules[0].0))
             .schedules
             .is_empty()
     );
     assert!(send(Request::Stop).jobs.is_empty());
+    // An updated app replaces the idle agent.
+    send(Request::Quit);
+    let until = Instant::now() + Duration::from_secs(5);
+    while second.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < until, "daemon ignored the request to quit");
+        thread::yield_now();
+    }
 }

@@ -58,7 +58,7 @@ for name in skyhand-app skyhand skyhand-daemon; do
     }'
     install -m 755 "$bin/$name" "$exe/$name"
 done
-cp LICENSE SAFETY.md "$resources/"
+cp LICENSE "$resources/"
 if [[ -f "$bin/THIRD_PARTY_NOTICES.txt" ]]; then cp "$bin/THIRD_PARTY_NOTICES.txt" "$resources/"; fi
 cp packaging/macos/Info.plist "$plist"
 plutil -replace CFBundleShortVersionString -string "$short_version" "$plist"

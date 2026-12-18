@@ -43,7 +43,11 @@ fn cursor_icon() -> Icon {
             });
         }
     }
-    Icon { width: 22, height: 22, data }
+    Icon {
+        width: 22,
+        height: 22,
+        data,
+    }
 }
 
 impl ksni::Tray for Menu {
@@ -107,7 +111,11 @@ pub fn install() -> Result<Tray> {
     let handle = Menu { events: tx, counts }
         .spawn()
         .context("This desktop has no status tray")?;
-    Ok(Tray { handle, events, counts: Cell::new(counts) })
+    Ok(Tray {
+        handle,
+        events,
+        counts: Cell::new(counts),
+    })
 }
 
 impl Tray {

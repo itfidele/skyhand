@@ -34,7 +34,10 @@ const STALE: u32 = 1 << 27;
 const VISIBLE: u32 = 1 << 30;
 
 pub fn run<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
-    ensure!(tokio::runtime::Handle::try_current().is_err(), "Run desktop access on a worker thread");
+    ensure!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "Run desktop access on a worker thread"
+    );
     zbus::block_on(async {
         tokio::time::timeout(Duration::from_secs(5), work)
             .await
@@ -46,12 +49,20 @@ async fn bus() -> Result<Connection> {
     let session = Builder::session().method_timeout(TIMEOUT).build().await?;
     let service = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").await?;
     let address: String = service.call("GetAddress", &()).await?;
-    ensure!(address.starts_with("unix:") && !address.contains(';'), "Expected a local AT-SPI bus");
-    Ok(Builder::address(address.as_str()).method_timeout(TIMEOUT).build().await?)
+    ensure!(
+        address.starts_with("unix:") && !address.contains(';'),
+        "Expected a local AT-SPI bus"
+    );
+    Ok(Builder::address(address.as_str())
+        .method_timeout(TIMEOUT)
+        .build()
+        .await?)
 }
 
 pub fn permissions() -> (bool, bool) {
-    let Ok(display) = Display::new() else { return (false, false) };
+    let Ok(display) = Display::new() else {
+        return (false, false);
+    };
     let ax = run(async { applications(&bus().await?).await }).is_ok();
     (ax && x11::check_composite(&display.conn).is_ok(), ax)
 }
@@ -61,7 +72,11 @@ async fn applications(bus: &Connection) -> Result<Vec<Object>> {
     Ok(registry.call("GetChildren", &()).await?)
 }
 
-async fn proxy<'a>(bus: &Connection, object: &'a Object, interface: &'static str) -> Result<Proxy<'a>> {
+async fn proxy<'a>(
+    bus: &Connection,
+    object: &'a Object,
+    interface: &'static str,
+) -> Result<Proxy<'a>> {
     // Fetch each property directly. GetAll can expose unused properties
     // and a cache could hide a recent name or focus change.
     Ok(zbus::proxy::Builder::new(bus)
@@ -81,7 +96,13 @@ async fn state(accessible: &Proxy<'_>) -> Result<u32> {
 }
 
 async fn window_root(bus: &Connection, win: &WindowInfo) -> Result<Object> {
-    let dbus = Proxy::new(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
+    let dbus = Proxy::new(
+        bus,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )
+    .await?;
     let mut found = None;
     for app in applications(bus).await? {
         if !app.0.starts_with(':') {
@@ -96,7 +117,9 @@ async fn window_root(bus: &Connection, win: &WindowInfo) -> Result<Object> {
         for child in windows {
             ensure!(child.0 == app.0, "Foreign AT-SPI window");
             let node = proxy(bus, &child, ACCESSIBLE).await?;
-            if state(&node).await? & ACTIVE != 0 && node.get_property::<String>("Name").await? == win.title {
+            if state(&node).await? & ACTIVE != 0
+                && node.get_property::<String>("Name").await? == win.title
+            {
                 ensure!(found.is_none(), "Ambiguous AT-SPI window");
                 found = Some(child);
             }
@@ -108,7 +131,10 @@ async fn window_root(bus: &Connection, win: &WindowInfo) -> Result<Object> {
 fn safe_role(role: u32) -> Result<()> {
     // ATSPI_ROLE_PASSWORD_TEXT and ATSPI_ROLE_TERMINAL. Reject before
     // asking for the control's name, descendants or any pixels.
-    ensure!(!matches!(role, 40 | 60), "Protected field or command surface");
+    ensure!(
+        !matches!(role, 40 | 60),
+        "Protected field or command surface"
+    );
     Ok(())
 }
 
@@ -135,7 +161,14 @@ async fn extents(bus: &Connection, object: &Object) -> Result<(i32, i32, i32, i3
     Ok(component.call("GetExtents", &SCREEN).await?)
 }
 
-async fn element(bus: &Connection, object: &Object, node: &Proxy<'_>, win: &WindowInfo, id: u32, scale: i32) -> Result<Option<(Element, u32)>> {
+async fn element(
+    bus: &Connection,
+    object: &Object,
+    node: &Proxy<'_>,
+    win: &WindowInfo,
+    id: u32,
+    scale: i32,
+) -> Result<Option<(Element, u32)>> {
     safe_role(node.call("GetRole", &()).await?)?;
     let flags = state(node).await?;
     if flags & (SHOWING | VISIBLE) != SHOWING | VISIBLE {
@@ -161,8 +194,12 @@ async fn element(bus: &Connection, object: &Object, node: &Proxy<'_>, win: &Wind
         label.push_str(" [checked]");
     }
     let el = Element {
-        id, label, x, y,
-        w: w as u32, h: h as u32,
+        id,
+        label,
+        x,
+        y,
+        w: w as u32,
+        h: h as u32,
         role: role.chars().take(60).collect(),
         focused: flags & FOCUSED != 0,
         secure: false,
@@ -183,12 +220,20 @@ impl Snapshot {
     async fn read(policy: &Policy, pixels: bool) -> Result<Self> {
         let display = Display::new()?;
         let window = display.active()?;
-        ensure!(policy.allows(&window.app, &window.title), "Protected application or window");
+        ensure!(
+            policy.allows(&window.app, &window.title),
+            "Protected application or window"
+        );
         let mut obs = Observation {
-            app: window.app.clone(), title: window.title.clone(),
-            width: window.display.0, height: window.display.1, ..Default::default()
+            app: window.app.clone(),
+            title: window.title.clone(),
+            width: window.display.0,
+            height: window.display.1,
+            ..Default::default()
         };
-        let bus = bus().await.context("AT-SPI accessibility bus unavailable")?;
+        let bus = bus()
+            .await
+            .context("AT-SPI accessibility bus unavailable")?;
         let root = window_root(&bus, &window).await?;
         let (_, _, w, h) = extents(&bus, &root).await?;
         let scale = scale((w, h), window.size);
@@ -196,7 +241,10 @@ impl Snapshot {
         let mut seen = HashSet::new();
         let mut controls = Vec::new();
         while let Some(object) = pending.pop_front() {
-            ensure!(object.0 == root.0 && seen.insert(object.1.clone()), "Foreign or cyclic accessibility tree");
+            ensure!(
+                object.0 == root.0 && seen.insert(object.1.clone()),
+                "Foreign or cyclic accessibility tree"
+            );
             let node = proxy(&bus, &object, ACCESSIBLE).await?;
             let id = (obs.elements.len() + 1) as u32;
             let info = element(&bus, &object, &node, &window, id, scale).await?;
@@ -208,17 +256,29 @@ impl Snapshot {
             let children: Vec<Object> = node.call("GetChildren", &()).await?;
             // Never return a partial tree or capture pixels if secure controls
             // could have been hidden beyond a traversal limit.
-            ensure!(pending.len() + seen.len() + children.len() <= MAX_NODES, "Window has too many controls to verify safely");
+            ensure!(
+                pending.len() + seen.len() + children.len() <= MAX_NODES,
+                "Window has too many controls to verify safely"
+            );
             pending.extend(children);
-            if object != root && let Some((el, flags)) = info {
+            if object != root
+                && let Some((el, flags)) = info
+            {
                 ensure!(id <= 180, "Too many visible controls");
                 obs.elements.push(el);
                 controls.push((object, flags));
             }
         }
-        ensure!(!controls.is_empty(), "No visible AT-SPI controls in the active window");
+        ensure!(
+            !controls.is_empty(),
+            "No visible AT-SPI controls in the active window"
+        );
         ensure!(window == display.active()?, "Foreground window changed");
-        let mut rgba = if pixels { display.capture(&window)? } else { Vec::new() };
+        let mut rgba = if pixels {
+            display.capture(&window)?
+        } else {
+            Vec::new()
+        };
         // Bind approvals to the exact process, XID and D-Bus object paths,
         // even if a different window happens to have identical labels.
         let mut hash = DefaultHasher::new();
@@ -232,7 +292,14 @@ impl Snapshot {
             obs.png = crate::mark_png(&obs, &mut rgba, w, h)?;
             ensure!(window == display.active()?, "Window changed during capture");
         }
-        Ok(Self { display, window, bus, scale, controls, obs })
+        Ok(Self {
+            display,
+            window,
+            bus,
+            scale,
+            controls,
+            obs,
+        })
     }
 }
 
@@ -253,10 +320,14 @@ impl Target {
         let expected = obs.element(id)?;
         let snapshot = Snapshot::read(&Policy::default(), false).await?;
         ensure!(
-            (snapshot.obs.fingerprint ^ obs.fingerprint) & TREE == 0 && snapshot.obs.element(id)? == expected,
+            (snapshot.obs.fingerprint ^ obs.fingerprint) & TREE == 0
+                && snapshot.obs.element(id)? == expected,
             "Target changed. Refresh the observation."
         );
-        Ok(Self { snapshot, index: (id - 1) as usize })
+        Ok(Self {
+            snapshot,
+            index: (id - 1) as usize,
+        })
     }
 
     /// Check this first. Some toolkits log errors or misbehave when asked for
@@ -280,7 +351,12 @@ impl Target {
     }
 
     pub async fn interface(&self, name: &'static str) -> Result<Proxy<'_>> {
-        proxy(&self.snapshot.bus, &self.snapshot.controls[self.index].0, name).await
+        proxy(
+            &self.snapshot.bus,
+            &self.snapshot.controls[self.index].0,
+            name,
+        )
+        .await
     }
 
     pub async fn verify(&self, editable: bool) -> Result<()> {
@@ -288,9 +364,17 @@ impl Target {
         let (object, flags) = &s.controls[self.index];
         let expected = &s.obs.elements[self.index];
         let node = self.interface(ACCESSIBLE).await?;
-        let (live, state) = element(&s.bus, object, &node, &s.window, expected.id, s.scale).await?.context("Hidden target")?;
-        ensure!(live == *expected && state == *flags && state & ENABLED != 0, "Control changed or disabled");
-        ensure!(!editable || (live.focused && state & EDITABLE != 0), "Input is no longer focused and editable");
+        let (live, state) = element(&s.bus, object, &node, &s.window, expected.id, s.scale)
+            .await?
+            .context("Hidden target")?;
+        ensure!(
+            live == *expected && state == *flags && state & ENABLED != 0,
+            "Control changed or disabled"
+        );
+        ensure!(
+            !editable || (live.focused && state & EDITABLE != 0),
+            "Input is no longer focused and editable"
+        );
         ensure!(s.window == s.display.active()?, "Foreground window changed");
         Ok(())
     }

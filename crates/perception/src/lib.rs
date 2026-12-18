@@ -1,10 +1,10 @@
 //! Text first. Pixel observations contain only an explicitly selected window.
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
 mod win;
-#[cfg(target_os = "linux")]
-pub mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{frontmost, observe, permissions};
 #[cfg(target_os = "macos")]

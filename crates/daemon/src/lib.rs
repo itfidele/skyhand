@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use skyhand_core::{
-    Mode, Task,
+    Mode, Task, VERSION,
     safety::Arbiter,
     store::{Record, Store, home},
 };
@@ -24,6 +24,8 @@ pub const PDF_RULE: &str = "Move PDFs from Downloads to ~/Documents/PDFs";
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Request {
     Ping,
+    /// End the agent so that a newer version can replace it. Ignored mid-task.
+    Quit,
     Status,
     Submit {
         goal: String,
@@ -44,6 +46,15 @@ pub struct Status {
     pub jobs: Vec<Record>,
     pub schedules: Vec<(i64, String, String)>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub version: String,
+}
+impl Status {
+    /// An update replaces the files, but the agent keeps running the old code.
+    /// Let it finish its current task first.
+    pub fn outdated(&self) -> bool {
+        self.version != VERSION && !self.jobs.iter().any(|job| job.state == "running")
+    }
 }
 #[cfg(unix)]
 fn connect() -> Result<(Stream, String)> {
@@ -66,8 +77,17 @@ pub fn request(req: Request) -> Result<Status> {
     Ok(reply)
 }
 pub fn start() -> Result<()> {
-    if request(Request::Ping).is_ok() {
-        return Ok(());
+    if let Ok(status) = request(Request::Ping) {
+        if !status.outdated() {
+            return Ok(());
+        }
+        request(Request::Quit)?;
+        for _ in 0..40 {
+            if request(Request::Ping).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
     let exe = std::env::current_exe()?;
     let daemon = exe.with_file_name(format!("skyhand-daemon{}", std::env::consts::EXE_SUFFIX));
@@ -119,7 +139,7 @@ fn stop(db: &Store, active: &mut Option<Active>) -> Result<()> {
 }
 fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
     match req {
-        Request::Ping => return Ok(Status::default()),
+        Request::Ping | Request::Quit => {}
         Request::Stop => stop(db, &mut ctl.active.lock().unwrap())?,
         Request::Submit { goal, mode } => {
             db.enqueue(&Task {
@@ -170,6 +190,7 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
         jobs: db.list()?,
         schedules: db.schedules()?,
         error: None,
+        version: VERSION.into(),
     })
 }
 fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Result<()> {
@@ -180,11 +201,18 @@ fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Resul
     ensure!(line.ends_with('\n'), "Incomplete or oversized request");
     let (key, req): (String, Request) = serde_json::from_str(&line)?;
     ensure!(key == token, "Invalid capability");
+    let quit = matches!(req, Request::Quit);
     let status = handle(db, ctl, req).unwrap_or_else(|e| Status {
         error: Some(e.to_string()),
         ..Default::default()
     });
     stream.write_all(&serde_json::to_vec(&status)?)?;
+    // Hold the lock while exiting. The worker needs it to start a task, and
+    // queued tasks are already saved for the next agent.
+    let active = ctl.active.lock().unwrap();
+    if quit && active.is_none() {
+        std::process::exit(0)
+    }
     Ok(())
 }
 fn recover(db: &Store) -> Result<()> {

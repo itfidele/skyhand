@@ -298,10 +298,26 @@ mod tests {
     }
     #[test]
     fn command_surfaces_on_every_platform() {
-        for app in ["Terminal", "cmd", "gnome-terminal-server", "konsole", "xterm", "kitty", "foot", "code", "pwsh"] {
+        for app in [
+            "Terminal",
+            "cmd",
+            "gnome-terminal-server",
+            "konsole",
+            "xterm",
+            "kitty",
+            "foot",
+            "code",
+            "pwsh",
+        ] {
             assert!(guarded(app), "{app}");
         }
-        for app in ["Finder", "footnote", "gnome-calculator", "soffice.bin", "barcode"] {
+        for app in [
+            "Finder",
+            "footnote",
+            "gnome-calculator",
+            "soffice.bin",
+            "barcode",
+        ] {
             assert!(!guarded(app), "{app}");
         }
     }

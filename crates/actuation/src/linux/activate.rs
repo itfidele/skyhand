@@ -12,7 +12,14 @@ fn known(name: &str) -> &'static [&'static str] {
     match name {
         "calculator" => &["gnome-calculator", "kcalc", "mate-calc", "galculator"],
         "files" | "file manager" => &["nautilus", "dolphin", "nemo", "thunar", "caja", "pcmanfm"],
-        "text editor" => &["gnome-text-editor", "gedit", "kwrite", "xed", "mousepad", "pluma"],
+        "text editor" => &[
+            "gnome-text-editor",
+            "gedit",
+            "kwrite",
+            "xed",
+            "mousepad",
+            "pluma",
+        ],
         _ => &[],
     }
 }

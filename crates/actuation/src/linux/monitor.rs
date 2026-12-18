@@ -75,7 +75,13 @@ fn server_idle() -> Result<f64> {
         *server = Some((conn, root));
     }
     let (conn, root) = server.as_ref().context("No X11 connection")?;
-    let query = || anyhow::Ok(conn.screensaver_query_info(*root)?.reply()?.ms_since_user_input);
+    let query = || {
+        anyhow::Ok(
+            conn.screensaver_query_info(*root)?
+                .reply()?
+                .ms_since_user_input,
+        )
+    };
     match query() {
         Ok(ms) => Ok(f64::from(ms) / 1000.),
         Err(error) => {
@@ -125,7 +131,9 @@ impl<F: Fn(bool)> Watch<F> {
             .map(|d| d.deviceid)
             .collect();
         ensure!(!xtest.is_empty(), "Cannot identify injected input");
-        let (escape, _) = Keyboard::read(&conn)?.find(ESCAPE).context("No Escape key")?;
+        let (escape, _) = Keyboard::read(&conn)?
+            .find(ESCAPE)
+            .context("No Escape key")?;
         let mask = EventMask {
             deviceid: ALL_MASTERS,
             mask: vec![
@@ -139,7 +147,13 @@ impl<F: Fn(bool)> Watch<F> {
         };
         conn.xinput_xi_select_events(root, &[mask])?.check()?;
         let escape = escape.into();
-        Ok(Self { conn, root, xtest, escape, callback })
+        Ok(Self {
+            conn,
+            root,
+            xtest,
+            escape,
+            callback,
+        })
     }
 
     fn run(&self) -> Result<()> {
@@ -159,7 +173,12 @@ impl<F: Fn(bool)> Watch<F> {
             // Alt+Escape, with or without other modifiers.
             let stop = kind == KEY_PRESS_EVENT
                 && detail == self.escape
-                && self.conn.query_pointer(self.root)?.reply()?.mask.contains(KeyButMask::MOD1);
+                && self
+                    .conn
+                    .query_pointer(self.root)?
+                    .reply()?
+                    .mask
+                    .contains(KeyButMask::MOD1);
             *LAST.lock().unwrap() = Some(Instant::now());
             (self.callback)(stop);
         }
@@ -186,8 +205,9 @@ pub fn monitor(callback: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
                     return;
                 }
             };
-            *LAST.lock().unwrap() =
-                server_idle().ok().and_then(|s| Instant::now().checked_sub(Duration::from_secs_f64(s)));
+            *LAST.lock().unwrap() = server_idle()
+                .ok()
+                .and_then(|s| Instant::now().checked_sub(Duration::from_secs_f64(s)));
             ACTIVE.store(true, Ordering::Release);
             if tx.send(Ok(())).is_ok() {
                 // A failed callback must not leave actuation armed either.

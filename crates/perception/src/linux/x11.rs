@@ -20,19 +20,28 @@ pub fn connect() -> Result<(RustConnection, usize)> {
         "Skyhand needs a local X11 session. Wayland and remote displays are unsupported."
     );
     let (conn, screen) = x11rb::connect(None)?;
-    ensure!(!conn.query_extension(b"XWAYLAND")?.reply()?.present, "Xwayland cannot monitor the whole desktop");
+    ensure!(
+        !conn.query_extension(b"XWAYLAND")?.reply()?.present,
+        "Xwayland cannot monitor the whole desktop"
+    );
     Ok((conn, screen))
 }
 
 pub(super) fn check_res(conn: &RustConnection) -> Result<()> {
     let version = conn.res_query_version(1, 2)?.reply()?;
-    ensure!((version.server_major, version.server_minor) >= (1, 2), "XRes 1.2 required");
+    ensure!(
+        (version.server_major, version.server_minor) >= (1, 2),
+        "XRes 1.2 required"
+    );
     Ok(())
 }
 
 pub(super) fn check_composite(conn: &RustConnection) -> Result<()> {
     let version = conn.composite_query_version(0, 4)?.reply()?;
-    ensure!((version.major_version, version.minor_version) >= (0, 2), "XComposite 0.2 required");
+    ensure!(
+        (version.major_version, version.minor_version) >= (0, 2),
+        "XComposite 0.2 required"
+    );
     Ok(())
 }
 
@@ -71,15 +80,25 @@ impl Display {
 
     /// The server vouches for the process ID. Only the kernel names the binary.
     pub fn process(&self, xid: Window) -> Result<(u32, String)> {
-        let ids = self.conn.res_query_client_ids(&[ClientIdSpec {
-            client: xid,
-            mask: ClientIdMask::LOCAL_CLIENT_PID,
-        }])?.reply()?.ids;
-        let pid = ids.iter().find(|id| id.spec.mask == ClientIdMask::LOCAL_CLIENT_PID)
-            .and_then(|id| id.value.first().copied()).context("Missing X11 local process ID")?;
+        let ids = self
+            .conn
+            .res_query_client_ids(&[ClientIdSpec {
+                client: xid,
+                mask: ClientIdMask::LOCAL_CLIENT_PID,
+            }])?
+            .reply()?
+            .ids;
+        let pid = ids
+            .iter()
+            .find(|id| id.spec.mask == ClientIdMask::LOCAL_CLIENT_PID)
+            .and_then(|id| id.value.first().copied())
+            .context("Missing X11 local process ID")?;
         ensure!(pid > 1, "Invalid X11 local process ID");
         let path = fs::read_link(format!("/proc/{pid}/exe"))?;
-        let app = path.file_name().and_then(|s| s.to_str()).context("Unknown X11 application")?;
+        let app = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Unknown X11 application")?;
         // The kernel appends this once a package update replaces a running binary.
         Ok((pid, app.trim_end_matches(" (deleted)").to_owned()))
     }
@@ -87,7 +106,10 @@ impl Display {
     /// Managed windows, most recently raised last.
     pub fn windows(&self) -> Result<Vec<Window>> {
         let list = self.atom(b"_NET_CLIENT_LIST_STACKING")?;
-        let reply = self.conn.get_property(false, self.root().root, list, AtomEnum::WINDOW, 0, 1024)?.reply()?;
+        let reply = self
+            .conn
+            .get_property(false, self.root().root, list, AtomEnum::WINDOW, 0, 1024)?
+            .reply()?;
         Ok(reply.value32().context("No X11 window list")?.collect())
     }
 
@@ -101,7 +123,9 @@ impl Display {
             [DIRECT_USER_ACTION, x11rb::CURRENT_TIME, 0, 0, 0],
         );
         let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
-        self.conn.send_event(false, self.root().root, mask, event)?.check()?;
+        self.conn
+            .send_event(false, self.root().root, mask, event)?
+            .check()?;
         Ok(())
     }
 
@@ -112,7 +136,11 @@ impl Display {
         let root = self.root().root;
         let mut parent = root;
         for _ in 0..16 {
-            let child = self.conn.translate_coordinates(root, parent, x as i16, y as i16)?.reply()?.child;
+            let child = self
+                .conn
+                .translate_coordinates(root, parent, x as i16, y as i16)?
+                .reply()?
+                .child;
             if child == window.xid {
                 return Ok(());
             }
@@ -127,9 +155,24 @@ impl Display {
     pub fn active(&self) -> Result<WindowInfo> {
         let conn = &self.conn;
         let screen = &conn.setup().roots[self.screen];
-        let property = conn.get_property(false, screen.root, self.atom(b"_NET_ACTIVE_WINDOW")?, AtomEnum::WINDOW, 0, 1)?.reply()?;
-        let xid = property.value32().and_then(|mut ids| ids.next()).context("No active X11 window")?;
-        ensure!(xid != 0 && xid != screen.root, "Focus an application window");
+        let property = conn
+            .get_property(
+                false,
+                screen.root,
+                self.atom(b"_NET_ACTIVE_WINDOW")?,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )?
+            .reply()?;
+        let xid = property
+            .value32()
+            .and_then(|mut ids| ids.next())
+            .context("No active X11 window")?;
+        ensure!(
+            xid != 0 && xid != screen.root,
+            "Focus an application window"
+        );
         let mut focus = conn.get_input_focus()?.reply()?.focus;
         for _ in 0..12 {
             if focus == xid || focus == screen.root || focus <= 1 {
@@ -137,23 +180,54 @@ impl Display {
             }
             focus = conn.query_tree(focus)?.reply()?.parent;
         }
-        ensure!(focus == xid, "Focus changed or another window has keyboard input");
+        ensure!(
+            focus == xid,
+            "Focus changed or another window has keyboard input"
+        );
 
         let (pid, app) = self.process(xid)?;
         ensure!(
             pid != std::process::id() && !app.to_lowercase().starts_with("skyhand"),
             "Focus another application"
         );
-        let title = conn.get_property(false, xid, self.atom(b"_NET_WM_NAME")?, self.atom(b"UTF8_STRING")?, 0, 1024)?.reply()?;
-        ensure!(title.bytes_after == 0 && title.format == 8, "Missing or invalid X11 window title");
+        let title = conn
+            .get_property(
+                false,
+                xid,
+                self.atom(b"_NET_WM_NAME")?,
+                self.atom(b"UTF8_STRING")?,
+                0,
+                1024,
+            )?
+            .reply()?;
+        ensure!(
+            title.bytes_after == 0 && title.format == 8,
+            "Missing or invalid X11 window title"
+        );
         let title = String::from_utf8(title.value)?;
-        ensure!(!title.trim().is_empty() && !title.chars().any(char::is_control), "Invalid window title");
+        ensure!(
+            !title.trim().is_empty() && !title.chars().any(char::is_control),
+            "Invalid window title"
+        );
         let g = conn.get_geometry(xid)?.reply()?;
-        let pos = conn.translate_coordinates(xid, screen.root, 0, 0)?.reply()?;
-        ensure!(pos.same_screen && g.root == screen.root && conn.get_window_attributes(xid)?.reply()?.map_state == MapState::VIEWABLE, "Window is not visible");
+        let pos = conn
+            .translate_coordinates(xid, screen.root, 0, 0)?
+            .reply()?;
+        ensure!(
+            pos.same_screen
+                && g.root == screen.root
+                && conn.get_window_attributes(xid)?.reply()?.map_state == MapState::VIEWABLE,
+            "Window is not visible"
+        );
         Ok(WindowInfo {
-            xid, pid, app, title,
-            display: (screen.width_in_pixels.into(), screen.height_in_pixels.into()),
+            xid,
+            pid,
+            app,
+            title,
+            display: (
+                screen.width_in_pixels.into(),
+                screen.height_in_pixels.into(),
+            ),
             origin: (pos.dst_x.into(), pos.dst_y.into()),
             size: (g.width, g.height),
         })
@@ -165,21 +239,36 @@ impl Display {
         let conn = &self.conn;
         check_composite(conn)?;
         let (w, h) = window.size;
-        ensure!(u64::from(w) * u64::from(h) <= 16_777_216, "Window too large to capture");
+        ensure!(
+            u64::from(w) * u64::from(h) <= 16_777_216,
+            "Window too large to capture"
+        );
         let pixmap = conn.generate_id()?;
         // This short-lived connection owns the redirection and pixmap.
-        conn.composite_redirect_window(window.xid, Redirect::AUTOMATIC)?.check()?;
-        conn.composite_name_window_pixmap(window.xid, pixmap)?.check()?;
+        conn.composite_redirect_window(window.xid, Redirect::AUTOMATIC)?
+            .check()?;
+        conn.composite_name_window_pixmap(window.xid, pixmap)?
+            .check()?;
         let g = conn.get_geometry(pixmap)?.reply()?;
         ensure!(
             (g.width, g.height) == window.size
                 && matches!(g.depth, 24 | 32)
                 && conn.setup().image_byte_order == ImageOrder::LSB_FIRST
-                && conn.setup().pixmap_formats.iter().any(|fmt| fmt.depth == g.depth && fmt.bits_per_pixel == 32),
+                && conn
+                    .setup()
+                    .pixmap_formats
+                    .iter()
+                    .any(|fmt| fmt.depth == g.depth && fmt.bits_per_pixel == 32),
             "Window resized or unsupported X11 pixel format"
         );
-        let mut data = conn.get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, w, h, u32::MAX)?.reply()?.data;
-        ensure!(data.len() == usize::from(w) * usize::from(h) * 4, "Bad X11 capture length");
+        let mut data = conn
+            .get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, w, h, u32::MAX)?
+            .reply()?
+            .data;
+        ensure!(
+            data.len() == usize::from(w) * usize::from(h) * 4,
+            "Bad X11 capture length"
+        );
         for px in data.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             if g.depth == 24 {
@@ -188,7 +277,13 @@ impl Display {
                 px.fill(0);
             }
         }
-        crate::place_window(window.display, window.origin, (w.into(), h.into()), u32::from(w) * 4, &data)
+        crate::place_window(
+            window.display,
+            window.origin,
+            (w.into(), h.into()),
+            u32::from(w) * 4,
+            &data,
+        )
     }
 }
 
@@ -202,7 +297,10 @@ impl WindowInfo {
 
     pub fn contains(&self, (x, y): (i32, i32)) -> bool {
         let (left, top) = self.origin;
-        x >= 0 && y >= 0 && (x as u32) < self.display.0 && (y as u32) < self.display.1
+        x >= 0
+            && y >= 0
+            && (x as u32) < self.display.0
+            && (y as u32) < self.display.1
             && (left..left + i32::from(self.size.0)).contains(&x)
             && (top..top + i32::from(self.size.1)).contains(&y)
     }

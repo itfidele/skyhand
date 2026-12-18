@@ -28,7 +28,11 @@ pub(super) struct Event {
 }
 fn event(kind: u8, detail: u8) -> Event {
     let point = (0, 0);
-    Event { kind, detail, point }
+    Event {
+        kind,
+        detail,
+        point,
+    }
 }
 
 /// The first two keysyms of every key: plain and shifted, in the first layout.
@@ -42,7 +46,9 @@ impl Keyboard {
     pub fn read(conn: &impl Connection) -> Result<Self> {
         let setup = conn.setup();
         let count = setup.max_keycode - setup.min_keycode + 1;
-        let map = conn.get_keyboard_mapping(setup.min_keycode, count)?.reply()?;
+        let map = conn
+            .get_keyboard_mapping(setup.min_keycode, count)?
+            .reply()?;
         ensure!(map.keysyms_per_keycode > 0, "No keyboard layout");
         Ok(Self {
             first: setup.min_keycode,
@@ -78,7 +84,11 @@ impl Keyboard {
         let (code, shifted) = self
             .find(symbol)
             .with_context(|| format!("Cannot type {c:?} with this keyboard layout"))?;
-        Ok(if shifted { vec![self.plain(SHIFT)?, code] } else { vec![code] })
+        Ok(if shifted {
+            vec![self.plain(SHIFT)?, code]
+        } else {
+            vec![code]
+        })
     }
 
     fn shortcut(&self, shortcut: &str) -> Result<Vec<u8>> {
@@ -155,7 +165,12 @@ impl Driver {
         let events: Vec<_> = chord
             .iter()
             .map(|code| event(KEY_PRESS_EVENT, *code))
-            .chain(chord.iter().rev().map(|code| event(KEY_RELEASE_EVENT, *code)))
+            .chain(
+                chord
+                    .iter()
+                    .rev()
+                    .map(|code| event(KEY_RELEASE_EVENT, *code)),
+            )
             .collect();
         self.send(&events, check, before_pixel)
     }
@@ -169,13 +184,23 @@ impl Driver {
         self.send(&events, check, before_pixel)
     }
 
-    pub fn scroll(&self, obs: &Observation, dy: i32, check: Gate, before_pixel: Gate) -> Result<()> {
+    pub fn scroll(
+        &self,
+        obs: &Observation,
+        dy: i32,
+        check: Gate,
+        before_pixel: Gate,
+    ) -> Result<()> {
         let window = self.display.active()?;
         ensure!(
             window.app == obs.app && window.title == obs.title,
             "Foreground window changed"
         );
-        let pointer = self.display.conn.query_pointer(self.display.root().root)?.reply()?;
+        let pointer = self
+            .display
+            .conn
+            .query_pointer(self.display.root().root)?
+            .reply()?;
         let mut events = Vec::new();
         // Scroll over the focused window, never an unrelated background app.
         if self
@@ -229,7 +254,11 @@ impl Driver {
 
 fn motion((x, y): (i32, i32)) -> Result<Event> {
     let point = (x.try_into()?, y.try_into()?);
-    Ok(Event { kind: MOTION_NOTIFY_EVENT, detail: 0, point })
+    Ok(Event {
+        kind: MOTION_NOTIFY_EVENT,
+        detail: 0,
+        point,
+    })
 }
 
 #[cfg(test)]
@@ -238,14 +267,18 @@ mod tests {
 
     fn keyboard() -> Keyboard {
         let keys = [
-            [0x61, 0x41],   // a A
-            [0x31, 0x21],   // 1 !
+            [0x61, 0x41], // a A
+            [0x31, 0x21], // 1 !
             [SHIFT, 0],
             [CONTROL, 0],
-            [0x26, 0x32],   // & 2, as on a French keyboard
+            [0x26, 0x32], // & 2, as on a French keyboard
             [0xff0d, 0],
         ];
-        Keyboard { first: 8, width: 2, symbols: keys.concat() }
+        Keyboard {
+            first: 8,
+            width: 2,
+            symbols: keys.concat(),
+        }
     }
 
     #[test]

@@ -8,12 +8,12 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
 mod win;
-#[cfg(target_os = "linux")]
-mod linux;
 
 #[derive(Serialize, Deserialize)]
 struct Mark {

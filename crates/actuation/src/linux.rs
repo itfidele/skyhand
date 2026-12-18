@@ -59,7 +59,10 @@ async fn click(obs: &Observation, id: u32, check: Gate<'_>, before_pixel: Gate<'
 
 fn focused(obs: &Observation) -> Result<Target> {
     let field = obs.elements.iter().find(|e| e.focused && !e.secure);
-    run(Target::resolve(obs, field.context("Cannot confirm focused input")?.id))
+    run(Target::resolve(
+        obs,
+        field.context("Cannot confirm focused input")?.id,
+    ))
 }
 
 /// Set the value directly, but only when that cannot replace existing text.

@@ -5859,6 +5859,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "ksni",

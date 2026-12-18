@@ -3,8 +3,8 @@
 use super::{Mark, arrived};
 use anyhow::{Context, Result, ensure};
 use cosmic_text::{
-    Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
-    SwashCache, Weight, Wrap,
+    Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics,
+    Shaping, SwashCache, Weight, Wrap,
 };
 use std::time::{Duration, Instant};
 use x11rb::{
@@ -36,7 +36,9 @@ const ARROW: [(f64, f64); 7] = [
 
 fn blend(under: Rgb, over: Rgb, alpha: u8) -> Rgb {
     let a = u16::from(alpha);
-    std::array::from_fn(|i| ((u16::from(over[i]) * a + u16::from(under[i]) * (255 - a)) / 255) as u8)
+    std::array::from_fn(|i| {
+        ((u16::from(over[i]) * a + u16::from(under[i]) * (255 - a)) / 255) as u8
+    })
 }
 
 /// Signed distance to the arrow's outline, negative inside.
@@ -64,7 +66,11 @@ struct Caption {
 
 impl Caption {
     fn render(text: &str, scale: f64, limit: i32) -> Self {
-        let mut caption = Self { width: 0, height: 0, alpha: Vec::new() };
+        let mut caption = Self {
+            width: 0,
+            height: 0,
+            alpha: Vec::new(),
+        };
         let mut fonts = FontSystem::new();
         // Shaping panics without any installed font. The arrow still helps.
         if text.is_empty() || fonts.db().faces().next().is_none() || limit < 1 {
@@ -75,10 +81,15 @@ impl Caption {
         buffer.set_wrap(Wrap::None);
         buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
         buffer.set_size(Some(limit as f32), None);
-        let attrs = Attrs::new().weight(Weight::SEMIBOLD);
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .weight(Weight::SEMIBOLD);
         buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Left));
         buffer.shape_until_scroll(&mut fonts, false);
-        let width = buffer.layout_runs().map(|run| run.line_w).fold(0., f32::max);
+        let width = buffer
+            .layout_runs()
+            .map(|run| run.line_w)
+            .fold(0., f32::max);
         caption.width = (width.ceil() as i32).clamp(0, limit);
         caption.height = (size * 1.3).ceil() as i32;
         caption.alpha = vec![0; (caption.width * caption.height) as usize];
@@ -115,7 +126,13 @@ struct Frame {
 }
 
 impl Frame {
-    fn draw(target: (i32, i32), screen: i32, scale: f64, caption: &Caption, pulse: Option<f64>) -> Self {
+    fn draw(
+        target: (i32, i32),
+        screen: i32,
+        scale: f64,
+        caption: &Caption,
+        pulse: Option<f64>,
+    ) -> Self {
         let px = |v: i32| (f64::from(v) * scale).round() as i32;
         let (w, h) = (px(WIDTH), px(HEIGHT));
         let centered = target.0 - w / 2;
@@ -128,7 +145,11 @@ impl Frame {
         let pill = pulse.filter(|_| caption.width > 0).map(|_| {
             let width = (caption.width + px(28)).min(w);
             let x = (cx - width / 2).clamp(0, w - width);
-            let y = if target.1 < px(86) { cy + px(40) } else { cy - px(78) };
+            let y = if target.1 < px(86) {
+                cy + px(40)
+            } else {
+                cy - px(78)
+            };
             (x, y, width)
         });
         let radius = pulse.map(|t| (18. + 7. * (t * 7.5).sin()) * scale);
@@ -166,7 +187,12 @@ impl Frame {
                 }
             }
         }
-        Self { origin: (left, target.1 - cy), size: (w, h), pixels, mask }
+        Self {
+            origin: (left, target.1 - cy),
+            size: (w, h),
+            pixels,
+            mask,
+        }
     }
 }
 
@@ -208,7 +234,11 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
     let limit = (((WIDTH - 60) as f64) * scale) as i32;
     let caption = Caption::render(&mark.caption, scale, limit.min(width - 60));
 
-    let blank = Caption { width: 0, height: 0, alpha: Vec::new() };
+    let blank = Caption {
+        width: 0,
+        height: 0,
+        alpha: Vec::new(),
+    };
     let start = conn.query_pointer(screen.root)?.reply()?;
     let start = (i32::from(start.root_x), i32::from(start.root_y));
     let first = Frame::draw(start, width, scale, &blank, None);
@@ -236,19 +266,41 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         AtomEnum::STRING,
         b"skyhand-overlay\0Skyhand\0",
     )?;
-    conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, window, 0, 0, &[])?
+    conn.shape_rectangles(
+        SO::SET,
+        SK::INPUT,
+        ClipOrdering::UNSORTED,
+        window,
+        0,
+        0,
+        &[],
+    )?
+    .check()?;
+    conn.create_pixmap(1, mask, window, size.0, size.1)?
         .check()?;
-    conn.create_pixmap(1, mask, window, size.0, size.1)?.check()?;
     conn.create_gc(gc, window, &CreateGCAux::new())?.check()?;
-    conn.create_gc(mask_gc, mask, &CreateGCAux::new().foreground(1).background(0))?
-        .check()?;
+    conn.create_gc(
+        mask_gc,
+        mask,
+        &CreateGCAux::new().foreground(1).background(0),
+    )?
+    .check()?;
 
     let show = |frame: &Frame| -> Result<()> {
         // A request holds 256 KiB without BIG-REQUESTS. Send a few rows at a time.
         let stride = frame.size.0 as usize * 4;
         let rows = (200 * 1024 / stride).max(1);
         conn.put_image(
-            ImageFormat::XY_BITMAP, mask, mask_gc, size.0, size.1, 0, 0, 0, 1, &frame.mask,
+            ImageFormat::XY_BITMAP,
+            mask,
+            mask_gc,
+            size.0,
+            size.1,
+            0,
+            0,
+            0,
+            1,
+            &frame.mask,
         )?;
         conn.shape_mask(SO::SET, SK::BOUNDING, window, 0, 0, mask)?;
         let place = ConfigureWindowAux::new()
@@ -260,7 +312,16 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
             let count = (part.len() / stride) as u16;
             let y = (i * rows) as i16;
             conn.put_image(
-                ImageFormat::Z_PIXMAP, window, gc, size.0, count, 0, y, 0, screen.root_depth, part,
+                ImageFormat::Z_PIXMAP,
+                window,
+                gc,
+                size.0,
+                count,
+                0,
+                y,
+                0,
+                screen.root_depth,
+                part,
             )?;
         }
         // Wait for the server, so that slow displays skip frames, not queue them.
@@ -281,7 +342,8 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         let elapsed = began.elapsed().as_secs_f64();
         let t = (elapsed / mark.duration()).min(1.);
         let ease = t * t * (3. - 2. * t);
-        let between = |a: i32, b: i32| (f64::from(a) * (1. - ease) + f64::from(b) * ease).round() as i32;
+        let between =
+            |a: i32, b: i32| (f64::from(a) * (1. - ease) + f64::from(b) * ease).round() as i32;
         let point = (between(start.0, mark.x), between(start.1, mark.y));
         let pulse = (t >= 1.).then_some(elapsed - mark.duration());
         show(&Frame::draw(point, width, scale, &caption, pulse))?;
@@ -309,7 +371,11 @@ mod tests {
 
     #[test]
     fn caption_stays_on_screen_and_only_marks_are_opaque() {
-        let caption = Caption { width: 200, height: 20, alpha: vec![255; 4000] };
+        let caption = Caption {
+            width: 200,
+            height: 20,
+            alpha: vec![255; 4000],
+        };
         for x in [0, 640, 1279] {
             let frame = Frame::draw((x, 400), 1280, 1., &caption, Some(0.));
             assert!(frame.origin.0 >= 0 && frame.origin.0 + frame.size.0 <= 1280);
