@@ -375,6 +375,10 @@ std::cfg_select! {
         mod windows;
         use windows as platform;
     }
+    target_os = "linux" => {
+        mod linux;
+        use linux as platform;
+    }
     _ => {
         mod platform {
             pub struct Tray;

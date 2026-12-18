@@ -37,17 +37,17 @@ pub(super) fn check_composite(conn: &RustConnection) -> Result<()> {
 }
 
 #[derive(PartialEq, Eq, Hash)]
-pub(super) struct WindowInfo {
+pub struct WindowInfo {
     pub xid: Window,
     pub app: String,
     pub pid: u32,
     pub title: String,
     pub display: (u32, u32),
     origin: (i32, i32),
-    size: (u16, u16),
+    pub(super) size: (u16, u16),
 }
 
-pub(super) struct Display {
+pub struct Display {
     pub conn: RustConnection,
     screen: usize,
 }
@@ -65,6 +65,65 @@ impl Display {
         Ok(atom)
     }
 
+    pub fn root(&self) -> &Screen {
+        &self.conn.setup().roots[self.screen]
+    }
+
+    /// The server vouches for the process ID. Only the kernel names the binary.
+    pub fn process(&self, xid: Window) -> Result<(u32, String)> {
+        let ids = self.conn.res_query_client_ids(&[ClientIdSpec {
+            client: xid,
+            mask: ClientIdMask::LOCAL_CLIENT_PID,
+        }])?.reply()?.ids;
+        let pid = ids.iter().find(|id| id.spec.mask == ClientIdMask::LOCAL_CLIENT_PID)
+            .and_then(|id| id.value.first().copied()).context("Missing X11 local process ID")?;
+        ensure!(pid > 1, "Invalid X11 local process ID");
+        let path = fs::read_link(format!("/proc/{pid}/exe"))?;
+        let app = path.file_name().and_then(|s| s.to_str()).context("Unknown X11 application")?;
+        // The kernel appends this once a package update replaces a running binary.
+        Ok((pid, app.trim_end_matches(" (deleted)").to_owned()))
+    }
+
+    /// Managed windows, most recently raised last.
+    pub fn windows(&self) -> Result<Vec<Window>> {
+        let list = self.atom(b"_NET_CLIENT_LIST_STACKING")?;
+        let reply = self.conn.get_property(false, self.root().root, list, AtomEnum::WINDOW, 0, 1024)?.reply()?;
+        Ok(reply.value32().context("No X11 window list")?.collect())
+    }
+
+    /// Ask the window manager to raise a window. It also restores minimized ones.
+    pub fn focus(&self, xid: Window) -> Result<()> {
+        const DIRECT_USER_ACTION: u32 = 2;
+        let event = ClientMessageEvent::new(
+            32,
+            xid,
+            self.atom(b"_NET_ACTIVE_WINDOW")?,
+            [DIRECT_USER_ACTION, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        self.conn.send_event(false, self.root().root, mask, event)?.check()?;
+        Ok(())
+    }
+
+    /// Confirm that a click at this point lands in `window`. The server skips
+    /// windows with an empty input region, such as our own overlay.
+    pub fn hit(&self, window: &WindowInfo, (x, y): (i32, i32)) -> Result<()> {
+        ensure!(window.contains((x, y)), "Target is outside its window");
+        let root = self.root().root;
+        let mut parent = root;
+        for _ in 0..16 {
+            let child = self.conn.translate_coordinates(root, parent, x as i16, y as i16)?.reply()?.child;
+            if child == window.xid {
+                return Ok(());
+            }
+            if child == x11rb::NONE {
+                break;
+            }
+            parent = child;
+        }
+        anyhow::bail!("Another window covers this control")
+    }
+
     pub fn active(&self) -> Result<WindowInfo> {
         let conn = &self.conn;
         let screen = &conn.setup().roots[self.screen];
@@ -80,16 +139,11 @@ impl Display {
         }
         ensure!(focus == xid, "Focus changed or another window has keyboard input");
 
-        let ids = conn.res_query_client_ids(&[ClientIdSpec {
-            client: xid,
-            mask: ClientIdMask::LOCAL_CLIENT_PID,
-        }])?.reply()?.ids;
-        let pid = ids.iter().find(|id| id.spec.mask == ClientIdMask::LOCAL_CLIENT_PID)
-            .and_then(|id| id.value.first().copied()).context("Missing X11 local process ID")?;
-        ensure!(pid > 1 && pid != std::process::id(), "Focus another application");
-        let path = fs::read_link(format!("/proc/{pid}/exe"))?;
-        let app = path.file_name().and_then(|s| s.to_str()).context("Unknown X11 application")?.to_owned();
-        ensure!(!app.to_lowercase().starts_with("skyhand"), "Focus another application");
+        let (pid, app) = self.process(xid)?;
+        ensure!(
+            pid != std::process::id() && !app.to_lowercase().starts_with("skyhand"),
+            "Focus another application"
+        );
         let title = conn.get_property(false, xid, self.atom(b"_NET_WM_NAME")?, self.atom(b"UTF8_STRING")?, 0, 1024)?.reply()?;
         ensure!(title.bytes_after == 0 && title.format == 8, "Missing or invalid X11 window title");
         let title = String::from_utf8(title.value)?;
@@ -139,6 +193,13 @@ impl Display {
 }
 
 impl WindowInfo {
+    pub fn center(&self) -> (i32, i32) {
+        (
+            self.origin.0 + i32::from(self.size.0) / 2,
+            self.origin.1 + i32::from(self.size.1) / 2,
+        )
+    }
+
     pub fn contains(&self, (x, y): (i32, i32)) -> bool {
         let (left, top) = self.origin;
         x >= 0 && y >= 0 && (x as u32) < self.display.0 && (y as u32) < self.display.1

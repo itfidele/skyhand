@@ -1,8 +1,12 @@
 use anyhow::{Context, Result};
-use skyhand_core::PRODUCT;
+use skyhand_core::{PRODUCT, VERSION};
 use skyhand_mcp::{Session, protocol};
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("skyhand {VERSION}");
+        return Ok(());
+    }
     let flag = |s: &str| args.iter().any(|a| a == s);
     let value = |s: &str| args.windows(2).find(|p| p[0] == s).map(|p| p[1].clone());
     let mut session = Session::default();
@@ -67,7 +71,7 @@ fn main() -> Result<()> {
             println!("{}", session.run()?);
         }
         _ => println!(
-            "{PRODUCT}\n  run <task> [--brain <id>] [--local-only] [--act]\n  schedule <task> --cron <expression>\n  brains | doctor | mcp [--http <port>]"
+            "{PRODUCT}\n  run <task> [--brain <id>] [--local-only] [--act]\n  schedule <task> --cron <expression>\n  brains | doctor | mcp [--http <port>] | --version"
         ),
     }
     Ok(())

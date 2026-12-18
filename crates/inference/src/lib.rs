@@ -6,6 +6,11 @@ pub use tts::speak;
 mod voice;
 #[cfg(feature = "voice")]
 pub use voice::{download, listen, ready};
+/// Whether a default input device exists. Does not open or record from it.
+pub fn microphone() -> bool {
+    use cpal::traits::HostTrait;
+    cpal::default_host().default_input_device().is_some()
+}
 #[cfg(not(feature = "voice"))]
 pub fn ready() -> bool {
     false

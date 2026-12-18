@@ -789,6 +789,8 @@ impl Render for Panel {
                             }))
                             .child(label(if cfg!(windows) {
                                 "Ctrl + Alt + Esc   Stop all"
+                            } else if cfg!(target_os = "linux") {
+                                "Alt + Esc   Stop all"
                             } else {
                                 "⌥  Esc   Stop all"
                             })),

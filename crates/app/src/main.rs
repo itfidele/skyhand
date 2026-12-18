@@ -757,6 +757,7 @@ fn main() -> Result<()> {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(815.), px(590.))),
+            app_id: Some("com.nexttek.skyhand".into()),
             titlebar: Some(TitlebarOptions {
                 title: Some(PRODUCT.into()),
                 appears_transparent: true,
@@ -765,11 +766,18 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
-            window.on_window_should_close(cx, |window, _| {
+            let panel = cx.new(|cx| Panel::init(window.window_handle(), cx));
+            let weak = panel.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                // Without a tray there would be no way back, nor a way to quit.
+                if weak.upgrade().is_none_or(|p| p.read(cx).tray.is_none()) {
+                    cx.quit();
+                    return true;
+                }
                 window.minimize_window();
                 false
             });
-            cx.new(|cx| Panel::init(window.window_handle(), cx))
+            panel
         })
         .detach_and_log_err(cx);
         cx.activate(true);

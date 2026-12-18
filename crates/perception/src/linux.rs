@@ -1,8 +1,7 @@
 //! X11 identifies the foreground process. AT-SPI2 supplies its accessible
 //! controls, including their screen-relative geometry, without reading values.
 mod x11;
-pub use x11::{connect, frontmost};
-use x11::{Display, WindowInfo};
+pub use x11::{Display, WindowInfo, connect, frontmost};
 
 use anyhow::{Context, Result, ensure};
 use skyhand_core::{Element, Observation, Policy};
@@ -18,6 +17,9 @@ const ROOT: &str = "/org/a11y/atspi/accessible/root";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const TIMEOUT: Duration = Duration::from_millis(800);
 const MAX_NODES: usize = 640;
+/// The half of a fingerprint covering the window and its controls. The rest
+/// covers pixels, which a blinking caret or an animation changes by itself.
+const TREE: u64 = 0xffff_ffff_0000_0000;
 type Object = (String, OwnedObjectPath);
 
 // AT-SPI state numbers are bit indexes in the first word of GetState.
@@ -110,7 +112,30 @@ fn safe_role(role: u32) -> Result<()> {
     Ok(())
 }
 
-async fn element(bus: &Connection, object: &Object, node: &Proxy<'_>, win: &WindowInfo, id: u32) -> Result<Option<(Element, u32)>> {
+/// GTK reports logical pixels on a scaled display, while X11 uses physical ones.
+/// Client-side shadows make the sizes differ slightly, so only accept a whole
+/// multiple that both sides of a reasonably large window agree on.
+fn scale((w, h): (i32, i32), (pw, ph): (u16, u16)) -> i32 {
+    if w < 1 || h < 1 || pw < 300 || ph < 300 {
+        return 1;
+    }
+    let ratio = |physical: u16, logical: i32| f64::from(physical) / f64::from(logical);
+    let (rw, rh) = (ratio(pw, w), ratio(ph, h));
+    let whole = rw.round();
+    if (2. ..=4.).contains(&whole) && (rw - whole).abs() < 0.2 && (rh - whole).abs() < 0.2 {
+        whole as i32
+    } else {
+        1
+    }
+}
+
+async fn extents(bus: &Connection, object: &Object) -> Result<(i32, i32, i32, i32)> {
+    const SCREEN: u32 = 0;
+    let component = proxy(bus, object, "org.a11y.atspi.Component").await?;
+    Ok(component.call("GetExtents", &SCREEN).await?)
+}
+
+async fn element(bus: &Connection, object: &Object, node: &Proxy<'_>, win: &WindowInfo, id: u32, scale: i32) -> Result<Option<(Element, u32)>> {
     safe_role(node.call("GetRole", &()).await?)?;
     let flags = state(node).await?;
     if flags & (SHOWING | VISIBLE) != SHOWING | VISIBLE {
@@ -120,8 +145,8 @@ async fn element(bus: &Connection, object: &Object, node: &Proxy<'_>, win: &Wind
     if name.is_empty() && flags & (FOCUSED | EDITABLE) == 0 {
         return Ok(None);
     }
-    let component = proxy(bus, object, "org.a11y.atspi.Component").await?;
-    let (x, y, w, h): (i32, i32, i32, i32) = component.call("GetExtents", &0u32).await?;
+    let (x, y, w, h) = extents(bus, object).await?;
+    let [x, y, w, h] = [x, y, w, h].map(|v| v.saturating_mul(scale));
     if !(1..=65535).contains(&w) || !(1..=65535).contains(&h) {
         return Ok(None);
     }
@@ -144,6 +169,7 @@ struct Snapshot {
     display: Display,
     window: WindowInfo,
     bus: Connection,
+    scale: i32,
     controls: Vec<(Object, u32)>,
     obs: Observation,
 }
@@ -159,6 +185,8 @@ impl Snapshot {
         };
         let bus = bus().await.context("AT-SPI accessibility bus unavailable")?;
         let root = window_root(&bus, &window).await?;
+        let (_, _, w, h) = extents(&bus, &root).await?;
+        let scale = scale((w, h), window.size);
         let mut pending = VecDeque::from([root.clone()]);
         let mut seen = HashSet::new();
         let mut controls = Vec::new();
@@ -166,7 +194,12 @@ impl Snapshot {
             ensure!(object.0 == root.0 && seen.insert(object.1.clone()), "Foreign or cyclic accessibility tree");
             let node = proxy(&bus, &object, ACCESSIBLE).await?;
             let id = (obs.elements.len() + 1) as u32;
-            let info = element(&bus, &object, &node, &window, id).await?;
+            let info = element(&bus, &object, &node, &window, id, scale).await?;
+            // SHOWING covers every ancestor. Nothing below a hidden control,
+            // such as a closed menu or another tab, can be on screen.
+            if object != root && state(&node).await? & SHOWING == 0 {
+                continue;
+            }
             let children: Vec<Object> = node.call("GetChildren", &()).await?;
             // Never return a partial tree or capture pixels if secure controls
             // could have been hidden beyond a traversal limit.
@@ -181,17 +214,20 @@ impl Snapshot {
         ensure!(!controls.is_empty(), "No visible AT-SPI controls in the active window");
         ensure!(window == display.active()?, "Foreground window changed");
         let mut rgba = if pixels { display.capture(&window)? } else { Vec::new() };
-        let mut hash = DefaultHasher::new();
         // Bind approvals to the exact process, XID and D-Bus object paths,
         // even if a different window happens to have identical labels.
-        (&window, &root, &controls, crate::fingerprint(&obs, &rgba)).hash(&mut hash);
-        obs.fingerprint = hash.finish();
+        let mut hash = DefaultHasher::new();
+        (&window, &root, &controls, crate::fingerprint(&obs, &[])).hash(&mut hash);
+        obs.fingerprint = hash.finish() & TREE;
+        if pixels {
+            obs.fingerprint |= crate::fingerprint(&obs, &rgba) & !TREE;
+        }
         if pixels {
             let (w, h) = crate::compact_size(obs.width, obs.height);
             obs.png = crate::mark_png(&obs, &mut rgba, w, h)?;
             ensure!(window == display.active()?, "Window changed during capture");
         }
-        Ok(Self { display, window, bus, controls, obs })
+        Ok(Self { display, window, bus, scale, controls, obs })
     }
 }
 
@@ -210,9 +246,24 @@ pub struct Target {
 impl Target {
     pub async fn resolve(obs: &Observation, id: u32) -> Result<Self> {
         let expected = obs.element(id)?;
-        let snapshot = Snapshot::read(&Policy::default(), !obs.png.is_empty()).await?;
-        ensure!(snapshot.obs.fingerprint == obs.fingerprint && snapshot.obs.element(id)? == expected, "Target changed. Refresh the observation.");
+        let snapshot = Snapshot::read(&Policy::default(), false).await?;
+        ensure!(
+            (snapshot.obs.fingerprint ^ obs.fingerprint) & TREE == 0 && snapshot.obs.element(id)? == expected,
+            "Target changed. Refresh the observation."
+        );
         Ok(Self { snapshot, index: (id - 1) as usize })
+    }
+
+    pub fn editable(&self) -> bool {
+        self.snapshot.controls[self.index].1 & EDITABLE != 0
+    }
+
+    /// The target's center, once nothing else would receive a click there.
+    pub fn point(&self) -> Result<(i32, i32)> {
+        let s = &self.snapshot;
+        let point = s.obs.elements[self.index].center();
+        s.display.hit(&s.window, point)?;
+        Ok(point)
     }
 
     pub async fn interface(&self, name: &'static str) -> Result<Proxy<'_>> {
@@ -224,7 +275,7 @@ impl Target {
         let (object, flags) = &s.controls[self.index];
         let expected = &s.obs.elements[self.index];
         let node = self.interface(ACCESSIBLE).await?;
-        let (live, state) = element(&s.bus, object, &node, &s.window, expected.id).await?.context("Hidden target")?;
+        let (live, state) = element(&s.bus, object, &node, &s.window, expected.id, s.scale).await?.context("Hidden target")?;
         ensure!(live == *expected && state == *flags && state & ENABLED != 0, "Control changed or disabled");
         ensure!(!editable || (live.focused && state & EDITABLE != 0), "Input is no longer focused and editable");
         ensure!(s.window == s.display.active()?, "Foreground window changed");
@@ -235,6 +286,15 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_whole_scales_shared_by_both_sides() {
+        assert_eq!(scale((800, 600), (1600, 1200)), 2);
+        assert_eq!(scale((800, 600), (852, 652)), 1);
+        assert_eq!(scale((800, 600), (1600, 600)), 1);
+        assert_eq!(scale((100, 40), (152, 92)), 1);
+        assert_eq!(scale((0, 0), (800, 600)), 1);
+    }
 
     #[test]
     fn password_and_terminal_roles_are_rejected() {

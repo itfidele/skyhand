@@ -36,7 +36,10 @@ voice=["skyhand-inference/voice"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
-dbus = "0.9"
+# GPUI's D-Bus connections use async-io. Enabling Tokio for this shared zbus
+# version would make them panic outside a Tokio runtime.
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
+notify-rust = "4.19"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = {version="0.61.2", features=["Win32_Foundation","Win32_System_LibraryLoader","Win32_System_Registry","Win32_Graphics_Gdi","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}

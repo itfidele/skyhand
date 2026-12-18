@@ -327,7 +327,20 @@ fn notify(id: i64, task: &Task) {
     UNUserNotificationCenter::currentNotificationCenter()
         .addNotificationRequest_withCompletionHandler(&req, None);
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn notify(id: i64, task: &Task) {
+    let target = task.held.as_ref().map_or("", |a| a.target.as_str());
+    let body = format!("Open Skyhand to review task {id}. {target}")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;");
+    // A missing notification service must not fail the held task.
+    let _ = notify_rust::Notification::new()
+        .appname(skyhand_core::PRODUCT)
+        .summary("Approval required")
+        .body(&body)
+        .show();
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn notify(_: i64, _: &Task) {}
 fn worker(ctl: Control) -> Result<()> {
     let db = Store::open()?;

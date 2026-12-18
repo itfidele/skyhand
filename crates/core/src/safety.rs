@@ -82,7 +82,11 @@ pub enum Decision {
 }
 fn guarded(app: &str) -> bool {
     let app = app.to_lowercase();
-    [
+    // Short executable names, which would match unrelated apps as substrings.
+    matches!(
+        app.trim_end_matches(".exe"),
+        "cmd" | "wt" | "code" | "codium" | "kgx" | "ptyxis" | "foot" | "st" | "hyper" | "tabby"
+    ) || [
         "terminal",
         "iterm",
         "console",
@@ -95,6 +99,16 @@ fn guarded(app: &str) -> bool {
         "warp",
         "ghostty",
         "alacritty",
+        "konsole",
+        "xterm",
+        "rxvt",
+        "kitty",
+        "wezterm",
+        "tilix",
+        "terminator",
+        "guake",
+        "yakuake",
+        "pwsh",
         "developer tools",
         "visual studio code",
     ]
@@ -281,6 +295,15 @@ mod tests {
         assert!(driver.check(driver.generation()).is_ok());
         driver.interrupt(true);
         assert!(driver.check(driver.generation()).is_err());
+    }
+    #[test]
+    fn command_surfaces_on_every_platform() {
+        for app in ["Terminal", "cmd", "gnome-terminal-server", "konsole", "xterm", "kitty", "foot", "code", "pwsh"] {
+            assert!(guarded(app), "{app}");
+        }
+        for app in ["Finder", "footnote", "gnome-calculator", "soffice.bin", "barcode"] {
+            assert!(!guarded(app), "{app}");
+        }
     }
     #[test]
     fn decisions() {
