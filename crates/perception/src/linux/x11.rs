@@ -180,7 +180,7 @@ impl Display {
         );
         let mut data = conn.get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, w, h, u32::MAX)?.reply()?.data;
         ensure!(data.len() == usize::from(w) * usize::from(h) * 4, "Bad X11 capture length");
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             if g.depth == 24 {
                 px[3] = 255;

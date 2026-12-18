@@ -11,6 +11,9 @@ use skyhand_core::{Action, Observation};
 use skyhand_perception::linux::{Target, run};
 
 type Gate<'a> = &'a dyn Fn() -> Result<()>;
+const ACTION: &str = "org.a11y.atspi.Action";
+const TEXT: &str = "org.a11y.atspi.Text";
+const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 
 /// Named in order of preference. Anything else, such as "expand", could differ
 /// from what clicking the control does.
@@ -31,12 +34,15 @@ async fn click(obs: &Observation, id: u32, check: Gate<'_>, before_pixel: Gate<'
         if component.call("GrabFocus", &()).await.unwrap_or(false) {
             return Ok(());
         }
-    } else {
-        let action = target.interface("org.a11y.atspi.Action").await?;
-        // Controls without this interface return an error. Reading it is harmless.
-        let actions: Vec<(String, String, String)> =
-            action.call("GetActions", &()).await.unwrap_or_default();
-        let names: Vec<_> = actions.into_iter().map(|(name, _, _)| name).collect();
+    } else if target.supports(ACTION).await? {
+        let action = target.interface(ACTION).await?;
+        // Never use GetActions. at-spi2-atk 2.38, as in Ubuntu 22.04, builds an
+        // invalid reply to it, which aborts the target application.
+        let count: i32 = action.get_property("NActions").await?;
+        let mut names = Vec::new();
+        for index in 0..count.min(8) {
+            names.push(action.call::<_, _, String>("GetName", &index).await?);
+        }
         if let Some(index) = primary(&names) {
             target.verify(false).await?;
             check()?;
@@ -58,19 +64,14 @@ fn focused(obs: &Observation) -> Result<Target> {
 
 /// Set the value directly, but only when that cannot replace existing text.
 async fn fill(target: &Target, text: &str, check: Gate<'_>) -> Result<bool> {
-    let current = target.interface("org.a11y.atspi.Text").await?;
-    if current.get_property::<i32>("CharacterCount").await.ok() != Some(0) {
+    if !target.supports(TEXT).await? || !target.supports(EDITABLE_TEXT).await? {
         return Ok(false);
     }
-    let names: Vec<String> = target
-        .interface("org.a11y.atspi.Accessible")
-        .await?
-        .call("GetInterfaces", &())
-        .await?;
-    if !names.iter().any(|n| n == "org.a11y.atspi.EditableText") {
+    let current = target.interface(TEXT).await?;
+    if current.get_property::<i32>("CharacterCount").await? != 0 {
         return Ok(false);
     }
-    let field = target.interface("org.a11y.atspi.EditableText").await?;
+    let field = target.interface(EDITABLE_TEXT).await?;
     check()?;
     let done: bool = field.call("SetTextContents", &text).await?;
     ensure!(done, "The application refused this text");

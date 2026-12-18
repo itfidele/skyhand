@@ -194,7 +194,7 @@ pub fn monitor(callback: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch.run()));
             }
             ACTIVE.store(false, Ordering::Release);
-            let _ = std::panic::catch_unwind(|| callback(false));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(false)));
         })?;
     rx.recv_timeout(Duration::from_secs(3))
         .context("Unable to start the X11 input monitor")??;

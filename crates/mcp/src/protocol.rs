@@ -87,7 +87,7 @@ pub fn rpc(service: &mut dyn Tools, request: Value) -> Option<Value> {
     }
     let result = match request["method"].as_str()? {
         "initialize" => {
-            json!({"protocolVersion":"2025-06-18","serverInfo":{"name":PRODUCT,"version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{"listChanged":false}},"instructions":GUARD})
+            json!({"protocolVersion":"2025-06-18","serverInfo":{"name":PRODUCT,"version":skyhand_core::VERSION},"capabilities":{"tools":{"listChanged":false}},"instructions":GUARD})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools":definitions()}),

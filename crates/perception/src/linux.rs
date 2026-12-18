@@ -150,7 +150,12 @@ async fn element(bus: &Connection, object: &Object, node: &Proxy<'_>, win: &Wind
     if !(1..=65535).contains(&w) || !(1..=65535).contains(&h) {
         return Ok(None);
     }
-    let role: String = node.call("GetRoleName", &()).await?;
+    // The policy knows editable fields by this name on every platform.
+    let role = if flags & EDITABLE != 0 {
+        "AXTextField".into()
+    } else {
+        node.call::<_, _, String>("GetRoleName", &()).await?
+    };
     let mut label: String = name.chars().take(180).collect();
     if flags & CHECKED != 0 {
         label.push_str(" [checked]");
@@ -252,6 +257,14 @@ impl Target {
             "Target changed. Refresh the observation."
         );
         Ok(Self { snapshot, index: (id - 1) as usize })
+    }
+
+    /// Check this first. Some toolkits log errors or misbehave when asked for
+    /// an interface that the control does not have.
+    pub async fn supports(&self, name: &str) -> Result<bool> {
+        let node = self.interface(ACCESSIBLE).await?;
+        let names: Vec<String> = node.call("GetInterfaces", &()).await?;
+        Ok(names.iter().any(|n| n == name))
     }
 
     pub fn editable(&self) -> bool {
