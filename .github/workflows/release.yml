@@ -1,0 +1,174 @@
+name: Desktop release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Allocate the next version only after the previous push has published its tag.
+concurrency:
+  group: skyhand-${{ github.event_name == 'push' && 'release' || github.run_id }}
+  queue: max
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '3'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      epoch: ${{ steps.plan.outputs.epoch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check formatting and release scripts
+        run: |
+          cargo fmt --all -- --check
+          for script in scripts/*.sh; do bash -n "$script"; done
+          python3 scripts/test-release.py
+      - name: Select the next patch in the workspace version series
+        id: plan
+        run: |
+          version=$(bash scripts/next-version.sh)
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then
+            version="$(cargo metadata --locked --no-deps --format-version=1 | jq -r '.packages[] | select(.name=="skyhand-app").version')-preview.$GITHUB_RUN_NUMBER"
+          fi
+          if [[ -z "$version" ]]; then
+            echo "This commit already has a release tag." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: prepare
+    if: needs.prepare.outputs.version != ''
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    env:
+      SKYHAND_VERSION: ${{ needs.prepare.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.epoch }}
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Linux build and desktop test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential cmake clang libclang-dev pkg-config libasound2-dev libdbus-1-dev \
+            libfontconfig1-dev libfreetype6-dev libxkbcommon-x11-dev libxcb1-dev \
+            libwayland-dev libx11-dev libssl-dev libvulkan1 mesa-vulkan-drivers \
+            desktop-file-utils dpkg-dev librsvg2-bin dbus-x11 at-spi2-core \
+            xvfb xauth openbox xdotool python3-gi gir1.2-gtk-3.0 fonts-dejavu-core
+      - name: Prepare macOS tooling
+        if: runner.os == 'macOS'
+        run: |
+          command -v rsvg-convert >/dev/null || brew install librsvg
+          echo "LIBCLANG_PATH=$(dirname "$(xcrun --find clang)")/../lib" >> "$GITHUB_ENV"
+      - name: Prepare Visual Studio, LLVM and NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+          $llvm = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$llvm\libclang.dll")) { throw "LLVM libclang is required for Whisper" }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+      - name: Lint, test and build the pinned workspace
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustc -vV | grep -Fx "host: $TARGET"
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
+          cargo build --release --workspace --locked
+          test "$(target/release/skyhand --version)" = "skyhand $SKYHAND_VERSION"
+          if [[ $RUNNER_OS == Windows ]]; then
+            python scripts/notices.py "$TARGET" > target/release/THIRD_PARTY_NOTICES.txt
+          else
+            python3 scripts/notices.py "$TARGET" > target/release/THIRD_PARTY_NOTICES.txt
+          fi
+          test -s target/release/THIRD_PARTY_NOTICES.txt
+      - name: Test accessibility, input and approvals on an isolated X11 display
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: /usr/bin/python3 scripts/test-linux-desktop.py target/release/skyhand
+      - name: Package and verify Debian and portable Linux builds
+        if: runner.os == 'Linux'
+        run: bash scripts/package-linux.sh "$SKYHAND_VERSION"
+      - name: Package and verify the macOS disk image
+        if: runner.os == 'macOS'
+        env:
+          REQUIRE_SIGNING: ${{ github.event_name == 'push' && vars.REQUIRE_SIGNING || 'false' }}
+          APPLE_CERTIFICATE_BASE64: ${{ github.event_name == 'push' && secrets.APPLE_CERTIFICATE_BASE64 || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_ID: ${{ github.event_name == 'push' && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+        run: bash scripts/package-macos.sh "$SKYHAND_VERSION" "$GITHUB_RUN_NUMBER"
+      - name: Build and test the Windows installer
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          REQUIRE_WINDOWS_SIGNING: ${{ github.event_name == 'push' && vars.REQUIRE_WINDOWS_SIGNING || 'false' }}
+          WINDOWS_CERTIFICATE_BASE64: ${{ github.event_name == 'push' && secrets.WINDOWS_CERTIFICATE_BASE64 || '' }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
+        run: ./scripts/package-windows.ps1 -Version $env:SKYHAND_VERSION
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist/Skyhand-${{ needs.prepare.outputs.version }}-*
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: [prepare, package]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.prepare.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: dist
+      - name: Check every download and publish one release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKYHAND_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash scripts/publish-release.sh

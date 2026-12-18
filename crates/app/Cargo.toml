@@ -3,6 +3,9 @@ name = "skyhand-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "A native desktop assistant for pointing to controls and performing supervised tasks"
 
 [dependencies]
 skyhand-daemon = {path="../daemon"}

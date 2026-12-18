@@ -2,11 +2,22 @@
 use anyhow::{Context, Result, ensure};
 use skyhand_core::safety::Arbiter;
 use std::{fs, path::Path};
-pub fn sort(arbiter: &Arbiter, log: impl FnMut(String) -> Result<()>) -> Result<usize> {
+pub fn sort(
+    arbiter: &Arbiter,
+    authorize: impl Fn() -> Result<()>,
+    log: impl FnMut(String) -> Result<()>,
+) -> Result<usize> {
     let root = dirs::home_dir().context("No home directory")?;
     let epoch = arbiter.generation();
     let _lease = arbiter.lock()?;
-    sort_dir(&root, || arbiter.check(epoch), log)
+    sort_dir(
+        &root,
+        || {
+            authorize()?;
+            arbiter.check(epoch)
+        },
+        log,
+    )
 }
 fn sort_dir(
     root: &Path,

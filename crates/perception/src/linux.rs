@@ -217,6 +217,15 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    async fn refresh(expected: &Observation) -> Result<Self> {
+        let snapshot = Self::read(&Policy::default(), false).await?;
+        ensure!(
+            same_tree(&snapshot.obs, expected),
+            "Target changed. Refresh the observation."
+        );
+        Ok(snapshot)
+    }
+
     async fn read(policy: &Policy, pixels: bool) -> Result<Self> {
         let display = Display::new()?;
         let window = display.active()?;
@@ -303,8 +312,21 @@ impl Snapshot {
     }
 }
 
+fn same_tree(current: &Observation, expected: &Observation) -> bool {
+    current.app == expected.app
+        && current.title == expected.title
+        && (current.fingerprint ^ expected.fingerprint) & TREE == 0
+        && current.elements == expected.elements
+}
+
 pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
     Ok(run(Snapshot::read(policy, pixels))?.obs)
+}
+
+/// Scrolling has no mark ID. Check the same process, window and visible
+/// controls as for a marked action, including any new protected fields.
+pub fn verified_window(obs: &Observation) -> Result<WindowInfo> {
+    Ok(run(Snapshot::refresh(obs))?.window)
 }
 
 /// Retain the same D-Bus connection and unique destination all the way
@@ -317,13 +339,8 @@ pub struct Target {
 
 impl Target {
     pub async fn resolve(obs: &Observation, id: u32) -> Result<Self> {
-        let expected = obs.element(id)?;
-        let snapshot = Snapshot::read(&Policy::default(), false).await?;
-        ensure!(
-            (snapshot.obs.fingerprint ^ obs.fingerprint) & TREE == 0
-                && snapshot.obs.element(id)? == expected,
-            "Target changed. Refresh the observation."
-        );
+        obs.element(id)?;
+        let snapshot = Snapshot::refresh(obs).await?;
         Ok(Self {
             snapshot,
             index: (id - 1) as usize,
@@ -398,6 +415,28 @@ mod tests {
         assert!(safe_role(40).is_err());
         assert!(safe_role(60).is_err());
         assert!(safe_role(79).is_ok());
+    }
+
+    #[test]
+    fn matching_window_titles_are_insufficient_for_dispatch() {
+        let expected = Observation {
+            app: "Editor".into(),
+            title: "New".into(),
+            fingerprint: 0xabcdef01_12345678,
+            elements: vec![Element {
+                id: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut current = expected.clone();
+        current.fingerprint ^= 0xffff_ffff; // Pixels may change independently.
+        assert!(same_tree(&current, &expected));
+        current.fingerprint ^= 1 << 32; // Another window, same app and title.
+        assert!(!same_tree(&current, &expected));
+        current.fingerprint = expected.fingerprint;
+        current.elements[0].focused = true;
+        assert!(!same_tree(&current, &expected));
     }
 
     #[test]

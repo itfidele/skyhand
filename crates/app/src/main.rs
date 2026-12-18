@@ -11,7 +11,7 @@ use gpui::{
     prelude::*, px, rgb, size, svg,
 };
 use skyhand_core::{
-    Mode, PRODUCT, Task as Job,
+    COMMANDS, Mode, PRODUCT, Task as Job,
     store::{Record, Settings, Store},
 };
 use skyhand_daemon::{Request, Status, request};
@@ -57,11 +57,15 @@ struct Scan {
     speech: bool,
 }
 impl Scan {
-    fn run(prefs: &Settings) -> Self {
+    fn run(prefs: &Settings, discover: bool) -> Self {
         let (screen, ax) = skyhand_perception::permissions();
         let (mic, notes) = native::extra_status();
         let brains = ordered(
-            skyhand_brains::discover(prefs.local_only),
+            if discover {
+                skyhand_brains::discover(prefs.local_only)
+            } else {
+                Vec::new()
+            },
             &prefs.order,
             &prefs.pinned,
             |p| &p.id,
@@ -100,6 +104,7 @@ struct Panel {
     busy: bool,
     cancelled: Arc<AtomicBool>,
     checking: bool,
+    scan_id: u64,
     tray: Option<native::Tray>,
     main: AnyWindowHandle,
     pill: bool,
@@ -165,6 +170,7 @@ impl Panel {
             busy: false,
             cancelled: Default::default(),
             checking: true,
+            scan_id: 0,
             tray: None,
             pill: false,
             api: "openai".into(),
@@ -303,8 +309,8 @@ impl Panel {
             }
         }
         let running = status.jobs.iter().any(|r| r.state == "running");
-        let done = self.tracking.is_some_and(|id| {
-            status.jobs.iter().any(|r| {
+        let done = self.tracking.and_then(|id| {
+            status.jobs.iter().find(|r| {
                 r.id == id
                     && !matches!(
                         r.state.as_str(),
@@ -313,11 +319,15 @@ impl Panel {
             })
         });
         self.busy = running || self.pending;
-        if done {
+        if let Some(result) = done {
             self.tracking = None;
             self.page = Page::Inbox;
             self.status.clear();
-            self.open(cx);
+            // Leave the marker and its target visible. Clicking the floating
+            // bar opens the inbox when the user is ready to return.
+            if result.state != "done" || result.task.mode != Mode::Point {
+                self.open(cx);
+            }
         }
         self.jobs = status.jobs;
         self.schedules = status.schedules;
@@ -354,14 +364,40 @@ impl Panel {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.checking = true;
         let prefs = self.prefs.clone();
+        self.scan_id += 1;
+        let id = self.scan_id;
+        // Optional providers are discovered when the user opens Brains.
+        let discover = self.page == Page::Brains || prefs.pinned != COMMANDS;
         self.work(
             cx,
-            move || Ok(Scan::run(&prefs)),
+            move || Ok(Scan::run(&prefs, discover)),
             move |s, scan, _| {
-                s.scan = scan;
-                s.checking = false;
+                if s.scan_id == id {
+                    s.scan = scan;
+                    s.checking = false;
+                }
             },
         );
+    }
+    fn using_commands(&self) -> bool {
+        self.prefs.pinned == COMMANDS
+            || (self.prefs.pinned.is_empty()
+                && !self
+                    .scan
+                    .brains
+                    .iter()
+                    .any(|p| p.local || self.prefs.consent.contains(&p.id)))
+    }
+    fn provider_label(&self) -> String {
+        if self.using_commands() {
+            "Built-in commands".into()
+        } else {
+            self.scan
+                .brains
+                .first()
+                .map(Choice::label)
+                .unwrap_or_else(|| "Model unavailable".into())
+        }
     }
     fn persist(&self, cx: &mut Context<Self>) {
         let prefs = self.prefs.clone();
@@ -443,10 +479,12 @@ impl Panel {
             self.status = "Enable Accessibility and, for ACT, Input Monitoring.".into();
             return;
         }
+        let commands = job.brain == COMMANDS || self.using_commands();
         match self.scan.brains.first() {
+            _ if commands => {}
             None => {
                 self.page = Page::Brains;
-                self.status = "Connect a brain to begin.".into();
+                self.status = "Select Built-in commands or choose an available model.".into();
                 return;
             }
             Some(b) if !b.local && !self.prefs.consent.contains(&b.id) => {
@@ -486,6 +524,7 @@ impl Panel {
                     None => Request::Submit {
                         goal: job.goal,
                         mode: job.mode,
+                        commands,
                     },
                 })
             });
@@ -512,7 +551,12 @@ impl Panel {
     fn command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         self.status.clear();
         match cmd {
-            Cmd::Visit(page) => self.page = page,
+            Cmd::Visit(page) => {
+                self.page = page;
+                if page == Page::Brains && !cx.is_test() {
+                    self.refresh(cx);
+                }
+            }
             Cmd::Permission(i) => self.work(
                 cx,
                 move || native::permission(i),
@@ -747,11 +791,14 @@ impl AssetSource for Art {
     }
 }
 fn main() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("__overlay") {
-        return skyhand_overlay::serve();
-    }
-    if std::env::args().nth(1).as_deref() == Some("__daemon") {
-        return skyhand_daemon::serve();
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!("skyhand-app {}", skyhand_core::VERSION);
+            return Ok(());
+        }
+        Some("__overlay") => return skyhand_overlay::serve(),
+        Some("__daemon") => return skyhand_daemon::serve(),
+        _ => {}
     }
     gpui_platform::application().with_assets(Art).run(|cx| {
         field::bind(cx);
@@ -759,7 +806,7 @@ fn main() -> Result<()> {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(815.), px(590.))),
-            app_id: Some("com.nexttek.skyhand".into()),
+            app_id: Some(skyhand_core::APP_ID.into()),
             titlebar: Some(TitlebarOptions {
                 title: Some(PRODUCT.into()),
                 appears_transparent: true,
@@ -799,6 +846,44 @@ mod tests {
             .center();
         cx.simulate_click(pos, Modifiers::default());
         cx.run_until_parked();
+    }
+    #[gpui::test]
+    fn first_run_offers_tasks_without_a_provider(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            p.page = Page::Permissions;
+            assert_eq!(p.prefs.pinned, COMMANDS);
+            assert!(p.using_commands());
+            assert_eq!(p.mode, Mode::Point);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("New task  →").is_some());
+    }
+    #[gpui::test]
+    fn pointing_leaves_the_target_visible(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            p.pill = true;
+            p.tracking = Some(7);
+            p.sync(
+                Status {
+                    jobs: vec![Record {
+                        id: 7,
+                        state: "done".into(),
+                        updated: 1,
+                        task: Job {
+                            mode: Mode::Point,
+                            ..Default::default()
+                        },
+                    }],
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert!(p.pill && p.page == Page::Inbox);
+            assert!(p.tracking.is_none() && !p.busy);
+        });
     }
     #[gpui::test]
     fn pill_mode_switch(cx: &mut TestAppContext) {

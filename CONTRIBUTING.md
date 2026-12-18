@@ -1,0 +1,92 @@
+# Contributing to Skyhand
+
+Skyhand is a Rust workspace with a native GPUI interface. The desktop app is
+the default Cargo target. A clean profile starts in built-in command mode.
+Development and automated tests require no provider credentials.
+
+## Prerequisites
+
+Install Git, [rustup](https://rustup.rs/), CMake and Clang with libclang.
+Rustup reads the compiler and component versions from
+[rust-toolchain.toml](rust-toolchain.toml).
+
+### macOS
+
+Install Xcode Command Line Tools with `xcode-select --install`. Install CMake
+with `brew install cmake` if you use Homebrew. The supported deployment target
+is macOS 14 or later.
+
+### Windows
+
+Use the x64 MSVC Rust toolchain. Install Visual Studio Build Tools with the
+Desktop development with C++ workload, the Windows SDK, LLVM and CMake. If
+bindgen cannot find libclang, set `LIBCLANG_PATH` to the folder containing
+`libclang.dll`, typically `C:\Program Files\LLVM\bin`.
+
+### Linux
+
+On Ubuntu or Debian, install the native build dependencies and X11 runtime.
+
+```sh
+sudo apt update
+sudo apt install build-essential cmake clang libclang-dev pkg-config \
+  libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
+  libxkbcommon-x11-dev libxcb1-dev libwayland-dev libx11-dev libssl-dev \
+  at-spi2-core libvulkan1 mesa-vulkan-drivers
+```
+
+Use a local Xorg session, a window manager that exposes the active window and
+applications that expose controls through AT-SPI2. Use the first keyboard
+layout with Caps Lock off for simulated typing. Storing optional API keys
+requires a running Secret Service provider.
+
+## Development
+
+```sh
+cargo run --locked
+cargo run --locked -p skyhand-cli -- --help
+cargo build --locked --workspace
+```
+
+Set `SKYHAND_HOME` to a fresh private directory for test data. On Unix it must
+be owned by your user with mode `0700`. This isolates the database and worker
+socket. It does **not** isolate real desktop input, operating system credentials
+or files in Downloads. Use disposable windows and data for live checks.
+
+| Crate | Responsibility |
+| --- | --- |
+| [app](crates/app) | GPUI windows, task entry, tray and permissions |
+| [core](crates/core) | Task state, safety policy, schedules and SQLite storage |
+| [perception](crates/perception), [actuation](crates/actuation), [overlay](crates/overlay) | Native desktop observation, input and visual guidance |
+| [brains](crates/brains), [inference](crates/inference) | Built-in commands, model integrations and local speech |
+| [daemon](crates/daemon) | Background execution, approvals and local IPC |
+| [cli](crates/cli), [mcp](crates/mcp) | Commands, MCP tools and shared task execution |
+
+## Checks
+
+Run the Rust checks on your development platform. Tests use local sockets and
+mock providers. One optional Vision test needs a working macOS Vision runtime.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+On Linux, the integration test launches a disposable GTK form in Xvfb with
+its own D-Bus session. It checks observation, text entry, clicks, scrolling,
+input takeover, approval holds and password-field protection.
+
+```sh
+sudo apt install dbus-x11 xvfb xauth openbox xdotool python3-gi gir1.2-gtk-3.0 fonts-dejavu-core
+cargo build --locked --workspace
+/usr/bin/python3 scripts/test-linux-desktop.py target/debug/skyhand
+```
+
+## Pull requests
+
+- Describe the user-visible change, the operating systems tested and any gaps.
+- Include a regression test for changes to approval, input or task recovery.
+- Keep POINT free of input and route ACT changes through the shared policy.
+- Remove credentials, task history, personal screenshots and window titles from
+  logs and examples. Use a minimal reproduction with synthetic data.

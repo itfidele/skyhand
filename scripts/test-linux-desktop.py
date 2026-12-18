@@ -118,6 +118,13 @@ def main(binary, screenshot=None):
 
     try:
         window = app("Form")
+        point = subprocess.run(
+            [binary, "run", "Find Search"], stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=15, env={**os.environ, "SKYHAND_HOME": str(work / "point")})
+        assert point.returncode == 0 and point.stdout.strip() == "Search", point
+        assert "clicked Search" not in log.read_text()
+        print("ok  finds a control without an account, model or click")
+
         s = session("actions")
         tree = s.tree()
         assert tree["title"] == "Form", tree
@@ -152,7 +159,8 @@ def main(binary, screenshot=None):
         print("ok  clicks a control that has no accessible action")
 
         subprocess.run(["xdotool", "mousemove", "5", "5"], check=True)
-        time.sleep(0.8)
+        # Moving the mouse takes control away from the previous session.
+        s = session("scroll")
         s.tree()
         ok, detail = s.call("scroll", dy=360)
         assert ok, detail
@@ -167,7 +175,7 @@ def main(binary, screenshot=None):
         print("ok  yields to someone else's mouse")
 
         s = session("approval")
-        ok, detail = s.call("click", id=find(s.tree(), "Send"))
+        ok, detail = s.call("run_task", task="Click Send")
         assert not ok and "pproval" in json.dumps(detail), detail
         assert "clicked Send" not in log.read_text()
         print("ok  holds a risky click for approval")

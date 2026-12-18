@@ -38,7 +38,9 @@ export -n APPLE_CERTIFICATE_BASE64 APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_TEA
 work=$(mktemp -d)
 keychain="$work/skyhand.keychain-db"
 cleanup() {
-    if [[ -f $keychain ]]; then security delete-keychain "$keychain"; fi
+    if [[ -f $keychain ]]; then
+        security delete-keychain "$keychain" || echo "Could not unregister temporary keychain." >&2
+    fi
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -58,13 +60,14 @@ for name in skyhand-app skyhand skyhand-daemon; do
     }'
     install -m 755 "$bin/$name" "$exe/$name"
 done
-cp LICENSE "$resources/"
-if [[ -f "$bin/THIRD_PARTY_NOTICES.txt" ]]; then cp "$bin/THIRD_PARTY_NOTICES.txt" "$resources/"; fi
+[[ -s "$bin/THIRD_PARTY_NOTICES.txt" ]] || fail "Generate THIRD_PARTY_NOTICES.txt with scripts/notices.py first."
+cp LICENSE "$bin/THIRD_PARTY_NOTICES.txt" "$resources/"
 cp packaging/macos/Info.plist "$plist"
 plutil -replace CFBundleShortVersionString -string "$short_version" "$plist"
 plutil -replace CFBundleVersion -string "$2" "$plist"
 plutil -insert SkyhandVersion -string "$1" "$plist"
 plutil -lint "$plist" packaging/macos/Skyhand.entitlements
+bundle_id=$(plutil -extract CFBundleIdentifier raw "$plist")
 
 for size in 16 32 128 256 512; do
     base="$icons/icon_${size}x${size}"
@@ -88,16 +91,20 @@ if $signed; then
 fi
 
 for helper in skyhand skyhand-daemon; do
-    codesign --force "${sign[@]}" --options runtime --identifier "com.nexttek.skyhand.$helper" "$exe/$helper"
+    codesign --force "${sign[@]}" --options runtime --identifier "$bundle_id.$helper" "$exe/$helper"
 done
 codesign --force "${sign[@]}" --options runtime --entitlements packaging/macos/Skyhand.entitlements "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
-SKYHAND_HOME="$work/test-home" "$exe/skyhand" --help | grep -F Skyhand
+for name in skyhand skyhand-app skyhand-daemon; do
+    version=$(SKYHAND_HOME="$work/test-home" "$exe/$name" --version)
+    [[ $version == *" $1" ]] || fail "Expected $name version $1, got '$version'."
+done
+[[ ! -e "$work/test-home" ]] || fail "Version check wrote user data."
 
 dmg="$work/Skyhand-$1-macos-$arch.dmg"
 hdiutil create -quiet -volname Skyhand -srcfolder "$work/image" -fs HFS+ -format UDZO "$dmg"
 if $signed; then
-    codesign "${sign[@]}" --identifier com.nexttek.skyhand.dmg "$dmg"
+    codesign "${sign[@]}" --identifier "$bundle_id.dmg" "$dmg"
     codesign --verify --strict --verbose=2 "$dmg"
     xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
         --password "$APPLE_APP_SPECIFIC_PASSWORD" --wait --timeout 30m --output-format json > "$work/status.json"
@@ -108,6 +115,7 @@ if $signed; then
     spctl --assess --type open --context context:primary-signature -v "$dmg"
 fi
 hdiutil verify -quiet "$dmg"
-mkdir -p dist
-mv "$dmg" dist/
-echo "Verified dist/$(basename "$dmg")"
+dist=${SKYHAND_DIST_DIR:-dist}
+mkdir -p "$dist"
+mv "$dmg" "$dist/"
+echo "Verified $dist/$(basename "$dmg")"

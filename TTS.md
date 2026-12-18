@@ -8,7 +8,13 @@ The app synthesizes English task summaries with Kokoro ONNX, voice 0 at normal s
 2. Obtain [kokoro-en-v0_19](https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/kokoro.html#kokoro-en-v0-19-english-11-speakers). Extract the contents directly into the app's `kokoro` directory. Place the runtime's C API library there too and retain its dependent native libraries, including ONNX Runtime, with their original names. Use the release's loader paths for dependencies.
 3. Enable spoken summaries in Settings and use the default audio output device. Missing files or an incompatible runtime result in an error. The app never downloads or updates these files automatically.
 
-The default directory on macOS is `~/Library/Application Support/com.nexttek.skyhand/kokoro`. Windows uses `%LOCALAPPDATA%\com.nexttek.skyhand\kokoro`. A configured `SKYHAND_HOME` replaces the parent directory.
+Run `skyhand doctor --local-only` to see the active data directory. Place the files in its `kokoro` subdirectory. Existing installations keep their original directory. A configured `SKYHAND_HOME` overrides the data directory.
+
+| Platform | Default directory for new installations |
+| --- | --- |
+| macOS | `~/Library/Application Support/com.nexttek.skyhand/kokoro` |
+| Windows | `%LOCALAPPDATA%\com.nexttek.skyhand\kokoro` |
+| Linux | `$XDG_DATA_HOME/com.nexttek.skyhand/kokoro` or `~/.local/share/com.nexttek.skyhand/kokoro` |
 
 ```text
 kokoro/
@@ -18,6 +24,7 @@ kokoro/
   espeak-ng-data/
   libsherpa-onnx-c-api.dylib   (macOS)
   sherpa-onnx-c-api.dll        (Windows)
+  libsherpa-onnx-c-api.so      (Linux)
   ... matching native runtime dependencies
 ```
 

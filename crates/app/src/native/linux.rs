@@ -52,7 +52,7 @@ fn cursor_icon() -> Icon {
 
 impl ksni::Tray for Menu {
     fn id(&self) -> String {
-        "com.nexttek.skyhand".into()
+        skyhand_core::APP_ID.into()
     }
     fn title(&self) -> String {
         PRODUCT.into()
@@ -140,7 +140,7 @@ pub fn approve_notification(id: i64, updated: i64, detail: &str) -> Result<()> {
     // inbox, where the decision is checked against the current revision.
     let note = notify_rust::Notification::new()
         .appname(PRODUCT)
-        .icon("com.nexttek.skyhand")
+        .icon(skyhand_core::APP_ID)
         .summary(&format!("{PRODUCT} · Approval required"))
         .body(&format!(
             "Review task {id} in your inbox. {}",

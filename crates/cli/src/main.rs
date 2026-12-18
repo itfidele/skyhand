@@ -1,11 +1,38 @@
 use anyhow::{Context, Result};
 use skyhand_core::{PRODUCT, VERSION};
 use skyhand_mcp::{Session, protocol};
+use std::io::IsTerminal;
+
+const HELP: &str = "Usage: skyhand <command>
+
+  doctor [--local-only]       Check permissions, data directory and available models
+  brains [--local-only]       List available providers
+  run <task> [--act]          Point to controls or opt into desktop input
+      [--brain <id>] [--local-only] [--share-screen-with <id>]
+  schedule <task> --cron <expression>   Schedule an ACT task
+  mcp [--http <port>] [--act]           Serve MCP over stdio or loopback HTTP
+  -V, --version               Print the installed version
+  -h, --help                  Show this help
+
+Built-in commands work offline. Try skyhand run \"Find Search\" --brain commands";
+
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
-        println!("skyhand {VERSION}");
-        return Ok(());
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("skyhand {VERSION}");
+            return Ok(());
+        }
+        None | Some("--help" | "-h" | "help") => {
+            println!(
+                "{PRODUCT} {VERSION}\n{HELP}\n\n{}",
+                env!("CARGO_PKG_HOMEPAGE")
+            );
+            return Ok(());
+        }
+        Some("__overlay") => return skyhand_overlay::serve(),
+        Some("doctor" | "brains" | "run" | "schedule" | "mcp") => {}
+        Some(_) => anyhow::bail!("Unknown command. Run skyhand --help for usage."),
     }
     let flag = |s: &str| args.iter().any(|a| a == s);
     let value = |s: &str| args.windows(2).find(|p| p[0] == s).map(|p| p[1].clone());
@@ -14,13 +41,18 @@ fn main() -> Result<()> {
     session.settings.local_only |= flag("--local-only");
     if flag("--act") {
         session.task.mode = skyhand_core::Mode::Act;
-        session.attach()?;
+        if args[0] == "mcp" {
+            session.attach()?;
+        }
     }
-    match args.first().map(String::as_str) {
-        Some("__overlay") => return skyhand_overlay::serve(),
-        Some("doctor" | "brains") => {
-            println!("{PRODUCT}");
+    match args[0].as_str() {
+        "doctor" | "brains" => {
+            println!("{PRODUCT} {VERSION}");
             if args[0] == "doctor" {
+                println!(
+                    "Data directory: {}",
+                    skyhand_core::store::home_path()?.display()
+                );
                 let (screen, ax) = skyhand_perception::permissions();
                 println!(
                     "Screen Recording {screen} · Accessibility {ax} · Input Monitoring {} · Start at login {} · Local only {}",
@@ -28,6 +60,11 @@ fn main() -> Result<()> {
                     session.settings.login,
                     session.settings.local_only
                 );
+            }
+            println!("{}   Built-in commands (offline)", skyhand_core::COMMANDS);
+            if args[0] == "doctor" && session.settings.pinned == skyhand_core::COMMANDS {
+                println!("Run skyhand brains to discover optional models.");
+                return Ok(());
             }
             let brains = skyhand_mcp::ordered(
                 skyhand_brains::discover(session.settings.local_only),
@@ -38,11 +75,8 @@ fn main() -> Result<()> {
             for brain in &brains {
                 println!("{}   {}", brain.id, brain.model)
             }
-            if brains.is_empty() {
-                println!("No available brain. Open setup to choose a model.")
-            }
         }
-        Some("mcp") if flag("--http") => {
+        "mcp" if flag("--http") => {
             let listener =
                 protocol::listener(value("--http").unwrap_or_else(|| "0".into()).parse()?)?;
             let secret = protocol::token();
@@ -53,26 +87,27 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Some("mcp") => protocol::stdio(&mut session)?,
-        Some("schedule") => {
+        "mcp" => protocol::stdio(&mut session)?,
+        "schedule" => {
+            let goal = args.get(1).context("Task required")?.clone();
+            let rule = value("--cron").context("Use --cron with a schedule")?;
             skyhand_daemon::start()?;
-            let res = skyhand_daemon::request(skyhand_daemon::Request::Schedule(
-                args.get(1).context("Task required")?.clone(),
-                value("--cron").context("Use --cron with a schedule")?,
-            ))?;
+            let res = skyhand_daemon::request(skyhand_daemon::Request::Schedule(goal, rule))?;
             println!("{} schedules saved", res.schedules.len());
         }
-        Some("run") => {
+        "run" => {
             session.task.goal = args.get(1).context("Task required")?.clone();
             session.task.brain = value("--brain").unwrap_or_default();
             if let Some(id) = value("--share-screen-with") {
                 session.settings.consent.push(id);
             }
+            if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                eprintln!("Switch to the target window. Starting in 3 seconds…");
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
             println!("{}", session.run()?);
         }
-        _ => println!(
-            "{PRODUCT}\n  run <task> [--brain <id>] [--local-only] [--act]\n  schedule <task> --cron <expression>\n  brains | doctor | mcp [--http <port>] | --version"
-        ),
+        _ => unreachable!(),
     }
     Ok(())
 }

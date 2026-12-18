@@ -1,14 +1,19 @@
 use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::PathBuf;
+
+/// Resolve the data location without creating it. Used by installer probes.
+pub fn home_path() -> Result<PathBuf> {
+    if let Some(home) = std::env::var_os("SKYHAND_HOME") {
+        ensure!(!home.is_empty(), "SKYHAND_HOME cannot be empty");
+        return Ok(PathBuf::from(home));
+    }
+    let dir = dirs::data_local_dir().context("App data unavailable")?;
+    Ok(dir.join(APP_ID))
+}
+
 pub fn home() -> Result<PathBuf> {
-    let root = if let Some(home) = std::env::var_os("SKYHAND_HOME") {
-        PathBuf::from(home)
-    } else {
-        dirs::data_local_dir()
-            .context("App data unavailable")?
-            .join("com.nexttek.skyhand")
-    };
+    let root = home_path()?;
     prepare_home(&root)?;
     Ok(root)
 }
@@ -60,7 +65,7 @@ impl Default for Settings {
             local_only: false,
             consent: vec![],
             order: vec![],
-            pinned: String::new(),
+            pinned: COMMANDS.into(),
             speed: 1.,
             policy: Policy::default(),
             idle: 60,

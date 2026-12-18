@@ -6,7 +6,7 @@ use protocol::{Tools, text};
 use serde_json::{Value, json};
 use skyhand_brains::{Brain, Provider};
 use skyhand_core::{
-    Action, Mode, Observation, Task,
+    Action, COMMANDS, Mode, Observation, Task,
     safety::{Arbiter, Decision},
     store::{Settings, Store},
 };
@@ -88,7 +88,13 @@ impl Session {
         if self.attached {
             return Ok(());
         }
-        self.driver = monitor()?;
+        self.driver = match monitor() {
+            Ok(driver) => driver,
+            // POINT cannot send input. Keep the software Stop control working
+            // even if the optional global shortcut cannot be registered.
+            Err(_) if self.task.mode == Mode::Point => self.driver.clone(),
+            Err(error) => return Err(error),
+        };
         self.attached = true;
         self.driver.fresh();
         self.generation = self.driver.generation();
@@ -103,6 +109,32 @@ impl Session {
             "Task budget reached"
         );
         ensure!(!self.driver.stopped(), "Stopped");
+        Ok(())
+    }
+    fn require_current_permissions(&mut self) -> Result<()> {
+        // The daemon can outlive its UI. Re-check the persisted privacy and
+        // spending limits before sending another observation or dispatching input.
+        if self.id.is_some() {
+            let latest = Store::open()?.settings()?;
+            self.validate_permissions(&latest)?;
+        }
+        Ok(())
+    }
+    fn validate_permissions(&mut self, latest: &Settings) -> Result<()> {
+        if (latest.local_only && !self.settings.local_only)
+            || self
+                .settings
+                .consent
+                .iter()
+                .any(|id| !latest.consent.contains(id))
+            || self.settings.policy.allow != latest.policy.allow
+            || self.settings.policy.deny != latest.policy.deny
+            || latest.spend < self.settings.spend
+            || (self.task.unattended && latest.idle > self.settings.idle)
+        {
+            self.state = "failed".into();
+            bail!("Access or budget settings changed. Review them and start a new task.");
+        }
         Ok(())
     }
     fn save(&mut self) -> Result<()> {
@@ -136,6 +168,7 @@ impl Session {
             bail!("Paused for another driver")
         }
         let mut obs = skyhand_perception::observe(pixels, &self.settings.policy)?;
+        self.require_current_permissions()?;
         ensure!(
             !obs.secure && self.settings.policy.allows(&obs.app, &obs.title),
             "Protected window or field"
@@ -195,6 +228,7 @@ impl Session {
         };
         let generation = self.generation;
         self.budget()?;
+        self.require_current_permissions()?;
         self.task.in_flight = Some(step.clone());
         self.save()?;
         let obs = self.last.as_ref().context("Read the screen")?;
@@ -221,7 +255,11 @@ impl Session {
         }
         self.task.steps.push(step.clone());
         self.log(step.clone())?;
-        self.wait()?;
+        // A one-step command needs no further observation. An app opened by
+        // the command may already have taken focus.
+        if self.task.active != COMMANDS {
+            self.wait()?;
+        }
         Ok(step)
     }
     fn execute(&mut self, action: Action) -> Result<String> {
@@ -277,6 +315,7 @@ impl Session {
             let mut retries = 0;
             let action = loop {
                 self.budget()?;
+                self.require_current_permissions()?;
                 let start = Instant::now();
                 let reply = provider.next(&prompt, self.last.as_ref().context("No screen")?)?;
                 self.task
@@ -336,6 +375,7 @@ impl Session {
         Ok(())
     }
     fn host(&mut self, p: &Provider) -> Result<()> {
+        self.require_current_permissions()?;
         let listener = protocol::listener(0)?;
         listener.set_nonblocking(true)?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
@@ -367,6 +407,33 @@ impl Session {
         ensure!(!self.task.summary.trim().is_empty(), "Empty host result");
         Ok(())
     }
+    fn commands(&mut self) -> Result<()> {
+        ensure!(
+            self.task.active.is_empty() || self.task.active == COMMANDS,
+            "The provider changed. Start a new task to use built-in commands."
+        );
+        self.task.active = COMMANDS.into();
+        self.task.brain = COMMANDS.into();
+        self.task.model = "Built-in commands".into();
+        // Resuming an approved or interrupted command must not perform it twice.
+        if let Some(step) = self.task.steps.first() {
+            self.task.summary = step.clone();
+            return Ok(());
+        }
+        self.log("Using built-in commands".into())?;
+        if self.last.is_none() {
+            self.read(false)?;
+        }
+        let action = skyhand_brains::commands::next(
+            &self.task,
+            self.last.as_ref().context("No active window")?,
+        )?;
+        let result = self.execute(action)?;
+        if self.task.summary.is_empty() {
+            self.task.summary = result;
+        }
+        Ok(())
+    }
     fn plan(&mut self) -> Result<()> {
         ensure!(
             !self.task.goal.trim().is_empty() && self.task.goal.len() <= 8192,
@@ -392,15 +459,27 @@ impl Session {
         } else {
             &self.task.brain
         };
+        // No discovery, credential access, model downloads or cloud fallback.
+        if pin == COMMANDS || self.task.active == COMMANDS {
+            return self.commands();
+        }
         let providers = ordered(
             skyhand_brains::discover(self.settings.local_only),
             &self.settings.order,
             pin,
             |p| &p.id,
         );
+        if pin.is_empty()
+            && self.task.active.is_empty()
+            && !providers
+                .iter()
+                .any(|p| p.local || self.settings.consent.contains(&p.id))
+        {
+            return self.commands();
+        }
         ensure!(
             !providers.is_empty(),
-            "No available brain. Open Brains to connect one."
+            "No available model. Select Built-in commands in Brains."
         );
         if self.settings.router {
             self.grounder = providers.iter().find(|p| p.local).cloned();
@@ -442,9 +521,7 @@ impl Session {
         Err(failed.unwrap_or_else(|| anyhow::anyhow!("No authorized brain")))
     }
     pub fn run(&mut self) -> Result<String> {
-        if self.task.mode == Mode::Act || skyhand_actuation::monitoring_permission() {
-            self.attach()?;
-        }
+        self.attach()?;
         let result = self.plan();
         if self.driver.stopped() {
             self.state = "stopped".into();
@@ -540,6 +617,31 @@ mod tests {
         }
     }
     #[test]
+    fn unsupported_local_commands_do_not_fall_back_to_a_model() {
+        let mut s = fixture();
+        s.task.mode = Mode::Act;
+        s.task.goal = "Write my weekly report".into();
+        assert!(s.plan().unwrap_err().to_string().contains("Try"));
+        assert_eq!(s.task.active, COMMANDS);
+        assert_eq!(s.task.brain, COMMANDS);
+        assert!(s.task.steps.is_empty() && s.grounder.is_none());
+        assert_eq!(s.task.tokens, 0);
+    }
+    #[test]
+    fn resumed_local_command_does_not_repeat_the_approved_step() {
+        let mut s = fixture();
+        s.task.active = COMMANDS.into();
+        s.settings.pinned = "cloud".into();
+        s.task.mode = Mode::Act;
+        s.task.goal = "Click Send".into();
+        s.task.steps.push("Click Send in Editor".into());
+        s.last = None;
+        s.plan().unwrap();
+        assert_eq!(s.task.summary, "Click Send in Editor");
+        assert_eq!(s.task.steps.len(), 1);
+        assert_eq!(s.observations, 0);
+    }
+    #[test]
     fn pin_beats_order() {
         assert_eq!(
             ordered(
@@ -550,6 +652,33 @@ mod tests {
             ),
             vec!["claude", "local", "codex"]
         );
+    }
+    #[test]
+    fn incomplete_action_never_replays_after_a_crash() {
+        let mut session = fixture();
+        session.task.goal = "send".into();
+        session.task.in_flight = Some("Click Send".into());
+        assert!(
+            session
+                .plan()
+                .unwrap_err()
+                .to_string()
+                .contains("Check the result manually")
+        );
+        assert!(session.task.in_flight.is_some());
+    }
+    #[test]
+    fn revoked_access_stops_the_session_before_provider_failover() {
+        let mut session = fixture();
+        session.settings.consent.push("cloud".into());
+        let mut latest = session.settings.clone();
+        assert!(session.validate_permissions(&latest).is_ok());
+        latest.consent.clear();
+        assert!(session.validate_permissions(&latest).is_err());
+        assert_eq!(session.state, "failed");
+        let mut session = fixture();
+        latest.local_only = true;
+        assert!(session.validate_permissions(&latest).is_err());
     }
     #[test]
     fn invalid_output_retried_twice() {

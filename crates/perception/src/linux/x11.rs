@@ -138,7 +138,7 @@ impl Display {
         for _ in 0..16 {
             let child = self
                 .conn
-                .translate_coordinates(root, parent, x as i16, y as i16)?
+                .translate_coordinates(root, parent, x.try_into()?, y.try_into()?)?
                 .reply()?
                 .child;
             if child == window.xid {

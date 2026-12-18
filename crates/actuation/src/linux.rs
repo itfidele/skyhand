@@ -31,7 +31,7 @@ async fn click(obs: &Observation, id: u32, check: Gate<'_>, before_pixel: Gate<'
         // Activating a text field can submit its form. A click only focuses it.
         let component = target.interface("org.a11y.atspi.Component").await?;
         check()?;
-        if component.call("GrabFocus", &()).await.unwrap_or(false) {
+        if component.call("GrabFocus", &()).await? {
             return Ok(());
         }
     } else if target.supports(ACTION).await? {
@@ -71,10 +71,11 @@ async fn fill(target: &Target, text: &str, check: Gate<'_>) -> Result<bool> {
         return Ok(false);
     }
     let current = target.interface(TEXT).await?;
+    let field = target.interface(EDITABLE_TEXT).await?;
+    target.verify(true).await?;
     if current.get_property::<i32>("CharacterCount").await? != 0 {
         return Ok(false);
     }
-    let field = target.interface(EDITABLE_TEXT).await?;
     check()?;
     let done: bool = field.call("SetTextContents", &text).await?;
     ensure!(done, "The application refused this text");

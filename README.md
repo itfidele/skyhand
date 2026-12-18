@@ -1,76 +1,207 @@
-<p align="center"><img src="assets/logo.png" width="128" alt="Skyhand logo"></p>
+<p align="center">
+  <img src="assets/logo.svg" width="96" height="96" alt="">
+</p>
+<h1 align="center">Skyhand</h1>
+<p align="center">
+  A native desktop assistant that can show you where to click or take the next step for you.
+</p>
+<p align="center">
+  <a href="https://github.com/itfidele/skyhand/actions/workflows/release.yml"><img src="https://github.com/itfidele/skyhand/actions/workflows/release.yml/badge.svg?branch=main" alt="Desktop builds and tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-afea5c?style=flat" alt="MIT license"></a>
+</p>
+<p align="center">
+  <a href="https://skyhand.nexttek.io">Website</a> ·
+  <a href="https://github.com/itfidele/skyhand/releases">Downloads</a> ·
+  <a href="#first-task">First task</a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a>
+</p>
 
-# Skyhand
+**Start without an account.** Skyhand runs built-in commands on your computer
+without signing in, entering an API key or downloading a model. Type the name
+of a control to find it, or give one instruction at a time. Voice input and
+AI models are optional.
 
-Control your Mac by typing what you want. Simple commands run instantly on
-your computer; anything else goes, with a screenshot, to the AI model you
-choose. It answers in text or with clicks, keys and typing that you approve
-first.
+| Mode | Try this | What happens |
+| --- | --- | --- |
+| **POINT** | `Show me the search field` | An on-screen pointer highlights the matching control without clicking it. |
+| **ACT** | `Click Search` | Skyhand clicks the named control if it can identify it. Sensitive actions pause for approval. |
 
-A small, fast Rust rewrite of the Opensky desktop app (MIT): one binary, no
-Electron, no background services.
+> [!IMPORTANT]
+> Start with **POINT** in a window that contains no sensitive information.
+> Supervise **ACT**. Models can choose the wrong control, and automatic checks
+> can miss sensitive content or risky actions.
 
-## Build
+## Installation
+
+Choose the file ending shown below from [Downloads](https://github.com/itfidele/skyhand/releases).
+Each filename starts with `Skyhand-<version>-`. If a build is unavailable or
+your system requires a signed installer, you can [build from source](#build-from-source).
+
+| Platform | Download ending | How to start |
+| --- | --- | --- |
+| macOS 14+ · Apple silicon | `macos-aarch64.dmg` | Open the disk image and drag **Skyhand** to **Applications**. |
+| macOS 14+ · Intel | `macos-x86_64.dmg` | Open the disk image and drag **Skyhand** to **Applications**. |
+| Windows 11 or Windows 10 version 2004+ · x64 | `windows-x86_64-setup.exe` | Run the per-user installer and open **Skyhand** from Start. |
+| Ubuntu 22.04+ or Debian 12+ · x64 | `linux-x86_64.deb` | From the download folder, run `sudo apt install ./Skyhand-*-linux-x86_64.deb`. |
+| Other compatible Linux distributions · x64 | `linux-x86_64.tar.gz` | Extract the archive, keep its folders together and run `bin/skyhand-app`. |
+
+**Linux requires a local X11/Xorg session** with accessibility enabled through
+AT-SPI2. Wayland, Xwayland and remote displays do not support desktop control.
+The portable archive uses the host's shared libraries. See the
+[Linux dependencies](CONTRIBUTING.md#linux).
+
+Each release includes `SHA256SUMS`. Compare the entry for your download with
+`shasum -a 256 <file>` on macOS, `Get-FileHash <file>` in PowerShell or
+`sha256sum <file>` on Linux. Some builds may be unsigned. Check your operating system's publisher
+prompt before opening a download.
+
+## First task
+
+1. Open a window with one control named **Search**. If the control has a
+   different name, substitute that name in the command below.
+2. Launch Skyhand. In **Permissions**, enable **Accessibility** for finding
+   controls. **Screen Recording** lets Skyhand use screenshots when needed.
+   **Input Monitoring** is required for ACT. Click **Check again** after changes.
+3. Click **New task**. Leave **POINT** selected and enter `Find Search`.
+4. Click **Point**, then switch back to the file manager within **three seconds**.
+   Look for the pointer and caption. Click **Open task inbox** on the floating
+   bar to see the result.
+
+### Built-in commands
+
+Use the exact name that the app exposes to accessibility tools. If several
+controls match, specify the role, such as `Search button` or `Search field`.
+Skyhand stops if it cannot identify a unique match.
+
+| Mode | Example | Use it to |
+| --- | --- | --- |
+| POINT | `Find Save` or `Point to Settings` | Locate a visible control. |
+| ACT | `Focus Name` | Place focus in an editable field called Name. |
+| ACT | `Type quarterly report` | Enter plain text into the focused field. |
+| ACT | `Scroll down` or `Scroll up one page` | Scroll within the active window. |
+| ACT | `Open Calculator` | Open a supported app if available on the computer. |
+
+Try ACT in a disposable document first. Read the proposed action and target
+before choosing **Approve once** or **Deny**. If the window changes, Skyhand
+may ask you to start again.
+
+### Stop or take over
+
+Mouse or keyboard input pauses ACT. A paused task can resume after you go idle.
+Use **Stop** on the floating bar to cancel work, or use **Stop all** in the
+tray menu to clear pending work. With input monitoring active, the keyboard
+shortcut stops the active task.
+
+| macOS | Windows | Linux |
+| --- | --- | --- |
+| <kbd>Option</kbd> + <kbd>Esc</kbd> | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Esc</kbd> | <kbd>Alt</kbd> + <kbd>Esc</kbd> |
+
+Closing the main window can leave the background agent running. Remove a
+recurring rule in **Schedules** to prevent future runs.
+
+## Optional features
+
+### Connect a model
+
+For multi-step requests, open **Brains**. Start your preferred model server or
+configure a provider, click **Detect again**, then **Pin** the connection you
+want to use. Choose **Use commands** to switch back to offline commands.
+
+| Connection | Setup |
+| --- | --- |
+| Local vision server | Load a vision-capable model in Ollama, LM Studio, llama.cpp, vLLM or Jan. |
+| Built-in vision model | On Apple silicon, download the optional local model when no compatible model is detected. |
+| Codex or Claude Code | Skyhand can use an existing authenticated CLI installation. |
+| Anthropic, OpenAI, Gemini or OpenRouter | Select the provider, paste its API key and choose **Save key**. Keys go into the operating system's credential store. |
+
+**Allow screen** permits that provider to receive task text, visible controls
+and, when needed, marked screenshots. Skyhand can try another authorized
+provider if one fails. **Local only** excludes cloud connections and blocks
+model downloads. Download any required models first and check that your local
+server uses local weights. A server configured to forward requests can still
+send data elsewhere.
+
+### Voice and schedules
+
+- **Voice input** uses local Whisper transcription. In **Settings**, download
+  the speech model (about 78 MB), allow microphone access and choose **Voice**.
+  Review the text before submitting a new task. For spoken results, see
+  [Kokoro setup](TTS.md).
+- **Schedules** runs ACT tasks through the background agent. Use a five-field
+  cron expression such as `0 8 * * 1-5` for weekdays at 8 AM local time,
+  `time:08:00` for every morning, `app:Finder` for a focus change or
+  `folder:~/Downloads` for newly detected files. Review background activity in
+  **Task inbox**. **Start at login** is optional.
+
+## Privacy and safety
+
+Skyhand filters known protected apps and password fields. You can block more
+apps in **Settings**. Avoid entering passwords, recovery codes or payment
+details in a task. Visible documents and ordinary text fields can contain private
+information even when no password field is present.
+
+- Task text, settings, approval details, schedules and activity are stored locally
+  in `tasks.sqlite3`. Run `skyhand doctor --local-only` to find the data directory.
+- Captured window images and microphone samples are processed in memory. A cloud
+  provider's own retention and billing terms apply after you grant access.
+- Only connect trusted MCP clients. They can inspect the active window. An
+  action already dispatched to the operating system cannot be undone by Stop.
+
+## Build from source
+
+Install [Rust with rustup](https://rustup.rs/), CMake, Clang and the
+[platform dependencies](CONTRIBUTING.md#prerequisites). The repository
+selects the Rust version in [rust-toolchain.toml](rust-toolchain.toml).
 
 ```sh
-cargo build --release
-./target/release/skyhand --help
+git clone https://github.com/itfidele/skyhand.git
+cd skyhand
+cargo run --locked
 ```
 
-## Try it
+`cargo run` opens the desktop app. To build the optimized desktop app, CLI and
+background agent together, run `cargo build --workspace --release --locked`.
+The executables are in `target/release/`.
+
+## Command line
+
+The CLI is named `skyhand`. It is bundled in
+`/Applications/Skyhand.app/Contents/MacOS/` on macOS and installed under
+`%LOCALAPPDATA%\Programs\Skyhand` by default on Windows. The Debian package
+adds it to `/usr/bin`. Use its full path if it is outside your `PATH`.
 
 ```sh
-skyhand open calculator
-skyhand scroll down a little
-skyhand press cmd+shift+t
-skyhand type "Hello there"
-skyhand screenshot              # copies the screen to the clipboard
-skyhand record 5 seconds        # saves a video in Movies
-skyhand -n go back              # only show what would happen
-skyhand                         # type commands one per line
+skyhand --version
+skyhand doctor --local-only
+skyhand brains
+skyhand run "Show me the search field" --brain commands
+skyhand mcp
 ```
 
-Saved workflows:
+`run` defaults to POINT. In an interactive terminal, you have three seconds
+to focus the target window. Scripts should focus the window before calling
+`run`. Use the desktop app for tasks that need interactive approvals.
+`skyhand mcp` starts a stdio server with input disabled by default. Run
+`skyhand --help` for the complete command list.
 
-```sh
-skyhand 'save workflow web search ["open browser", "press primary+l", "type {{query}}", "press enter"]'
-skyhand run workflow web search with rust language
-skyhand list workflows
-skyhand delete workflow web search
-```
+## Troubleshooting
 
-## AI connection
+| Symptom | Try this |
+| --- | --- |
+| An optional model is missing | Start its server and choose **Detect again**. Built-in commands work on their own. |
+| The target window is blocked | Switch away from the terminal or protected app. Check **Permissions** and confirm the target exposes accessible controls. |
+| ACT pauses immediately | Check Input Monitoring. Switch to the target during the countdown, then leave the mouse and keyboard idle. |
+| An upgrade cannot replace the agent | Finish active tasks, quit Skyhand from the tray, then retry. If an older background process is still active, restart the computer. |
 
-Set one key and Skyhand uses it (first found wins): `GEMINI_API_KEY`,
-`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `AI_GATEWAY_API_KEY`,
-`DEEPSEEK_API_KEY`, `TRUSTEDROUTER_API_KEY`, or `SKYHAND_CUSTOM_API_KEY` with
-`SKYHAND_CUSTOM_BASE_URL`. Use `--provider ollama` for a local model.
-Choose a model with `--model`.
+## Contributing
 
-## Works on its own, asks when it matters
-
-* **Smart approval (default).** The AI keeps going until the task is done. It
-  stops to ask only before risky steps: deleting, sending, buying, paying,
-  publishing, sign-outs, security settings, destructive shortcuts like ⌘⌫, or
-  terminal commands like `rm` and `sudo`. `--approval all|clicks|never`
-  changes this.
-* **You're always in charge.** Press **Esc** or move the mouse and it stops at
-  once. Type **continue** to pick up where it left off.
-* **Shown on screen.** A "working" pill shows while it runs. Questions appear
-  as a card on screen; type your answer and it carries on. Labels, boxes and
-  arrows point things out for 7 seconds. Clicks pass straight through them.
-* **Doesn't get stuck.** If the screen doesn't change, it tries another way.
-  If it repeats itself, it pauses.
-* **History and notifications.** `skyhand --activity` shows what it did. Long
-  tasks end with a notification.
-
-macOS asks once for **Accessibility** (to press keys and click) and **Screen
-Recording** (for screenshots) for your terminal app.
-
-## Logo
-
-`assets/logo.svg` and `assets/logo.png` (made with `skyhand --logo file.png`).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workspace layout, local tests
+and pull request checklist. Report reproducible bugs in
+[Issues](https://github.com/itfidele/skyhand/issues) with your OS and Skyhand
+version. Remove private window titles, task text and credentials first.
 
 ## License
 
-MIT. See LICENSE.
+Skyhand is open source under the [MIT License](LICENSE). Packaged builds
+include third-party notices.

@@ -192,26 +192,26 @@ impl Panel {
                 row()
                     .pl_3()
                     .gap_2()
-                    .child(dot(if self.scan.brains.is_empty() {
-                        MUTED
-                    } else {
-                        ACCENT
-                    }))
+                    .child(dot(
+                        if !self.using_commands() && self.scan.brains.is_empty() {
+                            MUTED
+                        } else {
+                            ACCENT
+                        },
+                    ))
                     .child(
                         label(if self.checking {
                             "Checking…".to_string()
                         } else {
-                            self.scan
-                                .brains
-                                .first()
-                                .map(Choice::label)
-                                .unwrap_or_else(|| "No brain connected".into())
+                            self.provider_label()
                         })
                         .truncate(),
                     ),
             )
             .child(
-                label(if self.prefs.local_only {
+                label(if self.using_commands() {
+                    "On device"
+                } else if self.prefs.local_only {
                     "Local only"
                 } else {
                     "Automatic failover"
@@ -275,7 +275,11 @@ impl Panel {
                         d.child(button(
                             cx,
                             ("permission", i),
-                            "Open settings ↗",
+                            if cfg!(target_os = "linux") {
+                                "Show instructions"
+                            } else {
+                                "Open settings ↗"
+                            },
                             false,
                             Cmd::Permission(i),
                         ))
@@ -287,21 +291,34 @@ impl Panel {
                 .mt_5()
                 .justify_between()
                 .child(button(cx, "refresh", "Check again", false, Cmd::Refresh))
-                .child(button(
-                    cx,
-                    "next",
-                    "Choose a brain  →",
-                    true,
-                    Cmd::Visit(Page::Brains),
-                )),
+                .child(button(cx, "next", "New task  →", true, Cmd::Finish)),
         )
     }
     fn brains(&self, cx: &mut Context<Self>) -> Div {
         let mut ui = col()
             .child(heading(
-                "Choose a brain",
-                "Drag to change priority. Pin a brain to try it first.",
+                "Brains",
+                "Use built-in commands or pin a model for more complex tasks.",
             ))
+            .child(
+                line()
+                    .child(desc(
+                        "Built-in commands",
+                        "Point, click, type or scroll. No account or model needed.",
+                    ))
+                    .when(self.using_commands(), |d| {
+                        d.child(label("Active").text_color(rgb(ACCENT)))
+                    })
+                    .when(!self.using_commands(), |d| {
+                        d.child(button(
+                            cx,
+                            "commands",
+                            "Use commands",
+                            false,
+                            Cmd::Pin(COMMANDS.into()),
+                        ))
+                    }),
+            )
             .child(
                 row()
                     .justify_between()
@@ -327,19 +344,22 @@ impl Panel {
         if self.scan.brains.is_empty() && !self.checking {
             ui = ui.child(
                 card()
-                    .child(txt("No compatible model detected"))
+                    .child(txt("Optional models"))
                     .child(label(
-                        "Start a local vision server or connect an account and check again.",
+                        "Start a local vision server, then choose Detect again.",
                     ))
-                    .when(!self.prefs.local_only, |d| {
-                        d.child(button(
-                            cx,
-                            "model",
-                            "Download local model · 563 MB",
-                            false,
-                            Cmd::Builtin,
-                        ))
-                    }),
+                    .when(
+                        skyhand_inference::builtin::SUPPORTED && !self.prefs.local_only,
+                        |d| {
+                            d.child(button(
+                                cx,
+                                "model",
+                                "Download local model · 563 MB",
+                                false,
+                                Cmd::Builtin,
+                            ))
+                        },
+                    ),
             )
         }
         for (i, brain) in self.scan.brains.iter().enumerate() {
@@ -412,7 +432,11 @@ impl Panel {
             .pt_4()
             .child(heading(
                 "New task",
-                if point {
+                if self.using_commands() && point {
+                    "Name a visible control to highlight it without clicking."
+                } else if self.using_commands() {
+                    "Give one command at a time. Sensitive actions pause for approval."
+                } else if point {
                     "Highlight a control without clicking it."
                 } else {
                     "Let the agent work. Sensitive actions pause for approval."
@@ -474,7 +498,11 @@ impl Panel {
                     .child(button(cx, "pill", "Open pill", false, Cmd::Compact)),
             )
             .child(label("Try a task").mt_6());
-        let suggestions = if point {
+        let suggestions = if self.using_commands() && point {
+            ["Find Search", "Point to Settings", "Find Save"]
+        } else if self.using_commands() {
+            ["Click Search", "Type quarterly report", "Scroll down"]
+        } else if point {
             [
                 "Where do I turn on dark mode?",
                 "Show me the search field",
@@ -483,8 +511,8 @@ impl Panel {
         } else {
             [
                 "Turn on dark mode",
-                "Open Safari and find today’s high in Dayton, Ohio",
-                "Rename the newest file on my Desktop to invoice-final.pdf",
+                "Focus the search field",
+                "Scroll down one page",
             ]
         };
         for (i, t) in suggestions.into_iter().enumerate() {
@@ -617,7 +645,7 @@ impl Panel {
                 line()
                     .child(desc(
                         "Voice input",
-                        "Transcribe your microphone on this Mac.",
+                        "Transcribe your microphone on this computer.",
                     ))
                     .when(self.scan.speech, |d| d.child(label("Installed")))
                     .when(!self.scan.speech, |d| {
@@ -649,6 +677,19 @@ impl Panel {
             .child(label(
                 "Password managers and banking apps are blocked by default.",
             ))
+            .child(
+                row()
+                    .mt_4()
+                    .justify_between()
+                    .child(label(format!("{PRODUCT} {}", skyhand_core::VERSION)))
+                    .child(
+                        label("skyhand.nexttek.io ↗")
+                            .text_color(rgb(ACCENT))
+                            .id("website")
+                            .cursor_pointer()
+                            .on_click(|_, _, cx| cx.open_url(env!("CARGO_PKG_HOMEPAGE"))),
+                    ),
+            )
     }
     fn inbox(&self, cx: &mut Context<Self>) -> Div {
         let mut ui = col().gap_3().child(heading(
@@ -788,11 +829,11 @@ impl Render for Panel {
                                 "First-time setup"
                             }))
                             .child(label(if cfg!(windows) {
-                                "Ctrl + Alt + Esc   Stop all"
+                                "Ctrl + Alt + Esc   Stop task"
                             } else if cfg!(target_os = "linux") {
-                                "Alt + Esc   Stop all"
+                                "Alt + Esc   Stop task"
                             } else {
-                                "⌥  Esc   Stop all"
+                                "⌥  Esc   Stop task"
                             })),
                     ),
             )
@@ -810,12 +851,7 @@ impl Render for Pill {
             window.remove_window();
             return row();
         }
-        let name = s
-            .scan
-            .brains
-            .first()
-            .map(Choice::label)
-            .unwrap_or_else(|| "No brain".into());
+        let name = s.provider_label();
         let active = s.jobs.iter().find(|r| r.state == "running");
         let name = active
             .filter(|r| !r.task.active.is_empty())
@@ -829,6 +865,8 @@ impl Render for Pill {
             active
                 .and_then(|r| r.task.events.last().map(String::as_str))
                 .unwrap_or("Working")
+        } else if s.page == Page::Inbox {
+            "Open task inbox"
         } else {
             "Ready"
         };

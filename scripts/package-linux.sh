@@ -34,12 +34,13 @@ install -Dm644 "$bin/THIRD_PARTY_NOTICES.txt" -t "$share/doc/skyhand"
 desktop-file-validate "$share/applications/com.nexttek.skyhand.desktop"
 
 mkdir -p dist
-tar -C "$root/usr" --owner=0 --group=0 --transform "s,^\.,$name," -czf "dist/$name.tar.gz" \
+# Only prefix archive members. Rewriting the ../lib/... symlink targets breaks bin/.
+tar -C "$root/usr" --owner=0 --group=0 --transform "flags=r;s,^\.,$name," -czf "dist/$name.tar.gz" \
     ./bin ./lib ./share
 
 # Linked libraries come from the binaries. The rest are opened while running.
 printf 'Source: skyhand\n\nPackage: skyhand\nArchitecture: any\n' > "$work/debian/control"
-depends=$(cd "$work" && dpkg-shlibdeps -O "$lib"/skyhand* 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
+depends=$(cd "$work" && dpkg-shlibdeps -O "$lib"/skyhand* | sed -n 's/^shlibs:Depends=//p')
 [[ $depends == *libc6* ]] || { echo "Cannot determine library dependencies" >&2; exit 1; }
 cat > "$root/DEBIAN/control" <<CONTROL
 Package: skyhand
@@ -51,12 +52,19 @@ Depends: $depends, at-spi2-core, libvulkan1 | libegl1, libxkbcommon-x11-0
 Recommends: mesa-vulkan-drivers, gnome-keyring | kwalletmanager
 Section: utils
 Priority: optional
-Homepage: https://github.com/itfidele/skyhand
+Homepage: https://skyhand.nexttek.io
 Description: Control your desktop by typing or saying what you want
  Skyhand points out controls or, with your approval, operates them for you.
- It works with local models, your own API key or an installed agent.
+ Built-in commands work offline. Connecting an AI model is optional.
  .
  Desktop control requires an X11 session. Wayland sessions are unsupported.
 CONTROL
 dpkg-deb --root-owner-group --build "$root" "dist/$name.deb" >/dev/null
-echo "Built dist/$name.deb and dist/$name.tar.gz"
+dpkg-deb --extract "dist/$name.deb" "$work/deb"
+tar -xzf "dist/$name.tar.gz" -C "$work"
+for prefix in "$work/deb/usr" "$work/$name"; do
+    [[ $("$prefix/bin/skyhand" --version) == "skyhand $1" ]]
+    [[ $("$prefix/bin/skyhand-app" --version) == "skyhand-app $1" ]]
+    [[ -x $prefix/lib/skyhand/skyhand-daemon && -s $prefix/share/doc/skyhand/THIRD_PARTY_NOTICES.txt ]]
+done
+echo "Verified dist/$name.deb and dist/$name.tar.gz"

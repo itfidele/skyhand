@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use skyhand_core::{
     Mode, Task, VERSION,
     safety::Arbiter,
-    store::{Record, Store, home},
+    store::{Record, Settings, Store, home, home_path},
 };
 #[cfg(windows)]
 use std::net::{TcpListener as Listener, TcpStream as Stream};
@@ -24,12 +24,14 @@ pub const PDF_RULE: &str = "Move PDFs from Downloads to ~/Documents/PDFs";
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Request {
     Ping,
-    /// End the agent so that a newer version can replace it. Ignored mid-task.
+    /// End the agent so that a newer version can replace it. Refused mid-task.
     Quit,
     Status,
     Submit {
         goal: String,
         mode: Mode,
+        #[serde(default)]
+        commands: bool,
     },
     Review {
         id: i64,
@@ -69,6 +71,7 @@ fn connect() -> Result<(Stream, String)> {
 pub fn request(req: Request) -> Result<Status> {
     let (mut stream, key) = connect()?;
     stream.set_read_timeout(Some(Duration::from_secs(6)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     writeln!(stream, "{}", serde_json::to_string(&(key, req))?)?;
     let reply: Status = serde_json::from_reader(stream.take(16 * 1024 * 1024))?;
     if let Some(e) = reply.error {
@@ -76,18 +79,51 @@ pub fn request(req: Request) -> Result<Status> {
     }
     Ok(reply)
 }
+
+/// Installer probe. Never starts a worker, stops a task, or creates a profile.
+/// A leftover socket or endpoint alone is not evidence of a running agent.
+pub fn quit_if_idle() -> Result<()> {
+    let path = home_path()?.join("agent.lock");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let lock = OpenOptions::new()
+        .write(true)
+        .open(home()?.join("agent.lock"))?;
+    let stopped = || match fs2::FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    };
+    if stopped()? {
+        return Ok(());
+    }
+    let reply = request(Request::Quit);
+    if stopped()? {
+        return Ok(());
+    }
+    let status = reply.context("Close the previous Skyhand agent before updating")?;
+    ensure!(
+        !status.jobs.iter().any(|job| job.state == "running"),
+        "Wait for Skyhand to finish the current task"
+    );
+    for _ in 0..40 {
+        thread::sleep(Duration::from_millis(50));
+        if stopped()? {
+            return Ok(());
+        }
+    }
+    bail!("Skyhand agent is still running")
+}
+
 pub fn start() -> Result<()> {
     if let Ok(status) = request(Request::Ping) {
         if !status.outdated() {
             return Ok(());
         }
-        request(Request::Quit)?;
-        for _ in 0..40 {
-            if request(Request::Ping).is_err() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        quit_if_idle()?;
     }
     let exe = std::env::current_exe()?;
     let daemon = exe.with_file_name(format!("skyhand-daemon{}", std::env::consts::EXE_SUFFIX));
@@ -107,7 +143,7 @@ pub fn start() -> Result<()> {
     });
     for _ in 0..60 {
         thread::sleep(Duration::from_millis(60));
-        if request(Request::Ping).is_ok() {
+        if request(Request::Ping).is_ok_and(|s| s.version == VERSION) {
             return Ok(());
         }
     }
@@ -139,12 +175,29 @@ fn stop(db: &Store, active: &mut Option<Active>) -> Result<()> {
 }
 fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
     match req {
-        Request::Ping | Request::Quit => {}
+        Request::Ping => {}
+        Request::Quit => {
+            return Ok(Status {
+                version: VERSION.into(),
+                ..Default::default()
+            });
+        }
         Request::Stop => stop(db, &mut ctl.active.lock().unwrap())?,
-        Request::Submit { goal, mode } => {
+        Request::Submit {
+            goal,
+            mode,
+            commands,
+        } => {
             db.enqueue(&Task {
                 goal,
                 mode,
+                // Keep a local submission local even if preferences change
+                // while it is waiting in the queue.
+                brain: if commands {
+                    skyhand_core::COMMANDS.into()
+                } else {
+                    String::new()
+                },
                 ..Task::default()
             })?;
         }
@@ -201,16 +254,22 @@ fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Resul
     ensure!(line.ends_with('\n'), "Incomplete or oversized request");
     let (key, req): (String, Request) = serde_json::from_str(&line)?;
     ensure!(key == token, "Invalid capability");
-    let quit = matches!(req, Request::Quit);
-    let status = handle(db, ctl, req).unwrap_or_else(|e| Status {
+    // Keep the worker from claiming queued work between the idle check and
+    // exit. A rejected request must leave the active task untouched.
+    let quit = matches!(req, Request::Quit).then(|| ctl.active.lock().unwrap());
+    let result = if quit.as_deref().is_some_and(Option::is_some) {
+        Err(anyhow::anyhow!(
+            "Wait for Skyhand to finish the current task"
+        ))
+    } else {
+        handle(db, ctl, req)
+    };
+    let status = result.unwrap_or_else(|e| Status {
         error: Some(e.to_string()),
         ..Default::default()
     });
     stream.write_all(&serde_json::to_vec(&status)?)?;
-    // Hold the lock while exiting. The worker needs it to start a task, and
-    // queued tasks are already saved for the next agent.
-    let active = ctl.active.lock().unwrap();
-    if quit && active.is_none() {
+    if quit.is_some() && status.error.is_none() {
         std::process::exit(0)
     }
     Ok(())
@@ -245,17 +304,19 @@ fn expire(db: &Store) -> Result<()> {
     }
     Ok(())
 }
+fn authorize_pdf_rule(prefs: &Settings, unattended: bool, idle: f64) -> Result<()> {
+    ensure!(prefs.sort_pdfs, "The PDF rule is disabled in Settings");
+    ensure!(!unattended || idle >= prefs.idle as f64, "Waiting for idle");
+    Ok(())
+}
+
 fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
     let id = r.id;
     let mut session = skyhand_mcp::Session::default();
     session.task = r.task;
     session.settings = db.settings()?;
     session.id = Some(id);
-    let attached = if session.task.mode == Mode::Act || skyhand_actuation::monitoring_permission() {
-        session.attach()
-    } else {
-        Ok(())
-    };
+    let attached = session.attach();
     {
         let mut active = ctl.active.lock().unwrap();
         if db.conn.execute(
@@ -273,22 +334,29 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
             correction: None,
         });
     }
-    if session.settings.sort_pdfs
-        && session.task.goal.trim().eq_ignore_ascii_case(PDF_RULE)
-        && session.task.mode == Mode::Act
-    {
-        let result = files::sort(&session.driver, |step| {
-            session.task.steps.push(step.clone());
-            db.log(id, &step)?;
-            db.checkpoint(id, &session.task, "running")
+    // A disabled rule must never fall through to an unconstrained AI task.
+    if session.task.goal.trim().eq_ignore_ascii_case(PDF_RULE) && session.task.mode == Mode::Act {
+        let unattended = session.task.unattended;
+        let authorize = || {
+            authorize_pdf_rule(
+                &db.settings()?,
+                unattended,
+                skyhand_actuation::idle_seconds(),
+            )
+        };
+        let result = authorize().and_then(|_| {
+            files::sort(&session.driver, authorize, |step| {
+                session.task.steps.push(step.clone());
+                db.log(id, &step)?;
+                db.checkpoint(id, &session.task, "running")
+            })
         });
-        *ctl.active.lock().unwrap() = None;
         session.task.active = "Named rule".into();
         session.task.summary = match result {
             Ok(n) => format!("Moved {n} PDFs without replacing any files."),
             Err(ref e) => e.to_string(),
         };
-        return db.checkpoint(
+        let saved = db.checkpoint(
             id,
             &session.task,
             if session.driver.stopped() {
@@ -299,6 +367,8 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
                 "failed"
             },
         );
+        *ctl.active.lock().unwrap() = None;
+        return saved;
     }
     let result = session.resume(r.state == "approved");
     let mut active = ctl.active.lock().unwrap();
@@ -326,8 +396,9 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
         db.log(id, &format!("Audio unavailable · {e}"))?;
     }
     if let Err(e) = result
-        && session.state == "running"
+        && db.get(id)?.state == "running"
     {
+        // A failed final checkpoint must not strand a permanently running job.
         return Err(e);
     }
     Ok(())
@@ -370,28 +441,32 @@ fn notify(id: i64, task: &Task) {
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn notify(_: i64, _: &Task) {}
+fn next_task(db: &Store, idle: f64, threshold: u64) -> Result<Option<Record>> {
+    // The inbox is a bounded view. The worker must see older queued tasks too.
+    let mut tasks = db.conn.prepare(
+        "SELECT id FROM tasks WHERE state IN ('queued','approved','restart','paused')
+         AND (state NOT IN ('approved','paused') OR updated>(unixepoch('subsec')-86400)*1000)
+         ORDER BY state='paused',id",
+    )?;
+    for id in tasks.query_map([], |row| row.get(0))? {
+        let r = db.get(id?)?;
+        if r.task.unattended && idle < threshold as f64 {
+            continue;
+        }
+        if r.state == "paused" && (r.task.held.is_some() || idle < 4.) {
+            continue;
+        }
+        return Ok(Some(r));
+    }
+    Ok(None)
+}
+
 fn worker(ctl: Control) -> Result<()> {
     let db = Store::open()?;
     loop {
         let prefs = db.settings()?;
         let idle = skyhand_actuation::idle_seconds();
-        let ready = db
-            .list()?
-            .into_iter()
-            .filter(|r| match r.state.as_str() {
-                "queued" | "approved" | "restart" => true,
-                "paused" => {
-                    r.task.held.is_none()
-                        && idle
-                            >= if r.task.unattended {
-                                prefs.idle as f64
-                            } else {
-                                4.
-                            }
-                }
-                _ => false,
-            })
-            .min_by_key(|r| (r.state == "paused", r.id));
+        let ready = next_task(&db, idle, prefs.idle)?;
         if let Some(r) = ready {
             let id = r.id;
             if let Err(e) = execute(&db, &ctl, r) {
@@ -422,11 +497,18 @@ pub fn serve() -> Result<()> {
     recover(&db)?;
     #[cfg(unix)]
     let (listener, secret) = {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
         let path = root.join("agent.sock");
-        if path.exists() {
+        if path.try_exists()? {
+            ensure!(
+                path.symlink_metadata()?.file_type().is_socket(),
+                "Unexpected file at Skyhand socket path"
+            );
             fs::remove_file(&path)?;
         }
-        (Listener::bind(path)?, String::new())
+        let listener = Listener::bind(&path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        (listener, String::new())
     };
     #[cfg(windows)]
     let (listener, secret) = {
@@ -438,12 +520,13 @@ pub fn serve() -> Result<()> {
         )?;
         (listener, token)
     };
+    let watchdog_db = Store::open()?;
     let ctl = Control::default();
     let child = ctl.clone();
     let work = thread::spawn(move || worker(child));
     let watchdog = ctl.clone();
     thread::spawn(move || {
-        let Ok(db) = Store::open() else { return };
+        let db = watchdog_db;
         let mut last = Instant::now() - Duration::from_secs(5);
         loop {
             if work.is_finished() {
@@ -477,6 +560,75 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_unattended_work_waits_for_idle_even_outside_the_inbox() {
+        let db = Store::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let first = db
+            .enqueue(&Task {
+                goal: PDF_RULE.to_owned(),
+                unattended: true,
+                mode: Mode::Act,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut prefs = Settings::default();
+        assert!(authorize_pdf_rule(&prefs, false, 120.).is_err());
+        prefs.sort_pdfs = true;
+        assert!(authorize_pdf_rule(&prefs, true, 1.).is_err());
+        assert!(authorize_pdf_rule(&prefs, true, 120.).is_ok());
+        assert!(next_task(&db, 1., prefs.idle).unwrap().is_none());
+        for _ in 0..100 {
+            db.enqueue(&Task {
+                goal: "attended".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            next_task(&db, 1., prefs.idle).unwrap().unwrap().id,
+            first + 1
+        );
+        assert_eq!(next_task(&db, 120., prefs.idle).unwrap().unwrap().id, first);
+    }
+
+    #[test]
+    fn old_notification_and_late_checkpoint_cannot_revive_a_stopped_task() {
+        let db = Store::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let ctl = Control::default();
+        let t = Task {
+            goal: "test".into(),
+            ..Default::default()
+        };
+        let id = db.enqueue(&t).unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='approval'", [])
+            .unwrap();
+        let first = db.get(id).unwrap().updated;
+        db.conn
+            .execute("UPDATE tasks SET state='running'", [])
+            .unwrap();
+        db.checkpoint(id, &t, "approval").unwrap();
+        let current = db.get(id).unwrap().updated;
+        assert!(current > first);
+        let approve = |updated| {
+            handle(
+                &db,
+                &ctl,
+                Request::Review {
+                    id,
+                    approve: true,
+                    updated,
+                },
+            )
+        };
+        assert!(approve(first).is_err());
+        handle(&db, &ctl, Request::Stop).unwrap();
+        assert!(approve(current).is_err());
+        assert!(db.checkpoint(id, &t, "running").is_err());
+        assert_eq!(db.get(id).unwrap().state, "stopped");
+    }
+
     #[test]
     fn recover_expire_and_reject_replay() {
         let db = Store::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();

@@ -3,6 +3,9 @@ name = "skyhand-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Command line and MCP server for Skyhand"
 
 [dependencies]
 skyhand-daemon = {path="../daemon"}

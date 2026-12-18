@@ -29,7 +29,7 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Nexttek"
             VALUE "FileDescription", "Skyhand"
-            VALUE "ProductName", "Skyhand by Nexttek"
+            VALUE "ProductName", "Skyhand"
             VALUE "ProductVersion", "{version}"
             VALUE "FileVersion", "{version}"
             VALUE "LegalCopyright", "MIT License"

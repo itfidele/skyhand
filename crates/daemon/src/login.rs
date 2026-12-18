@@ -3,6 +3,8 @@
 use anyhow::Context;
 use anyhow::{Result, ensure};
 #[cfg(unix)]
+use skyhand_core::APP_ID;
+#[cfg(unix)]
 use std::fs;
 #[cfg(any(target_os = "macos", windows))]
 use std::process::Command;
@@ -28,7 +30,7 @@ pub fn install(on: bool) -> Result<()> {
     let dir = dirs::config_dir()
         .context("Configuration directory unavailable")?
         .join("autostart");
-    let path = dir.join("com.nexttek.skyhand.agent.desktop");
+    let path = dir.join(format!("{APP_ID}.agent.desktop"));
     if on {
         let entry = desktop_entry(&std::env::current_exe()?)?;
         fs::create_dir_all(&dir)?;
@@ -57,8 +59,8 @@ pub fn install(on: bool) -> Result<()> {
     let dir = dirs::home_dir()
         .context("Home unavailable")?
         .join("Library/LaunchAgents");
-    let path = dir.join("com.nexttek.skyhand.agent.plist");
-    let label = "com.nexttek.skyhand.agent";
+    let label = format!("{APP_ID}.agent");
+    let path = dir.join(format!("{label}.plist"));
     let uid = String::from_utf8(Command::new("/usr/bin/id").arg("-u").output()?.stdout)?;
     let domain = format!("gui/{}", uid.trim());
     if !on {

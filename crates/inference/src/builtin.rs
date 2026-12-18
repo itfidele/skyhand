@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-const SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+pub const SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 const RUNTIME: &str = "llama-b13414-bin-macos-arm64.tar.gz";
 const MODEL: &str = "SmolVLM-500M-Instruct-Q8_0.gguf";
 const PROJECTOR: &str = "mmproj-SmolVLM-500M-Instruct-Q8_0.gguf";

@@ -3,7 +3,7 @@
 use super::{Gate, monitor};
 use anyhow::{Context, Result, bail, ensure};
 use skyhand_core::Observation;
-use skyhand_perception::linux::Display;
+use skyhand_perception::linux::{Display, verified_window};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -191,11 +191,7 @@ impl Driver {
         check: Gate,
         before_pixel: Gate,
     ) -> Result<()> {
-        let window = self.display.active()?;
-        ensure!(
-            window.app == obs.app && window.title == obs.title,
-            "Foreground window changed"
-        );
+        let window = verified_window(obs)?;
         let pointer = self
             .display
             .conn
@@ -216,6 +212,10 @@ impl Driver {
             events.push(event(BUTTON_PRESS_EVENT, button));
             events.push(event(BUTTON_RELEASE_EVENT, button));
         }
+        ensure!(
+            self.display.active()? == window,
+            "Foreground window changed"
+        );
         self.send(&events, check, before_pixel)
     }
 

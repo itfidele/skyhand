@@ -53,11 +53,11 @@ fn ours(kind: u8, detail: u32) -> bool {
 }
 
 fn inputs(conn: &RustConnection) -> Result<()> {
-    // Raw events ignore other clients' grabs from version 2.1 onward.
+    // Raw input during grabs needs 2.1, and the touch masks below need 2.2.
     let version = conn.xinput_xi_query_version(2, 2)?.reply()?;
     ensure!(
-        (version.major_version, version.minor_version) >= (2, 1),
-        "XInput 2.1 required"
+        (version.major_version, version.minor_version) >= (2, 2),
+        "XInput 2.2 required"
     );
     Ok(())
 }
@@ -142,7 +142,9 @@ impl<F: Fn(bool)> Watch<F> {
                     | XIEventMask::RAW_BUTTON_PRESS
                     | XIEventMask::RAW_BUTTON_RELEASE
                     | XIEventMask::RAW_MOTION
-                    | XIEventMask::RAW_TOUCH_BEGIN,
+                    | XIEventMask::RAW_TOUCH_BEGIN
+                    | XIEventMask::RAW_TOUCH_UPDATE
+                    | XIEventMask::RAW_TOUCH_END,
             ],
         };
         conn.xinput_xi_select_events(root, &[mask])?.check()?;
@@ -164,7 +166,9 @@ impl<F: Fn(bool)> Watch<F> {
                 Event::XinputRawButtonPress(e) => (BUTTON_PRESS_EVENT, e.detail, e.sourceid),
                 Event::XinputRawButtonRelease(e) => (BUTTON_RELEASE_EVENT, e.detail, e.sourceid),
                 Event::XinputRawMotion(e) => (MOTION_NOTIFY_EVENT, 0, e.sourceid),
-                Event::XinputRawTouchBegin(_) => (0, 0, 0),
+                Event::XinputRawTouchBegin(_)
+                | Event::XinputRawTouchUpdate(_)
+                | Event::XinputRawTouchEnd(_) => (0, 0, 0),
                 _ => continue,
             };
             if self.xtest.contains(&source) && ours(kind, detail) {

@@ -1,6 +1,7 @@
 //! Brain selection and transport. Model output always goes back through the core
 //! for schema validation and authorization. No adapter can issue desktop input.
 mod cloud;
+pub mod commands;
 mod host;
 mod local;
 
@@ -41,7 +42,6 @@ enum Transport {
     Builtin,
 }
 
-const SERVICE: &str = "com.nexttek.skyhand.api";
 const OPENAI_MODEL: &str = "gpt-5.4-mini";
 
 fn credential(id: &str) -> Result<keyring::Entry> {
@@ -53,7 +53,10 @@ fn credential(id: &str) -> Result<keyring::Entry> {
         cfg!(any(windows, target_os = "macos", target_os = "linux")),
         "OS credential store unavailable"
     );
-    Ok(keyring::Entry::new(SERVICE, id)?)
+    Ok(keyring::Entry::new(
+        &format!("{}.api", skyhand_core::APP_ID),
+        id,
+    )?)
 }
 
 /// An empty key removes the saved credential. Keys never enter Provider or SQLite.

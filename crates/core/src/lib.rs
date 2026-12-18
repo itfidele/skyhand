@@ -3,7 +3,10 @@ pub mod schedule;
 pub mod store;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-pub const PRODUCT: &str = "Skyhand by Nexttek";
+pub const PRODUCT: &str = "Skyhand";
+/// Reserved provider ID for single-step, on-device commands.
+pub const COMMANDS: &str = "commands";
+pub const APP_ID: &str = "com.nexttek.skyhand";
 /// Release builds set the published version, which can be ahead of the manifest.
 pub const VERSION: &str = match option_env!("SKYHAND_VERSION") {
     Some(version) => version,
