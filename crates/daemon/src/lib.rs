@@ -95,9 +95,13 @@ pub fn start() -> Result<()> {
 }
 #[derive(Clone, Default)]
 struct Control {
-    active: Arc<Mutex<Option<Arbiter>>>,
-    interruption: Arc<Mutex<Option<String>>>,
+    active: Arc<Mutex<Option<Active>>>,
     ui: Arc<Mutex<Option<Instant>>>,
+}
+struct Active {
+    id: i64,
+    driver: Arbiter,
+    correction: Option<String>,
 }
 fn ui_running(ctl: &Control) -> bool {
     ctl.ui
@@ -105,17 +109,18 @@ fn ui_running(ctl: &Control) -> bool {
         .unwrap()
         .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
 }
-fn stop(db: &Store, ctl: &Control) -> Result<()> {
-    if let Some(ref driver) = *ctl.active.lock().unwrap() {
-        driver.interrupt(true);
+fn stop(db: &Store, active: &mut Option<Active>) -> Result<()> {
+    if let Some(task) = active {
+        task.correction = None;
+        task.driver.interrupt(true);
     }
-    db.conn.execute("UPDATE tasks SET state='stopped',updated=unixepoch() WHERE state IN ('queued','paused','running','approved','restart')",[])?;
+    db.conn.execute("UPDATE tasks SET state='stopped' WHERE state IN ('queued','paused','running','approval','approved','restart')",[])?;
     Ok(())
 }
 fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
     match req {
         Request::Ping => return Ok(Status::default()),
-        Request::Stop => stop(db, ctl)?,
+        Request::Stop => stop(db, &mut ctl.active.lock().unwrap())?,
         Request::Submit { goal, mode } => {
             db.enqueue(&Task {
                 goal,
@@ -128,10 +133,14 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 !text.is_empty() && text.len() <= 2048,
                 "Invalid instruction"
             );
-            let active = ctl.active.lock().unwrap();
-            let driver = active.as_ref().context("No active task")?;
-            *ctl.interruption.lock().unwrap() = Some(text);
-            driver.interrupt(true);
+            let mut active = ctl.active.lock().unwrap();
+            let task = active.as_mut().context("No active task")?;
+            ensure!(
+                !task.driver.stopped() && db.get(task.id)?.state == "running",
+                "Task is no longer running"
+            );
+            task.correction = Some(text);
+            task.driver.interrupt(true);
         }
         Request::Review {
             id,
@@ -139,7 +148,14 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
             updated,
         } => {
             let next = if approve { "approved" } else { "denied" };
-            ensure!(db.conn.execute("UPDATE tasks SET state=?1,updated=unixepoch() WHERE id=?2 AND state IN ('approval','paused') AND updated>unixepoch()-86400 AND updated=?3",(next,id,updated))?==1,"This request expired or was already resolved");
+            ensure!(
+                db.conn.execute(
+                    "UPDATE tasks SET state=?1 WHERE id=?2 AND state IN ('approval','paused')
+                 AND updated>(unixepoch('subsec')-86400)*1000 AND updated=?3",
+                    (next, id, updated)
+                )? == 1,
+                "This request expired or was already resolved"
+            );
             db.log(id, next)?;
         }
         Request::Schedule(goal, expression) => {
@@ -161,6 +177,7 @@ fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Resul
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let mut line = String::new();
     BufReader::new((&stream).take(32768)).read_line(&mut line)?;
+    ensure!(line.ends_with('\n'), "Incomplete or oversized request");
     let (key, req): (String, Request) = serde_json::from_str(&line)?;
     ensure!(key == token, "Invalid capability");
     let status = handle(db, ctl, req).unwrap_or_else(|e| Status {
@@ -171,20 +188,32 @@ fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Resul
     Ok(())
 }
 fn recover(db: &Store) -> Result<()> {
-    db.conn.execute(
-        "UPDATE tasks SET state='restart',updated=unixepoch() WHERE state='running'",
-        [],
-    )?;
+    db.conn
+        .execute("UPDATE tasks SET state='restart' WHERE state='running'", [])?;
+    expire(db)?;
     Ok(())
 }
 fn expire(db: &Store) -> Result<()> {
-    for r in db.list()?.into_iter().filter(|r| r.state == "approval") {
+    let expired = db
+        .conn
+        .prepare(
+            "SELECT id FROM tasks WHERE state IN ('approval','approved','paused')
+         AND updated<=(unixepoch('subsec')-86400)*1000",
+        )?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in expired {
+        let r = db.get(id)?;
         let mut t = r.task;
         t.summary = format!(
             "Expired after 24 hours. Held {}",
             t.held.as_ref().map_or("action", |a| a.target.as_str())
         );
-        db.conn.execute("UPDATE tasks SET data=?1,state='expired',updated=unixepoch() WHERE id=?2 AND state='approval' AND updated<=unixepoch()-86400",(serde_json::to_string(&t)?,r.id))?;
+        db.conn.execute(
+            "UPDATE tasks SET data=?1,state='expired' WHERE id=?2 AND state IN ('approval','approved','paused')
+             AND updated<=(unixepoch('subsec')-86400)*1000",
+            (serde_json::to_string(&t)?,r.id)
+        )?;
     }
     Ok(())
 }
@@ -194,19 +223,27 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
     session.task = r.task;
     session.settings = db.settings()?;
     session.id = Some(id);
-    if session.task.mode == Mode::Act || skyhand_actuation::monitoring_permission() {
-        session.attach()?
-    }
+    let attached = if session.task.mode == Mode::Act || skyhand_actuation::monitoring_permission() {
+        session.attach()
+    } else {
+        Ok(())
+    };
     {
         let mut active = ctl.active.lock().unwrap();
         if db.conn.execute(
-            "UPDATE tasks SET state='running',updated=unixepoch() WHERE id=? AND state=?",
-            (id, &r.state),
+            "UPDATE tasks SET state='running' WHERE id=? AND state=? AND updated=?
+             AND (state NOT IN ('approved','paused') OR updated>(unixepoch('subsec')-86400)*1000)",
+            (id, &r.state, r.updated),
         )? != 1
         {
             return Ok(());
         }
-        *active = Some(session.driver.clone());
+        attached?;
+        *active = Some(Active {
+            id,
+            driver: session.driver.clone(),
+            correction: None,
+        });
     }
     if session.settings.sort_pdfs
         && session.task.goal.trim().eq_ignore_ascii_case(PDF_RULE)
@@ -215,7 +252,7 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
         let result = files::sort(&session.driver, |step| {
             session.task.steps.push(step.clone());
             db.log(id, &step)?;
-            db.save(id, &session.task, "running")
+            db.checkpoint(id, &session.task, "running")
         });
         *ctl.active.lock().unwrap() = None;
         session.task.active = "Named rule".into();
@@ -223,7 +260,7 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
             Ok(n) => format!("Moved {n} PDFs without replacing any files."),
             Err(ref e) => e.to_string(),
         };
-        return db.save(
+        return db.checkpoint(
             id,
             &session.task,
             if session.driver.stopped() {
@@ -236,17 +273,21 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
         );
     }
     let result = session.resume(r.state == "approved");
-    *ctl.active.lock().unwrap() = None;
-    if let Some(instruction) = ctl.interruption.lock().unwrap().take() {
+    let mut active = ctl.active.lock().unwrap();
+    if let Some(instruction) = active.take().and_then(|a| a.correction) {
         session
             .task
             .goal
             .push_str(&format!("\nUser correction: {instruction}"));
         session.task.held = None;
         session.task.summary.clear();
-        db.save(id, &session.task, "restart")?;
+        db.conn.execute(
+            "UPDATE tasks SET data=?,state='restart' WHERE id=? AND state='stopped'",
+            (serde_json::to_string(&session.task)?, id),
+        )?;
         return Ok(());
     }
+    drop(active);
     if session.state == "approval" && !ui_running(ctl) {
         notify(id, &session.task)
     }
@@ -310,11 +351,19 @@ fn worker(ctl: Control) -> Result<()> {
                 _ => false,
             })
             .min_by_key(|r| (r.state == "paused", r.id));
-        if let Some(mut r) = ready {
+        if let Some(r) = ready {
             let id = r.id;
-            if let Err(e) = execute(&db, &ctl, r.clone()) {
+            if let Err(e) = execute(&db, &ctl, r) {
+                let mut r = db.get(id)?;
+                if r.state != "running" {
+                    continue;
+                }
                 r.task.summary = e.to_string();
-                db.save(id, &r.task, "failed")?;
+                if let Err(error) = db.checkpoint(id, &r.task, "failed")
+                    && db.get(id)?.state == "running"
+                {
+                    return Err(error);
+                }
             }
         }
         thread::sleep(Duration::from_millis(350));
@@ -359,15 +408,14 @@ pub fn serve() -> Result<()> {
             if work.is_finished() {
                 std::process::exit(1)
             }
-            if watchdog
-                .active
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|a| a.stopped())
-                && watchdog.interruption.lock().unwrap().is_none()
             {
-                let _ = stop(&db, &watchdog);
+                let mut active = watchdog.active.lock().unwrap();
+                if active
+                    .as_ref()
+                    .is_some_and(|a| a.driver.stopped() && a.correction.is_none())
+                {
+                    let _ = stop(&db, &mut active);
+                }
             }
             if last.elapsed() > Duration::from_secs(3) {
                 let app = skyhand_perception::frontmost()
@@ -398,12 +446,16 @@ mod tests {
             ..Default::default()
         };
         let id = db.enqueue(&t).unwrap();
-        db.save(id, &t, "running").unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='running'", [])
+            .unwrap();
         recover(&db).unwrap();
         let r = db.get(id).unwrap();
         assert_eq!(r.state, "restart");
         assert_eq!(r.task.steps, t.steps);
-        db.save(id, &t, "approval").unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='approval'", [])
+            .unwrap();
         db.conn.execute("UPDATE tasks SET updated=0", []).unwrap();
         expire(&db).unwrap();
         assert_eq!(db.get(id).unwrap().state, "expired");
@@ -419,7 +471,9 @@ mod tests {
             )
             .is_err()
         );
-        db.save(id, &t, "approval").unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='approval'", [])
+            .unwrap();
         handle(
             &db,
             &ctl,

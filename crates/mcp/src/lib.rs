@@ -17,6 +17,12 @@ use std::{
 
 pub fn monitor() -> Result<Arbiter> {
     static MONITOR: OnceLock<Result<Arbiter, String>> = OnceLock::new();
+    // Permission can be granted while the daemon stays alive. Avoid caching
+    // an initial denial, and re-check before reusing a previous monitor.
+    ensure!(
+        skyhand_actuation::monitoring_permission(),
+        "Input monitoring is required for ACT"
+    );
     MONITOR
         .get_or_init(|| {
             let driver = Arbiter::default();
@@ -103,7 +109,7 @@ impl Session {
         self.task.elapsed_ms += self.started.elapsed().as_millis() as u64;
         self.started = Instant::now();
         if let Some(id) = self.id {
-            Store::open()?.save(id, &self.task, &self.state)?;
+            Store::open()?.checkpoint(id, &self.task, &self.state)?;
         }
         Ok(())
     }
@@ -112,7 +118,12 @@ impl Session {
             Store::open()?.log(id, &event)?;
         }
         self.task.events.push(event);
-        self.save()
+        // Publish an approval or pause exactly once, at the end of run().
+        // Otherwise a fast user review can race a second, stale checkpoint.
+        if self.state == "running" {
+            self.save()?;
+        }
+        Ok(())
     }
     fn read(&mut self, pixels: bool) -> Result<&Observation> {
         self.budget()?;
@@ -362,11 +373,10 @@ impl Session {
             "Enter a task"
         );
         self.budget()?;
-        if let Some(step) = self.task.in_flight.take() {
-            self.task.steps.push(format!(
-                "Crash during {step}. Check whether it completed before retrying."
-            ));
-        }
+        ensure!(
+            self.task.in_flight.is_none(),
+            "Interrupted during an action. Check the result manually before starting a new task."
+        );
         if self.task.held.is_some() {
             ensure!(self.approved, "Approval required");
             let held = self.task.held.clone().unwrap();

@@ -16,23 +16,24 @@ impl Drop for Agent {
 }
 #[test]
 fn schedules_survive_a_process_restart() {
-    let dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("agent");
     let start = || {
         let agent = Agent(
             Command::new(env!("CARGO_BIN_EXE_skyhand-daemon"))
-                .env("SKYHAND_HOME", dir.path())
+                .env("SKYHAND_HOME", &dir)
                 .spawn()
                 .unwrap(),
         );
         let until = Instant::now() + Duration::from_secs(10);
-        while UnixStream::connect(dir.path().join("agent.sock")).is_err() {
+        while UnixStream::connect(dir.join("agent.sock")).is_err() {
             assert!(Instant::now() < until, "daemon never became ready");
             thread::yield_now();
         }
         agent
     };
     let send = |req: Request| {
-        let mut stream = UnixStream::connect(dir.path().join("agent.sock")).unwrap();
+        let mut stream = UnixStream::connect(dir.join("agent.sock")).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

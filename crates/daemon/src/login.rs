@@ -1,10 +1,56 @@
 //! Only installed after a user toggles Start at login.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use anyhow::Context;
 use anyhow::{Result, ensure};
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::fs;
+#[cfg(any(target_os = "macos", windows))]
 use std::process::Command;
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn desktop_entry(exe: &std::path::Path) -> Result<String> {
+    let path = exe.to_str().filter(|path| {
+        // Prevent desktop-entry field expansion, escaping or additional keys.
+        !path.contains(['%', '"', '\\', '$', '`']) && !path.chars().any(char::is_control)
+    });
+    ensure!(
+        exe.is_absolute() && path.is_some(),
+        "Cannot register this executable path for autostart"
+    );
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName=Skyhand Agent\nExec=\"{}\" __daemon\nTerminal=false\n",
+        path.unwrap()
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn install(on: bool) -> Result<()> {
+    let dir = dirs::config_dir()
+        .context("Configuration directory unavailable")?
+        .join("autostart");
+    let path = dir.join("com.nexttek.skyhand.agent.desktop");
+    if on {
+        let entry = desktop_entry(&std::env::current_exe()?)?;
+        fs::create_dir_all(&dir)?;
+        fs::write(path, entry)?;
+    } else if let Err(error) = fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn quoted_desktop_entry() {
+    use std::path::Path;
+    let entry = desktop_entry(Path::new("/opt/Skyhand app/skyhand-app")).unwrap();
+    assert!(entry.contains("Exec=\"/opt/Skyhand app/skyhand-app\" __daemon\n"));
+    for path in ["relative", "/bad\nExec=bad", "/bad\"args", "/bad%u"] {
+        assert!(desktop_entry(Path::new(path)).is_err());
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub fn install(on: bool) -> Result<()> {

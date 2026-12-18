@@ -34,5 +34,9 @@ gpui = { version = "=0.3.0", default-features=false,features = ["test-support"] 
 default=["voice"]
 voice=["skyhand-inference/voice"]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
+dbus = "0.9"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = {version="0.61.2", features=["Win32_Foundation","Win32_System_LibraryLoader","Win32_System_Registry","Win32_Graphics_Gdi","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}

@@ -50,7 +50,7 @@ fn credential(id: &str) -> Result<keyring::Entry> {
         "unknown API provider"
     );
     ensure!(
-        cfg!(any(windows, target_os = "macos")),
+        cfg!(any(windows, target_os = "macos", target_os = "linux")),
         "OS credential store unavailable"
     );
     Ok(keyring::Entry::new(SERVICE, id)?)

@@ -25,5 +25,5 @@ objc2-foundation="0.3.2"
 rusqlite="0.37"
 tempfile="3"
 
-[target.'cfg(target_os = "macos")'.dependencies.libc]
+[target.'cfg(unix)'.dependencies.libc]
 version="0.2"

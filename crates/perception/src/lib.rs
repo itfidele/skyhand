@@ -3,6 +3,10 @@
 mod macos;
 #[cfg(windows)]
 mod win;
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{frontmost, observe, permissions};
 #[cfg(target_os = "macos")]
 pub use macos::{
     ax_attr, ax_label, ax_secure, ax_text, ax_window, frontmost, observe, permissions,
@@ -10,11 +14,11 @@ pub use macos::{
 #[cfg(windows)]
 pub use win::{Automation, frontmost, observe, permissions, uia_label, uia_role, uia_safe};
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn observe(_: bool, _: &skyhand_core::Policy) -> anyhow::Result<skyhand_core::Observation> {
     anyhow::bail!("Unsupported desktop platform")
 }
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn permissions() -> (bool, bool) {
     (false, false)
 }
@@ -45,9 +49,9 @@ pub fn compact_size(w: u32, h: u32) -> (usize, usize) {
     )
 }
 
-/// Windows exposes a padded RGBA image of the target window. Composite it
-/// onto an otherwise empty display so absolute UIA points match mark positions.
-#[cfg(any(windows, test))]
+/// Place a single RGBA window on a blank display so absolute accessibility
+/// coordinates line up with the marks. Clip any offscreen portion.
+#[cfg(any(windows, target_os = "linux", test))]
 fn place_window(
     (w, h): (u32, u32),
     (left, top): (i32, i32),

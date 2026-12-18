@@ -9,14 +9,33 @@ pub fn home() -> Result<PathBuf> {
             .context("App data unavailable")?
             .join("com.nexttek.skyhand")
     };
+    prepare_home(&root)?;
+    Ok(root)
+}
+
+fn prepare_home(root: &std::path::Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.recursive(true).create(&root)?;
-    Ok(root)
+    builder.recursive(true).create(root)?;
+    #[cfg(unix)]
+    {
+        // The socket grants access to task text and approvals. A pre-existing
+        // directory must be private too, including a custom SKYHAND_HOME.
+        use std::os::unix::fs::MetadataExt;
+        let meta = root.symlink_metadata()?;
+        // SAFETY: geteuid has no arguments or preconditions.
+        let user = unsafe { libc::geteuid() };
+        ensure!(
+            meta.is_dir() && meta.uid() == user && meta.mode() & 0o077 == 0,
+            "Skyhand requires a private data directory owned by you (mode 0700): {}",
+            root.display()
+        );
+    }
+    Ok(())
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
@@ -59,6 +78,7 @@ pub struct Record {
     pub id: i64,
     pub task: Task,
     pub state: String,
+    /// Unix milliseconds, strictly increasing per task even for same-tick writes.
     pub updated: i64,
 }
 pub struct Store {
@@ -73,7 +93,21 @@ impl Store {
         conn.execute_batch("PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,data TEXT NOT NULL,state TEXT NOT NULL,updated INTEGER NOT NULL DEFAULT(unixepoch()));
- CREATE TABLE IF NOT EXISTS audit(task INTEGER,stamp INTEGER DEFAULT(unixepoch()),message TEXT NOT NULL);")?;
+ CREATE TABLE IF NOT EXISTS audit(task INTEGER,stamp INTEGER DEFAULT(unixepoch()),message TEXT NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS task_revision AFTER UPDATE OF data,state ON tasks
+ BEGIN
+   UPDATE tasks SET updated=MAX(OLD.updated+1, CAST(unixepoch('subsec')*1000 AS INTEGER)) WHERE id=NEW.id;
+ END;")?;
+        if conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 0 {
+            // Preserve the age of existing requests, invalidate old notification
+            // tokens and make the conversion safe when UI and daemon start together.
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                UPDATE tasks SET updated=updated*1000 WHERE updated<100000000000;
+                PRAGMA user_version=1;
+                COMMIT;",
+            )?;
+        }
         Ok(Self { conn })
     }
     pub fn settings(&self) -> Result<Settings> {
@@ -98,18 +132,19 @@ impl Store {
             "Enter a task"
         );
         self.conn.execute(
-            "INSERT INTO tasks(data,state) VALUES(?,'queued')",
+            "INSERT INTO tasks(data,state,updated) VALUES(?,'queued',CAST(unixepoch('subsec')*1000 AS INTEGER))",
             [serde_json::to_string(t)?],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
-    pub fn save(&self, id: i64, t: &Task, state: &str) -> Result<()> {
+    /// A late worker response must never revive work the user already stopped.
+    pub fn checkpoint(&self, id: i64, t: &Task, state: &str) -> Result<()> {
         ensure!(
             self.conn.execute(
-                "UPDATE tasks SET data=?,state=?,updated=unixepoch() WHERE id=?",
+                "UPDATE tasks SET data=?,state=? WHERE id=? AND state='running'",
                 params![serde_json::to_string(t)?, state, id]
             )? == 1,
-            "Unknown task"
+            "Task is no longer running"
         );
         Ok(())
     }
@@ -127,7 +162,7 @@ impl Store {
         })
     }
     pub fn list(&self) -> Result<Vec<Record>> {
-        let mut stmt=self.conn.prepare("SELECT id FROM tasks ORDER BY state IN ('approval','running','paused','queued') DESC,id DESC LIMIT 100")?;
+        let mut stmt=self.conn.prepare("SELECT id FROM tasks ORDER BY state IN ('approval','running','paused','queued','approved','restart') DESC,id DESC LIMIT 100")?;
         stmt.query_map([], |r| r.get(0))?
             .map(|id| self.get(id?))
             .collect()
@@ -152,7 +187,13 @@ mod tests {
         };
         let id = db.enqueue(&task).unwrap();
         task.steps.push("inspected".into());
-        db.save(id, &task, "paused").unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='running'", [])
+            .unwrap();
+        let running = db.get(id).unwrap().updated;
+        db.checkpoint(id, &task, "paused").unwrap();
+        assert!(db.get(id).unwrap().updated > running);
+        assert!(db.checkpoint(id, &task, "running").is_err());
         assert_eq!(db.list().unwrap()[0].task.steps, task.steps);
         assert_eq!(db.get(id).unwrap().state, "paused");
         let mut prefs = db.settings().unwrap();
@@ -160,5 +201,18 @@ mod tests {
         prefs.local_only = true;
         db.save_settings(&prefs).unwrap();
         assert!(db.settings().unwrap().local_only);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn requires_private_home() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        prepare_home(&root).unwrap();
+        let link = dir.path().join("link");
+        symlink(&root, &link).unwrap();
+        assert!(prepare_home(&link).is_err());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_home(&root).is_err());
     }
 }

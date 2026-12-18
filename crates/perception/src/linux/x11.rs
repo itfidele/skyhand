@@ -1,0 +1,153 @@
+//! Bind the focused X11 client to a local process using XRes. Neither
+//! WM_CLASS nor _NET_WM_PID is reliable proof of process identity.
+use anyhow::{Context, Result, ensure};
+use std::{env, fs};
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        composite::{ConnectionExt as _, Redirect},
+        res::{ClientIdMask, ClientIdSpec, ConnectionExt as _},
+        xproto::*,
+    },
+    rust_connection::RustConnection,
+};
+
+pub fn connect() -> Result<(RustConnection, usize)> {
+    ensure!(
+        env::var("DISPLAY").is_ok_and(|s| s.starts_with(':'))
+            && env::var_os("WAYLAND_DISPLAY").is_none()
+            && !env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland")),
+        "Skyhand needs a local X11 session. Wayland and remote displays are unsupported."
+    );
+    let (conn, screen) = x11rb::connect(None)?;
+    ensure!(!conn.query_extension(b"XWAYLAND")?.reply()?.present, "Xwayland cannot monitor the whole desktop");
+    Ok((conn, screen))
+}
+
+pub(super) fn check_res(conn: &RustConnection) -> Result<()> {
+    let version = conn.res_query_version(1, 2)?.reply()?;
+    ensure!((version.server_major, version.server_minor) >= (1, 2), "XRes 1.2 required");
+    Ok(())
+}
+
+pub(super) fn check_composite(conn: &RustConnection) -> Result<()> {
+    let version = conn.composite_query_version(0, 4)?.reply()?;
+    ensure!((version.major_version, version.minor_version) >= (0, 2), "XComposite 0.2 required");
+    Ok(())
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct WindowInfo {
+    pub xid: Window,
+    pub app: String,
+    pub pid: u32,
+    pub title: String,
+    pub display: (u32, u32),
+    origin: (i32, i32),
+    size: (u16, u16),
+}
+
+pub(super) struct Display {
+    pub conn: RustConnection,
+    screen: usize,
+}
+
+impl Display {
+    pub fn new() -> Result<Self> {
+        let (conn, screen) = connect()?;
+        check_res(&conn)?;
+        Ok(Self { conn, screen })
+    }
+
+    fn atom(&self, name: &[u8]) -> Result<Atom> {
+        let atom = self.conn.intern_atom(true, name)?.reply()?.atom;
+        ensure!(atom != 0, "Window manager lacks EWMH support");
+        Ok(atom)
+    }
+
+    pub fn active(&self) -> Result<WindowInfo> {
+        let conn = &self.conn;
+        let screen = &conn.setup().roots[self.screen];
+        let property = conn.get_property(false, screen.root, self.atom(b"_NET_ACTIVE_WINDOW")?, AtomEnum::WINDOW, 0, 1)?.reply()?;
+        let xid = property.value32().and_then(|mut ids| ids.next()).context("No active X11 window")?;
+        ensure!(xid != 0 && xid != screen.root, "Focus an application window");
+        let mut focus = conn.get_input_focus()?.reply()?.focus;
+        for _ in 0..12 {
+            if focus == xid || focus == screen.root || focus <= 1 {
+                break;
+            }
+            focus = conn.query_tree(focus)?.reply()?.parent;
+        }
+        ensure!(focus == xid, "Focus changed or another window has keyboard input");
+
+        let ids = conn.res_query_client_ids(&[ClientIdSpec {
+            client: xid,
+            mask: ClientIdMask::LOCAL_CLIENT_PID,
+        }])?.reply()?.ids;
+        let pid = ids.iter().find(|id| id.spec.mask == ClientIdMask::LOCAL_CLIENT_PID)
+            .and_then(|id| id.value.first().copied()).context("Missing X11 local process ID")?;
+        ensure!(pid > 1 && pid != std::process::id(), "Focus another application");
+        let path = fs::read_link(format!("/proc/{pid}/exe"))?;
+        let app = path.file_name().and_then(|s| s.to_str()).context("Unknown X11 application")?.to_owned();
+        ensure!(!app.to_lowercase().starts_with("skyhand"), "Focus another application");
+        let title = conn.get_property(false, xid, self.atom(b"_NET_WM_NAME")?, self.atom(b"UTF8_STRING")?, 0, 1024)?.reply()?;
+        ensure!(title.bytes_after == 0 && title.format == 8, "Missing or invalid X11 window title");
+        let title = String::from_utf8(title.value)?;
+        ensure!(!title.trim().is_empty() && !title.chars().any(char::is_control), "Invalid window title");
+        let g = conn.get_geometry(xid)?.reply()?;
+        let pos = conn.translate_coordinates(xid, screen.root, 0, 0)?.reply()?;
+        ensure!(pos.same_screen && g.root == screen.root && conn.get_window_attributes(xid)?.reply()?.map_state == MapState::VIEWABLE, "Window is not visible");
+        Ok(WindowInfo {
+            xid, pid, app, title,
+            display: (screen.width_in_pixels.into(), screen.height_in_pixels.into()),
+            origin: (pos.dst_x.into(), pos.dst_y.into()),
+            size: (g.width, g.height),
+        })
+    }
+
+    /// Only read a window's own backing pixmap. Reading the root or cropping
+    /// display pixels could expose unrelated applications and overlays.
+    pub fn capture(&self, window: &WindowInfo) -> Result<Vec<u8>> {
+        let conn = &self.conn;
+        check_composite(conn)?;
+        let (w, h) = window.size;
+        ensure!(u64::from(w) * u64::from(h) <= 16_777_216, "Window too large to capture");
+        let pixmap = conn.generate_id()?;
+        // This short-lived connection owns the redirection and pixmap.
+        conn.composite_redirect_window(window.xid, Redirect::AUTOMATIC)?.check()?;
+        conn.composite_name_window_pixmap(window.xid, pixmap)?.check()?;
+        let g = conn.get_geometry(pixmap)?.reply()?;
+        ensure!(
+            (g.width, g.height) == window.size
+                && matches!(g.depth, 24 | 32)
+                && conn.setup().image_byte_order == ImageOrder::LSB_FIRST
+                && conn.setup().pixmap_formats.iter().any(|fmt| fmt.depth == g.depth && fmt.bits_per_pixel == 32),
+            "Window resized or unsupported X11 pixel format"
+        );
+        let mut data = conn.get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, w, h, u32::MAX)?.reply()?.data;
+        ensure!(data.len() == usize::from(w) * usize::from(h) * 4, "Bad X11 capture length");
+        for px in data.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            if g.depth == 24 {
+                px[3] = 255;
+            } else if px[3] == 0 {
+                px.fill(0);
+            }
+        }
+        crate::place_window(window.display, window.origin, (w.into(), h.into()), u32::from(w) * 4, &data)
+    }
+}
+
+impl WindowInfo {
+    pub fn contains(&self, (x, y): (i32, i32)) -> bool {
+        let (left, top) = self.origin;
+        x >= 0 && y >= 0 && (x as u32) < self.display.0 && (y as u32) < self.display.1
+            && (left..left + i32::from(self.size.0)).contains(&x)
+            && (top..top + i32::from(self.size.1)).contains(&y)
+    }
+}
+
+pub fn frontmost() -> Result<(i32, String)> {
+    let win = Display::new()?.active()?;
+    Ok((win.pid.try_into()?, win.app))
+}

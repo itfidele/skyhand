@@ -58,13 +58,26 @@ fn sort_dir(
     }
     Ok(moved)
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn exclusive(src: &Path, dest: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     let from = CString::new(src.as_os_str().as_encoded_bytes())?;
     let to = CString::new(dest.as_os_str().as_encoded_bytes())?;
+    // Both OS calls atomically refuse an existing destination, including a symlink.
     // SAFETY: both paths are live NUL-terminated strings for this synchronous call.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+    #[cfg(target_os = "macos")]
+    let status = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let status = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if status == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())

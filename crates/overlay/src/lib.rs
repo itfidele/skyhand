@@ -12,6 +12,8 @@ use std::{
 mod mac;
 #[cfg(windows)]
 mod win;
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[derive(Serialize, Deserialize)]
 struct Mark {
@@ -83,6 +85,7 @@ pub fn serve() -> Result<()> {
     std::cfg_select! {
         target_os = "macos" => mac::present(mark),
         windows => win::present(mark),
+        target_os = "linux" => linux::present(mark),
         _ => anyhow::bail!("native overlay unavailable"),
     }
 }

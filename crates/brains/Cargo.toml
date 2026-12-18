@@ -14,3 +14,6 @@ ureq = { version = "2.12", features = ["json", "tls"] }
 zeroize = "1"
 tempfile = "3"
 skyhand-inference = { path = "../inference" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
