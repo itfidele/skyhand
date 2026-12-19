@@ -18,6 +18,23 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{idle_seconds, monitor, monitoring_permission};
 
+/// The site is fixed and every other byte is escaped, so a query can neither
+/// change the address nor add a command-line option.
+fn search_url(query: &str) -> String {
+    use std::fmt::Write;
+    let mut url = String::from("https://www.google.com/search?q=");
+    for byte in query.trim().bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                url.push(byte.into())
+            }
+            b' ' => url.push('+'),
+            _ => _ = write!(url, "%{byte:02X}"),
+        }
+    }
+    url
+}
+
 /// Skip the idle gate only for attended work. The cancellation check is mandatory.
 pub fn perform(action: &Action, obs: &Observation, check: &dyn Fn() -> Result<()>) -> Result<()> {
     perform_guarded(action, obs, check, &|| Ok(()))
@@ -58,6 +75,18 @@ mod tests {
             &|| anyhow::bail!("stop"),
         );
         assert_eq!(result.unwrap_err().to_string(), "stop");
+    }
+
+    #[test]
+    fn search_words_cannot_change_the_address() {
+        assert_eq!(
+            search_url(" events near me "),
+            "https://www.google.com/search?q=events+near+me"
+        );
+        assert_eq!(
+            search_url("a&b=#/?\"%é"),
+            "https://www.google.com/search?q=a%26b%3D%23%2F%3F%22%25%C3%A9"
+        );
     }
 
     #[test]

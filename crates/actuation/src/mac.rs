@@ -4,9 +4,10 @@ use objc2_core_foundation::{CFRetained, CFString, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags as Flags, CGEventSource, CGEventSourceStateID,
     CGEventTapLocation, CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGScrollEventUnit,
+    CGWarpMouseCursorPosition,
 };
 use skyhand_core::{Action, Element, Observation};
-use skyhand_perception::{ax_attr, ax_label, ax_secure, ax_text, ax_window, frontmost};
+use skyhand_perception::{ax_attr, ax_bounds, ax_label, ax_secure, ax_text, ax_window, frontmost};
 use std::ptr::NonNull;
 
 mod monitor;
@@ -85,6 +86,8 @@ fn shortcut(input: &str) -> Result<(u16, Flags)> {
         "right" => 124,
         "down" => 125,
         "up" => 126,
+        "leftbracket" => 33,
+        "rightbracket" => 30,
         _ if key.len() == 1 && key.as_bytes()[0].is_ascii_lowercase() => {
             // ANSI virtual key codes in alphabetic order.
             const LETTERS: [u16; 26] = [
@@ -259,6 +262,14 @@ pub(crate) fn dispatch(
             ensure!(status.success(), "Could not open application");
             Ok(())
         }
+        Action::WebSearch { query } => {
+            check()?;
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg(crate::search_url(query))
+                .status()?;
+            ensure!(status.success(), "Could not open the web browser");
+            Ok(())
+        }
         Action::Click { id } => click(obs, obs.element(*id)?, check, before_pixel),
         Action::TypeText { text } => type_text(obs, text, check, before_pixel),
         Action::Key { key } => {
@@ -267,14 +278,26 @@ pub(crate) fn dispatch(
             key_pair(code, flags, &[], check, before_pixel)
         }
         Action::Scroll { dy } => {
+            // Scroll over the focused window, never an unrelated background app.
+            let app = live_app(obs)?;
+            let pointer = CGEvent::location(Some(&*CGEvent::new(None).context("No pointer")?));
+            if hit_test(pointer).is_err() {
+                // The pointer is elsewhere, as it often is in voice control.
+                let frame = ax_window(&app)
+                    .and_then(|w| ax_bounds(&w))
+                    .context("Window bounds unavailable")?;
+                let center = CGPoint::new(
+                    frame.origin.x + frame.size.width / 2.,
+                    frame.origin.y + frame.size.height / 2.,
+                );
+                hit_test(center)?;
+                gate(check, before_pixel)?;
+                CGWarpMouseCursorPosition(center);
+            }
+            // An event takes its position from the pointer when it is created.
             let event =
                 CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, -*dy, 0, 0)
                     .context("Cannot create scroll event")?;
-            // Scroll over the focused window, never an unrelated background app.
-            live_app(obs)?;
-            hit_test(CGEvent::location(Some(
-                &*CGEvent::new(None).context("No pointer")?,
-            )))?;
             gate(check, before_pixel)?;
             post(&event);
             Ok(())

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>An open-source alternative to <a href="https://openai.com/index/meet-skydive/">OpenAI’s Skydive</a> for desktop control</strong><br>
-  Use text or voice to navigate apps on macOS, Windows, and Linux.
+  Control your computer by voice or text on macOS, Windows, and Linux.
 </p>
 
 <p align="center">
@@ -82,8 +82,9 @@ Start with **Point** to see what Skyhand can find without sending any input.
    **Check again**, then **Continue** to open **New task**.
 3. Leave **Point** selected and choose `Find Search` from **Examples**.
    If your control has a different name, edit the command to match.
-4. Click **Start** and switch back to the app within **three seconds**.
-   Skyhand highlights the control. Select **Open task inbox** on the floating
+4. Click **Start**. Skyhand continues in the app behind its window. To use a
+   different app, switch to it within **three seconds**. Skyhand highlights the
+   control. Select **Open task inbox** on the floating
    bar to review the result.
 
 ### Built-in commands
@@ -100,6 +101,10 @@ If more than one control still matches, Skyhand stops.
 | Act | `Type quarterly report` | Enter plain text in the focused field. |
 | Act | `Scroll down` or `Scroll up one page` | Scroll the active window. |
 | Act | `Open Calculator` | Launch a supported app if installed. |
+| Act | `Search for events near me` | Open a Google search in your default browser. |
+
+`Open` and `Search for` work without another app open. A search needs an
+internet connection and sends its words to Google.
 
 > [!IMPORTANT]
 > **Act** requires **Input Monitoring**. Try it in a disposable document
@@ -136,12 +141,34 @@ Select a screenshot to see the full macOS window with example data.
 
 ### Voice input
 
-Skyhand transcribes English on your computer with Whisper. In **Settings**,
-find **Voice input** and choose **Download model** (about 78 MB). Allow
-microphone access, open **New task**, and click the microphone. Say
-“Find Search,” review the transcript, and click **Start**.
+Skyhand recognizes English on your computer with Whisper. In **Settings**,
+find **Voice input** and choose **Download model** (about 78 MB).
 
-For spoken results, follow the [Kokoro setup guide](TTS.md).
+**Voice control** runs each command as you say it, in the app you are using.
+Turn it on in **New task** or with the microphone on the floating bar. It needs
+**Accessibility**, **Input Monitoring**, and **Microphone** access. The bar shows
+what Skyhand heard and the result.
+
+| Say | Result |
+| --- | --- |
+| “Open Safari”, “Switch to Finder” | Open or switch to an app. |
+| “Scroll down”, “Page up”, “Scroll to top” | Move through the window. |
+| “Click Settings”, “Find Search” | Click a control by its name, or highlight it. |
+| “Type hello”, “Press Escape” | Enter text or press a key. |
+| “Go back”, “New tab”, “Next tab”, “Copy”, “Paste”, “Undo” | Use a common shortcut. |
+| “Search for events near me” | Search the web. |
+| “Computer, …” | Send any other request to the model you chose in **Brains**. |
+| “Stop” | Cancel the current task. |
+| “Stop listening” | Turn voice control off. |
+
+Naming a control is enough to click it, unless it looks sensitive. Skyhand still
+waits for you to approve actions such as **Send** or **Delete** on the screen, and
+so do Enter, Space, and Delete. Voice control hears any voice in the room,
+including sound from your speakers. Turn it off when you are not using it.
+
+To dictate a longer task and review it first, click the microphone in **New
+task**. For spoken results, follow the [Kokoro setup guide](TTS.md). Results of
+voice commands are never read aloud.
 
 ### Connect a model
 
@@ -203,6 +230,7 @@ These shortcuts work while Skyhand has focus.
 | Stop active and pending work | `⌘ .` | `Ctrl .` |
 | Task inbox, Schedules, Brains, Permissions | `⌘ 2` through `⌘ 5` | `Ctrl 2` through `Ctrl 5` |
 | Settings | `⌘ ,` | `Ctrl ,` |
+| Turn voice control on or off | `⌘ Shift V` | `Ctrl Shift V` |
 | Dictate a task | `⌘ Shift D` | `Ctrl Shift D` |
 | Show the floating bar | `⌘ Shift F` | `Ctrl Shift F` |
 | Quit | `⌘ Q` | `Ctrl Q` |

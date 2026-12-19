@@ -3,12 +3,19 @@ mod vision;
 use std::ptr::NonNull;
 
 use anyhow::{Context, Result, ensure};
-use objc2_app_kit::NSWorkspace;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication,
+};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, Type,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
+    CGSize, Type,
 };
-use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID, CGPreflightScreenCaptureAccess};
+use objc2_core_graphics::{
+    CGDisplayBounds, CGMainDisplayID, CGPreflightScreenCaptureAccess, CGWindowListCopyWindowInfo,
+    CGWindowListOption, kCGWindowLayer, kCGWindowOwnerPID,
+};
 use skyhand_core::{Element, Observation, Policy};
 
 pub fn permissions() -> (bool, bool) {
@@ -18,24 +25,99 @@ pub fn permissions() -> (bool, bool) {
     })
 }
 
+fn running(pid: i32) -> Option<Retained<NSRunningApplication>> {
+    (pid > 0)
+        .then(|| NSRunningApplication::runningApplicationWithProcessIdentifier(pid))
+        .flatten()
+}
+
+/// The app that receives keyboard input now. `NSWorkspace` only refreshes its
+/// frontmost app on a main run loop. The background agent has none, so it would
+/// report whichever app was in front when the agent started, usually Skyhand.
+#[allow(deprecated)]
+fn front() -> Result<Retained<NSRunningApplication>> {
+    use objc2_application_services::{GetFrontProcess, GetProcessPID};
+    let mut psn = std::mem::MaybeUninit::zeroed();
+    let mut pid = 0;
+    // SAFETY: both output slots stay valid until these synchronous calls return.
+    // The process serial number is two integers, so zero is a valid value.
+    let found = unsafe {
+        GetFrontProcess(psn.as_mut_ptr()) == 0 && GetProcessPID(psn.as_ptr(), &mut pid) == 0
+    };
+    ensure!(found, "No active app");
+    running(pid).context("No active app")
+}
+
+fn skyhand(app: &NSRunningApplication) -> bool {
+    let lower = |s: Option<Retained<_>>| {
+        s.map(|s: Retained<objc2_foundation::NSString>| s.to_string().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    app.processIdentifier() as u32 == std::process::id()
+        || lower(app.localizedName()).starts_with("skyhand")
+        || lower(app.bundleIdentifier()).contains("skyhand")
+}
+
 pub fn frontmost() -> Result<(i32, String)> {
-    let front = NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .context("No active app")?;
-    let name = front.localizedName().context("Unknown app")?.to_string();
-    let pid = front.processIdentifier();
-    let bundle = front
-        .bundleIdentifier()
-        .map(|v| v.to_string())
-        .unwrap_or_default();
-    ensure!(
-        pid > 0
-            && pid as u32 != std::process::id()
-            && !name.to_ascii_lowercase().starts_with("skyhand")
-            && !bundle.to_ascii_lowercase().contains("skyhand"),
-        "Focus the application you want to control"
-    );
-    Ok((pid, name))
+    let app = front()?;
+    ensure!(!skyhand(&app), "Switch to the app you want Skyhand to use");
+    let name = app.localizedName().context("Unknown app")?.to_string();
+    Ok((app.processIdentifier(), name))
+}
+
+/// The app that owns the topmost ordinary window, other than Skyhand.
+fn behind() -> Option<Retained<NSRunningApplication>> {
+    let windows = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        0,
+    )?;
+    // SAFETY: the window list is a front-to-back array of CF dictionaries with
+    // string keys. Each value is type checked before use.
+    let windows = unsafe { windows.cast_unchecked::<CFDictionary<CFString, CFType>>() };
+    windows.iter().find_map(|window| {
+        let number = |key: &CFString| window.get(key)?.downcast_ref::<CFNumber>()?.as_i32();
+        // SAFETY: system-provided immutable keys, valid for process lifetime.
+        let (layer, owner) = unsafe { (kCGWindowLayer, kCGWindowOwnerPID) };
+        if number(layer)? != 0 {
+            return None;
+        }
+        running(number(owner)?).filter(|app| {
+            app.activationPolicy() == NSApplicationActivationPolicy::Regular && !skyhand(app)
+        })
+    })
+}
+
+/// Get ready to read a window. Returns false if no app has a window to read.
+/// `switch` lets a task that starts from Skyhand continue in the app behind it.
+/// This changes the active app but never sends input.
+pub fn prepare(switch: bool) -> Result<bool> {
+    autoreleasepool(|_| {
+        let app = front()?;
+        if !skyhand(&app) {
+            // SAFETY: the PID belongs to a running app.
+            let ax = unsafe { AXUIElement::new_application(app.processIdentifier()) };
+            // SAFETY: a positive bounded timeout on this owned handle.
+            unsafe { ax.set_messaging_timeout(0.2) };
+            let windows = ax_attr(&ax, "AXWindows").and_then(|v| v.downcast::<CFArray>().ok());
+            // Only an empty list means no window. If the app does not answer,
+            // observe() explains which permission is missing.
+            return Ok(windows.is_none_or(|w| !w.is_empty()) || ax_window(&ax).is_some());
+        }
+        let Some(next) = behind() else {
+            return Ok(false);
+        };
+        if switch {
+            let pid = next.processIdentifier();
+            next.activateWithOptions(NSApplicationActivationOptions::empty());
+            for _ in 0..40 {
+                if front().is_ok_and(|app| app.processIdentifier() == pid) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        Ok(true)
+    })
 }
 
 pub fn ax_attr(el: &AXUIElement, key: &str) -> Option<CFRetained<CFType>> {
@@ -141,7 +223,7 @@ pub fn ax_window(app: &AXUIElement) -> Option<CFRetained<AXUIElement>> {
         .find_map(|key| ax_attr(app, key)?.downcast().ok())
 }
 
-fn bounds(el: &AXUIElement) -> Option<CGRect> {
+pub fn ax_bounds(el: &AXUIElement) -> Option<CGRect> {
     let pos = ax_attr(el, "AXPosition")?.downcast::<AXValue>().ok()?;
     let size = ax_attr(el, "AXSize")?.downcast::<AXValue>().ok()?;
     let (mut p, mut s) = (CGPoint::default(), CGSize::default());
@@ -170,7 +252,7 @@ fn tree(root: &AXUIElement, obs: &mut Observation) {
             if secure && focused {
                 obs.secure = true;
             }
-            if let Some(rect) = bounds(&node) {
+            if let Some(rect) = ax_bounds(&node) {
                 let label = if secure {
                     String::new()
                 } else {
@@ -217,7 +299,6 @@ fn tree(root: &AXUIElement, obs: &mut Observation) {
 }
 
 pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
-    use objc2::rc::autoreleasepool;
     autoreleasepool(|_| {
         let (pid, app) = frontmost()?;
         ensure!(policy.allows(&app, ""), "This app is protected");
@@ -250,7 +331,7 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
                 !obs.secure && !obs.elements.iter().any(|e| e.secure),
                 "Secure field in this window. Capture denied."
             );
-            let frame = bounds(&win).context("Window bounds unavailable")?;
+            let frame = ax_bounds(&win).context("Window bounds unavailable")?;
             let (w, h) = crate::compact_size(obs.width, obs.height);
             let image = capture::capture(pid, frame, &obs.title, w, h)?;
             if obs.elements.iter().filter(|e| !e.label.is_empty()).count() < 6 {

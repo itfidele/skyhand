@@ -9,10 +9,17 @@ mod win;
 pub use linux::{frontmost, observe, permissions};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    ax_attr, ax_label, ax_secure, ax_text, ax_window, frontmost, observe, permissions,
+    ax_attr, ax_bounds, ax_label, ax_secure, ax_text, ax_window, frontmost, observe, permissions,
+    prepare,
 };
 #[cfg(windows)]
 pub use win::{Automation, frontmost, observe, permissions, uia_label, uia_role, uia_safe};
+
+/// Minimizing Skyhand already activates the next window on these systems.
+#[cfg(not(target_os = "macos"))]
+pub fn prepare(_: bool) -> Result<bool> {
+    Ok(true)
+}
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn observe(_: bool, _: &skyhand_core::Policy) -> anyhow::Result<skyhand_core::Observation> {

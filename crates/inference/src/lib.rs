@@ -5,7 +5,7 @@ pub use tts::speak;
 #[cfg(feature = "voice")]
 mod voice;
 #[cfg(feature = "voice")]
-pub use voice::{download, listen, ready};
+pub use voice::{control, download, listen, ready};
 /// Whether a default input device exists. Does not open or record from it.
 pub fn microphone() -> bool {
     use cpal::traits::HostTrait;
@@ -21,5 +21,9 @@ pub fn download() -> anyhow::Result<()> {
 }
 #[cfg(not(feature = "voice"))]
 pub fn listen(_: std::sync::Arc<std::sync::atomic::AtomicBool>) -> anyhow::Result<String> {
+    anyhow::bail!("This build omits speech recognition")
+}
+#[cfg(not(feature = "voice"))]
+pub fn control(_: &std::sync::atomic::AtomicBool, _: impl FnMut(String)) -> anyhow::Result<()> {
     anyhow::bail!("This build omits speech recognition")
 }

@@ -40,6 +40,7 @@ pub(super) fn approval_detail(request: &skyhand_core::safety::Approval) -> Strin
         Action::Click { id } => format!("Click control {id}"),
         Action::Key { key } => format!("Press {key}"),
         Action::TypeText { text } => format!("Type {text:?}"),
+        Action::WebSearch { .. } => return request.target.clone(),
         other => format!("{other:?}"),
     };
     let target = &request.target;
@@ -408,7 +409,7 @@ impl Panel {
             (
                 "mic",
                 "Microphone",
-                "Dictate tasks using on-device speech recognition.",
+                "Control your computer by voice and dictate tasks. Speech stays on this device.",
             ),
             (
                 "bell",
@@ -598,7 +599,7 @@ impl Panel {
 
     fn tasks(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let point = self.mode == Mode::Point;
-        let listening = self.mic.is_some();
+        let listening = self.mic.is_some() && self.control.is_none();
         let focused = self.task.focus_handle(cx).is_focused(window);
         let hint = match (self.using_commands(), point) {
             (true, true) => "Name a visible control. Skyhand highlights it without clicking.",
@@ -608,7 +609,11 @@ impl Panel {
         };
         let examples = match (self.using_commands(), point) {
             (true, true) => ["Find Search", "Point to Settings", "Find Save"],
-            (true, false) => ["Click Search", "Type quarterly report", "Scroll down"],
+            (true, false) => [
+                "Search for events near me",
+                "Click Search",
+                "Type quarterly report",
+            ],
             (false, true) => [
                 "Where do I turn on dark mode?",
                 "Show me the search field",
@@ -641,7 +646,19 @@ impl Panel {
                     .on_click(run(cx, Cmd::Example(text)))
             })
             .collect();
+        let control = self.control.is_some();
         col()
+            .child(t.group(
+                "Voice control",
+                [t.setting(
+                    "Control this computer by voice",
+                    "Say “Open Safari”, “Scroll down”, “Click Search” or “Type hello”. Say “Stop listening” to finish.",
+                )
+                .child(
+                    t.switch("control", "Control this computer by voice", control)
+                        .on_click(run(cx, Cmd::Control)),
+                )],
+            ))
             .child(
                 t.frame(focused)
                     .flex_none()
@@ -665,7 +682,7 @@ impl Panel {
                     .child(
                         t.tool(
                             "mic",
-                            if listening { "Stop listening" } else { "Voice" },
+                            if listening { "Stop dictating" } else { "Dictate" },
                             "mic",
                             listening,
                         )
@@ -683,7 +700,7 @@ impl Panel {
                     .mb(px(22.))
                     .child(t.small(hint))
                     .child(t.small(
-                        "After you start, you have 3 seconds to switch to the app you want to use.",
+                        "Skyhand uses the app behind this window. After you start, you have 3 seconds to switch to another one.",
                     )),
             )
             .child(t.group("Examples", rows))
@@ -1167,10 +1184,21 @@ impl Render for Pill {
             .filter(|r| !r.task.active.is_empty())
             .map(|r| format!("{}  ·  Step {}", r.task.active, r.task.steps.len() + 1))
             .unwrap_or_else(|| s.provider_label());
-        let status = if s.mic.is_some() {
+        let control = s.control.is_some();
+        let name = if control {
+            "Voice control is on".into()
+        } else {
+            name
+        };
+        let status = if control {
+            [s.status.as_str(), s.heard.as_str()]
+                .into_iter()
+                .find(|text| !text.is_empty())
+                .unwrap_or("Say a command, such as “Scroll down”")
+        } else if s.mic.is_some() {
             "Listening…"
         } else if s.pending {
-            "Switch to your app"
+            "Starting…"
         } else if s.busy {
             active
                 .and_then(|r| r.task.events.last().map(String::as_str))
@@ -1240,11 +1268,15 @@ impl Render for Pill {
             .child(
                 t.tool(
                     "voice",
-                    if listening { "Stop listening" } else { "Voice" },
+                    if listening {
+                        "Stop listening"
+                    } else {
+                        "Voice control"
+                    },
                     "mic",
                     listening,
                 )
-                .on_click(click(Cmd::Mic)),
+                .on_click(click(Cmd::Control)),
             )
             .child(modes)
             .child(

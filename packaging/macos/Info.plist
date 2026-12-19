@@ -15,6 +15,6 @@
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Skyhand uses your microphone when you choose Voice to transcribe a task on this Mac.</string>
+    <string>Skyhand listens while voice control or dictation is on. Speech is recognized on this Mac.</string>
 </dict>
 </plist>

@@ -32,6 +32,8 @@ pub enum Request {
         mode: Mode,
         #[serde(default)]
         commands: bool,
+        #[serde(default)]
+        spoken: bool,
     },
     Review {
         id: i64,
@@ -187,10 +189,12 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
             goal,
             mode,
             commands,
+            spoken,
         } => {
             db.enqueue(&Task {
                 goal,
                 mode,
+                spoken,
                 // Keep a local submission local even if preferences change
                 // while it is waiting in the queue.
                 brain: if commands {
@@ -391,6 +395,7 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
     }
     if session.state == "done"
         && session.settings.voice
+        && !session.task.spoken
         && let Err(e) = skyhand_inference::speak(&session.task.summary)
     {
         db.log(id, &format!("Audio unavailable · {e}"))?;

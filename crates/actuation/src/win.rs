@@ -278,6 +278,9 @@ pub(super) fn dispatch(
     if let Action::OpenApp { name } = action {
         return activate::activate(name, check);
     }
+    if let Action::WebSearch { query } = action {
+        return activate::browse(&crate::search_url(query), check);
+    }
     let a = Automation::new(&Policy::default())?;
     ensure!(
         a.app == obs.app && a.title == obs.title,

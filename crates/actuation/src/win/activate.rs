@@ -4,9 +4,9 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM},
         System::{SystemInformation::GetSystemDirectoryW, Threading::*},
-        UI::WindowsAndMessaging::*,
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
-    core::{BOOL, PWSTR},
+    core::{BOOL, HSTRING, PWSTR, w},
 };
 
 fn executable(hwnd: HWND) -> Option<String> {
@@ -55,6 +55,25 @@ unsafe extern "system" fn find(hwnd: HWND, arg: LPARAM) -> BOOL {
         }
     }
     BOOL(1)
+}
+
+/// Open an address that search_url() built, in the default browser.
+pub(super) fn browse(url: &str, check: Gate) -> Result<()> {
+    check()?;
+    // SAFETY: both strings are null terminated and outlive this call. The fixed
+    // https scheme cannot start a program or a different protocol handler.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(url),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    ensure!(result.0 as usize > 32, "Could not open the web browser");
+    Ok(())
 }
 
 pub(super) fn activate(name: &str, check: Gate) -> Result<()> {

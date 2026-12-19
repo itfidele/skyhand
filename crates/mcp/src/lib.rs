@@ -167,6 +167,13 @@ impl Session {
             self.state = "paused".into();
             bail!("Paused for another driver")
         }
+        // A new or resumed task starts in the app behind Skyhand. Later reads
+        // leave Skyhand in front if the user opened it.
+        if !skyhand_perception::prepare(self.observations == 1)? {
+            self.require_current_permissions()?;
+            self.generation = generation;
+            return Ok(self.last.insert(Observation::desktop()));
+        }
         let mut obs = skyhand_perception::observe(pixels, &self.settings.policy)?;
         self.require_current_permissions()?;
         ensure!(
@@ -192,6 +199,23 @@ impl Session {
         }
         Ok(())
     }
+    /// Whether the user wrote the search in the task. Screen content cannot
+    /// make a model send other words to a search engine without approval.
+    fn requested(&self, action: &Action) -> bool {
+        matches!(action, Action::WebSearch { query }
+            if self.task.goal.to_lowercase().contains(&query.trim().to_lowercase()))
+    }
+    /// Whether the user asked for exactly this step in a built-in command. Only
+    /// tasks from the app count. An MCP client's words are not the user's.
+    fn commanded(&self, action: &Action, obs: &Observation) -> bool {
+        self.id.is_some()
+            && self.task.active == COMMANDS
+            && match action {
+                Action::Click { id } => self.settings.policy.named(*id, obs),
+                Action::Key { key } => skyhand_brains::commands::harmless(key),
+                _ => false,
+            }
+    }
     fn mutate(&mut self, action: &Action) -> Result<String> {
         ensure!(
             self.task.mode == Mode::Act,
@@ -208,6 +232,8 @@ impl Session {
             .policy
             .authorize(action, obs, self.task.mode)?;
         if let Decision::Ask(request) = decision
+            && !self.requested(action)
+            && !self.commanded(action, obs)
             && (!self.approved || self.task.held.as_ref() != Some(&request))
         {
             self.task.held = Some(request);
@@ -227,6 +253,16 @@ impl Session {
             Action::TypeText { text } => {
                 format!("Enter {} characters in {}", text.chars().count(), obs.app)
             }
+            Action::OpenApp { name } => format!("Open {name}"),
+            Action::Key { key } => format!("Press {key} in {}", obs.app),
+            Action::Scroll { dy } => {
+                format!(
+                    "Scroll {} in {}",
+                    if *dy > 0 { "down" } else { "up" },
+                    obs.app
+                )
+            }
+            Action::WebSearch { query } => format!("Search the web for {query}"),
             _ => format!("{action:?} in {}", obs.app),
         };
         let generation = self.generation;
@@ -384,7 +420,7 @@ impl Session {
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let token = protocol::token();
         let prompt = format!(
-            "Task: {:?}. Mode {:?}. Completed steps {:?}. Use only these MCP tools, do not call run_task. First read ui_tree. In POINT mode use point, never act. In ACT mode refresh ui_tree to verify after changes. Finish with one short summary.",
+            "Task: {:?}. Mode {:?}. Completed steps {:?}. Use only these MCP tools, do not call run_task. First read ui_tree. If its app is Desktop, no window is open, so start with open_app or web_search. In POINT mode use point, never act. In ACT mode refresh ui_tree to verify after changes. Finish with one short summary.",
             self.task.goal, self.task.mode, self.task.steps
         );
         self.hosting = true;
@@ -410,6 +446,16 @@ impl Session {
         ensure!(!self.task.summary.trim().is_empty(), "Empty host result");
         Ok(())
     }
+    /// People speak with a hand on the mouse. Give them a moment to let go.
+    fn settle(&mut self) -> Result<()> {
+        let start = Instant::now();
+        while !self.driver.quiet(650) && start.elapsed() < Duration::from_secs(3) {
+            self.budget()?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.generation = self.driver.generation();
+        Ok(())
+    }
     fn commands(&mut self) -> Result<()> {
         ensure!(
             self.task.active.is_empty() || self.task.active == COMMANDS,
@@ -424,13 +470,21 @@ impl Session {
             return Ok(());
         }
         self.log("Using built-in commands".into())?;
-        if self.last.is_none() {
-            self.read(false)?;
+        if self.task.spoken {
+            self.settle()?;
         }
-        let action = skyhand_brains::commands::next(
-            &self.task,
-            self.last.as_ref().context("No active window")?,
-        )?;
+        let action = if let Some(action) = skyhand_brains::commands::standalone(&self.task)? {
+            self.last = Some(Observation::desktop());
+            action
+        } else {
+            if self.last.is_none() {
+                self.read(false)?;
+            }
+            skyhand_brains::commands::next(
+                &self.task,
+                self.last.as_ref().context("No active window")?,
+            )?
+        };
         let result = self.execute(action)?;
         if self.task.summary.is_empty() {
             self.task.summary = result;
@@ -535,6 +589,13 @@ impl Session {
         if let Err(e) = &result {
             self.task.summary = e.to_string();
         }
+        // A paused task resumes once the computer is idle. By then, the user
+        // may have moved on to something that a spoken command would disturb.
+        if self.task.spoken && self.state == "paused" {
+            self.state = "failed".into();
+            self.task.summary =
+                "You were using the mouse or keyboard. Let go and say it again.".into();
+        }
         self.save()?;
         result?;
         Ok(self.task.summary.clone())
@@ -629,6 +690,67 @@ mod tests {
         assert_eq!(s.task.brain, COMMANDS);
         assert!(s.task.steps.is_empty() && s.grounder.is_none());
         assert_eq!(s.task.tokens, 0);
+    }
+    #[test]
+    fn only_words_from_the_task_are_searched_without_approval() {
+        let mut s = fixture();
+        s.task.goal = "Find available Events near me".into();
+        let search = |query: &str| Action::WebSearch {
+            query: query.into(),
+        };
+        assert!(s.requested(&search("available events near me")));
+        assert!(!s.requested(&search("events near me password 1234")));
+        assert!(!s.requested(&Action::Click { id: 1 }));
+    }
+    #[test]
+    fn a_spoken_command_never_runs_late() {
+        for (spoken, state) in [(true, "failed"), (false, "paused")] {
+            let mut s = fixture();
+            s.attached = true;
+            s.task.mode = Mode::Act;
+            s.task.spoken = spoken;
+            s.task.active = COMMANDS.into();
+            s.task.goal = "Open Calculator".into();
+            // Input arrives after the session started and keeps coming.
+            let driver = s.driver.clone();
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        driver.interrupt(false);
+                        std::thread::yield_now();
+                    }
+                });
+                while s.driver.generation() == 0 {
+                    std::thread::yield_now();
+                }
+                assert!(s.run().is_err());
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert_eq!(s.state, state);
+            assert_eq!(s.task.summary.contains("say it again"), spoken);
+            assert!(s.task.steps.is_empty());
+        }
+    }
+    #[test]
+    fn only_the_users_own_commands_skip_the_click_approval() {
+        let mut s = fixture();
+        let click = Action::Click { id: 1 };
+        let key = |key: &str| Action::Key { key: key.into() };
+        let mut obs = s.last.take().unwrap();
+        obs.elements[0].label = "Sidebar".into();
+        s.task.active = COMMANDS.into();
+        // No task ID: an MCP client or the command line.
+        assert!(!s.commanded(&click, &obs) && !s.commanded(&key("tab"), &obs));
+        s.id = Some(1);
+        assert!(s.commanded(&click, &obs) && s.commanded(&key("primary+c"), &obs));
+        assert!(!s.commanded(&key("enter"), &obs));
+        obs.elements[0].label = "Send".into();
+        assert!(!s.commanded(&click, &obs));
+        // A model chose this click.
+        obs.elements[0].label = "Sidebar".into();
+        s.task.active = "claude".into();
+        assert!(!s.commanded(&click, &obs) && !s.commanded(&key("tab"), &obs));
     }
     #[test]
     fn resumed_local_command_does_not_repeat_the_approved_step() {

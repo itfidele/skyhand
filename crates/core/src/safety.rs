@@ -115,11 +115,73 @@ fn guarded(app: &str) -> bool {
     .iter()
     .any(|s| app.contains(s))
 }
+/// Whether the app, its window or the control suggests an action that is hard to
+/// undo or visible to others.
+fn sensitive(obs: &Observation, label: &str) -> bool {
+    let risky = format!("{} {} {label}", obs.app, obs.title).to_lowercase();
+    [
+        "send",
+        "post",
+        "sign",
+        "share",
+        "submit",
+        "confirm",
+        "reply",
+        "publish",
+        "invite",
+        "order",
+        "subscribe",
+        "purchase",
+        "payment",
+        "pay",
+        "buy",
+        "checkout",
+        "place order",
+        "delete",
+        "trash",
+        "remove",
+        "erase",
+        "discard",
+        "reset",
+        "permission",
+        "security",
+        "allow",
+        "privacy",
+        "grant",
+        "install",
+        "accessibility",
+        "unlock",
+        "authorize",
+        "transfer",
+        "continue",
+        "agree",
+        "accept",
+        "enable",
+        "overwrite",
+        "replace",
+        "download",
+        "upload",
+        "empty",
+        "trust",
+        "save",
+        "run",
+        "approve",
+    ]
+    .iter()
+    .any(|s| risky.contains(s))
+}
 impl Policy {
+    /// Whether the user's own words are enough for this click. It holds for a
+    /// control that the user named exactly, unless it looks sensitive. A click
+    /// that a model chose always goes through `authorize`.
+    pub fn named(&self, id: u32, obs: &Observation) -> bool {
+        obs.element(id)
+            .is_ok_and(|e| !e.label.trim().is_empty() && !sensitive(obs, &e.label))
+    }
     pub fn authorize(&self, action: &Action, obs: &Observation, mode: Mode) -> Result<Decision> {
         action.validate()?;
         ensure!(
-            self.allows(&obs.app, &obs.title)
+            (obs.is_desktop() || self.allows(&obs.app, &obs.title))
                 && !obs.secure
                 && !obs.elements.iter().any(|e| e.focused && e.secure),
             "Protected app or field"
@@ -162,6 +224,17 @@ impl Policy {
             ensure!(self.allows(name, "") && !guarded(name), "App is blocked");
             return Ok(Decision::Allow);
         }
+        // A search sends its words to another service. The session skips this
+        // approval only when the user wrote those words in the task.
+        if let Action::WebSearch { query } = action {
+            return Ok(Decision::Ask(Approval {
+                action: action.clone(),
+                target: format!("Web search · {query}"),
+                fingerprint: obs.fingerprint,
+                pixels: !obs.png.is_empty(),
+            }));
+        }
+        ensure!(!obs.is_desktop(), "Open an app window first");
         ensure!(!guarded(&obs.app), "Command surfaces are blocked");
         let focus = obs.elements.iter().find(|e| e.focused);
         let target = if let Action::Click { id } = action {
@@ -171,57 +244,7 @@ impl Policy {
         };
         let label = target.map_or("", |e| e.label.as_str());
         let role = target.map_or("", |e| e.role.as_str());
-        let risky = format!("{} {} {label}", obs.app, obs.title).to_lowercase();
-        let sensitive = [
-            "send",
-            "post",
-            "sign",
-            "share",
-            "submit",
-            "confirm",
-            "reply",
-            "publish",
-            "invite",
-            "order",
-            "subscribe",
-            "purchase",
-            "payment",
-            "pay",
-            "buy",
-            "checkout",
-            "place order",
-            "delete",
-            "trash",
-            "remove",
-            "erase",
-            "discard",
-            "reset",
-            "permission",
-            "security",
-            "allow",
-            "privacy",
-            "grant",
-            "install",
-            "accessibility",
-            "unlock",
-            "authorize",
-            "transfer",
-            "continue",
-            "agree",
-            "accept",
-            "enable",
-            "overwrite",
-            "replace",
-            "download",
-            "upload",
-            "empty",
-            "trust",
-            "save",
-            "run",
-            "approve",
-        ]
-        .iter()
-        .any(|s| risky.contains(s));
+        let sensitive = sensitive(obs, label);
         let ask = match action {
             Action::Click { .. } => {
                 sensitive
@@ -320,6 +343,67 @@ mod tests {
         ] {
             assert!(!guarded(app), "{app}");
         }
+    }
+    #[test]
+    fn empty_desktop_only_opens_apps_and_searches() {
+        let desktop = Observation::desktop();
+        let policy = Policy {
+            allow: vec!["Finder".into()],
+            ..Default::default()
+        };
+        let decide = |action: &Action, mode| policy.authorize(action, &desktop, mode);
+        let open = |name: &str| Action::OpenApp { name: name.into() };
+        let search = Action::WebSearch {
+            query: "events near me".into(),
+        };
+        assert_eq!(decide(&open("Finder"), Mode::Act).unwrap(), Decision::Allow);
+        assert!(matches!(decide(&search, Mode::Act), Ok(Decision::Ask(_))));
+        for action in [open("Notes"), open("Terminal")] {
+            assert!(decide(&action, Mode::Act).is_err());
+        }
+        for action in [
+            Action::Key { key: "tab".into() },
+            Action::Scroll { dy: 240 },
+            Action::TypeText { text: "x".into() },
+            Action::Click { id: 1 },
+        ] {
+            assert!(decide(&action, Mode::Act).is_err(), "{action:?}");
+        }
+        for action in [open("Finder"), search] {
+            assert!(decide(&action, Mode::Point).is_err());
+        }
+    }
+    #[test]
+    fn naming_a_control_never_covers_a_sensitive_one() {
+        let mut obs = Observation {
+            app: "Notes".into(),
+            title: "Ideas".into(),
+            elements: vec![Element {
+                id: 1,
+                role: "AXButton".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let policy = Policy::default();
+        for (label, enough) in [
+            ("View options", true),
+            ("Sidebar", true),
+            ("Send", false),
+            ("Delete note", false),
+            ("Pay now", false),
+            ("", false),
+        ] {
+            obs.elements[0].label = label.into();
+            assert_eq!(policy.named(1, &obs), enough, "{label}");
+        }
+        obs.elements[0].label = "Sidebar".into();
+        obs.title = "Confirm order".into();
+        assert!(!policy.named(1, &obs));
+        obs.title = "Ideas".into();
+        obs.elements[0].secure = true;
+        assert!(!policy.named(1, &obs));
+        assert!(!policy.named(2, &obs));
     }
     #[test]
     fn decisions() {

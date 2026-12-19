@@ -56,6 +56,11 @@ pub fn definitions() -> Value {
             vec![("name", "string")],
         ),
         (
+            "web_search",
+            "Search the web in the default browser. Use words from the task.",
+            vec![("query", "string")],
+        ),
+        (
             "wait_for_change",
             "Re-read state after UI changes settle.",
             vec![],
@@ -226,7 +231,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            12
+            13
         );
         req["method"] = json!("tools/call");
         req["params"] = json!({"name":"click","arguments":{"id":1,"approved":true}});

@@ -2,7 +2,7 @@ use super::Gate;
 use anyhow::{Context, Result, bail};
 use skyhand_perception::linux::Display;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -55,8 +55,19 @@ pub(super) fn activate(name: &str, check: Gate) -> Result<()> {
         .map(|app| Path::new("/usr/bin").join(app))
         .find(|path| path.is_file())
         .context("Open this app first to permit switching")?;
+    start(program, &[], check)
+}
+
+/// Open an address that search_url() built, in the default browser.
+pub(super) fn browse(url: &str, check: Gate) -> Result<()> {
+    start(Path::new("/usr/bin/xdg-open").into(), &[url], check)
+        .context("Could not open the web browser")
+}
+
+fn start(program: PathBuf, args: &[&str], check: Gate) -> Result<()> {
     check()?;
     let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

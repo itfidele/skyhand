@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const PRODUCT: &str = "Skyhand";
 /// Reserved provider ID for single-step, on-device commands.
 pub const COMMANDS: &str = "commands";
+/// Stands in for the app name when no app window is open.
+const DESKTOP: &str = "Desktop";
 pub const APP_ID: &str = "com.nexttek.skyhand";
 /// Release builds set the published version, which can be ahead of the manifest.
 pub const VERSION: &str = match option_env!("SKYHAND_VERSION") {
@@ -47,6 +49,17 @@ pub struct Observation {
     pub fingerprint: u64,
 }
 impl Observation {
+    /// Where a task starts if there is no window to read. It has no controls,
+    /// so the policy only lets it open an app or search the web.
+    pub fn desktop() -> Self {
+        Self {
+            app: DESKTOP.into(),
+            ..Default::default()
+        }
+    }
+    pub fn is_desktop(&self) -> bool {
+        self.app == DESKTOP && self.title.is_empty() && self.elements.is_empty()
+    }
     pub fn element(&self, id: u32) -> Result<&Element> {
         self.elements
             .iter()
@@ -139,6 +152,7 @@ pub enum Action {
     Key { key: String },
     Scroll { dy: i32 },
     OpenApp { name: String },
+    WebSearch { query: String },
     WaitForChange {},
     Done { summary: String },
     Screenshot {},
@@ -169,6 +183,7 @@ impl Action {
                         && name
                             .chars()
                             .all(|c| c.is_alphanumeric() || " ._-".contains(c)),
+                Self::WebSearch { query } => line(query, 500),
                 Self::Scroll { dy } => (1..=1000).contains(&dy.unsigned_abs()),
                 Self::Done { summary } => !summary.trim().is_empty() && summary.len() <= 4096,
                 Self::WaitForChange {} | Self::Screenshot {} => true,
@@ -197,13 +212,16 @@ pub struct Task {
     pub elapsed_ms: u64,
     pub in_flight: Option<String>,
     pub events: Vec<String>,
+    /// Came from voice control. Never read the result aloud, because voice
+    /// control would hear it as a command, and never run it late.
+    pub spoken: bool,
 }
 impl Task {
     pub fn prompt(&self) -> String {
         let choices = if self.mode == Mode::Point {
             r#"POINT only. Return {"action":"point","id":1,"caption":"where to look"}. Never click. If unavailable explain via done."#
         } else {
-            r#"ACT. Choose one of {"action":"click","id":1}, {"action":"key","key":"enter"}, {"action":"type_text","text":"value"}, {"action":"scroll","dy":240}, {"action":"open_app","name":"Finder"}, {"action":"wait_for_change"}. Use point only for guidance."#
+            r#"ACT. Choose one of {"action":"click","id":1}, {"action":"key","key":"enter"}, {"action":"type_text","text":"value"}, {"action":"scroll","dy":240}, {"action":"open_app","name":"Finder"}, {"action":"web_search","query":"words from the task"}, {"action":"wait_for_change"}. If the app is Desktop, no window is open. Start with open_app or web_search. Use point only for guidance."#
         };
         format!(
             "{GUARD}\nTask: {:?}\nHistory: {:?}\n{choices} Use only visible element IDs. If you need pixels request {{\"action\":\"screenshot\"}}. After verifying success in the observation, return {{\"action\":\"done\",\"summary\":\"what you observed\"}}. Return exactly one JSON object.",
@@ -223,6 +241,7 @@ mod tests {
             r#"{"action":"open_app","name":"../bad"}"#,
             r#"{"action":"type_text","text":"echo\n"}"#,
             r#"{"action":"scroll","dy":0}"#,
+            r#"{"action":"web_search","query":" "}"#,
         ] {
             assert!(Action::parse(bad).is_err())
         }

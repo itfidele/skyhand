@@ -17,8 +17,8 @@ tokio = { version = "1", features = ["rt", "time"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 objc2 = "0.6.5"
-objc2-app-kit = {version = "0.3.2", default-features = false, features = ["NSWorkspace", "NSRunningApplication", "std", "libc"]}
-objc2-application-services = {version = "0.3.2", default-features = false, features = ["HIServices", "AXUIElement", "AXError", "AXValue", "libc", "std"]}
+objc2-app-kit = {version = "0.3.2", default-features = false, features = ["NSRunningApplication", "std", "libc"]}
+objc2-application-services = {version = "0.3.2", default-features = false, features = ["HIServices", "AXUIElement", "AXError", "AXValue", "Processes", "libc", "std"]}
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-foundation = "0.3.2"
