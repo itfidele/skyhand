@@ -10,6 +10,7 @@ skyhand-core.workspace=true
 skyhand-actuation.workspace=true
 skyhand-perception.workspace=true
 skyhand-mcp.workspace=true
+skyhand-session.workspace=true
 skyhand-inference={path="../inference"}
 skyhand-overlay.workspace=true
 serde.workspace=true

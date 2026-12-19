@@ -19,11 +19,11 @@ use skyhand_core::{
     store::{Record, Settings, Store},
 };
 use skyhand_daemon::{Request, Status, request};
-use skyhand_mcp::ordered;
+use skyhand_session::{lock::EMERGENCY, ordered, state::Phase};
 use std::{
     borrow::Cow,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -126,6 +126,14 @@ impl Scan {
 struct Panel {
     page: Page,
     mode: Mode,
+    /// The mode to return to when voice control ends.
+    typed: Mode,
+    /// The mode of a task in its countdown, which can still change.
+    starting: Option<Arc<Mutex<Mode>>>,
+    /// What the session is doing, reported by the agent.
+    phase: Phase,
+    /// An emergency stop is on.
+    locked: bool,
     task: Entity<Field>,
     key: Entity<Field>,
     filter: Entity<Field>,
@@ -173,6 +181,7 @@ enum Cmd {
     Choose(Mode),
     Submit,
     Stop,
+    Unlock,
     Mic,
     Control,
     Voice,
@@ -202,7 +211,11 @@ impl Panel {
         let mut panel = Self {
             main,
             page: Page::Start,
-            mode: Mode::Point,
+            mode: Mode::default(),
+            typed: Mode::default(),
+            starting: None,
+            phase: Phase::default(),
+            locked: false,
             task: cx.new(|cx| Field::new("What would you like help with?", false, cx)),
             key: cx.new(|cx| Field::new("Paste an API key", true, cx)),
             filter: cx.new(|cx| Field::new("Apps to block, separated by commas", false, cx)),
@@ -324,8 +337,8 @@ impl Panel {
                         request(Request::Status)
                     })
                     .await;
-                if this
-                    .update(cx, |s, cx| match status {
+                let busy = this.update(cx, |s, cx| {
+                    match status {
                         Ok(reply) => {
                             s.online = true;
                             s.sync(reply, cx)
@@ -335,13 +348,13 @@ impl Panel {
                             s.status = e.to_string();
                             cx.notify()
                         }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+                    }
+                    s.busy || s.tracking.is_some()
+                });
+                let Ok(busy) = busy else { break };
+                // Follow a running task closely and rest otherwise.
                 cx.background_executor()
-                    .timer(Duration::from_millis(650))
+                    .timer(Duration::from_millis(if busy { 150 } else { 650 }))
                     .await;
             }
         })
@@ -363,6 +376,14 @@ impl Panel {
                     |_, _, _| {},
                 );
             }
+        }
+        self.phase = status.phase;
+        self.locked = status.locked;
+        // The agent shows the microphone in its state. Correct it after a
+        // change here, or after the agent restarts.
+        let listening = self.mic.is_some();
+        if status.activity.microphone != listening {
+            self.send(Request::Listening(listening), cx);
         }
         let running = status.jobs.iter().any(|r| r.state == "running");
         let done = self.tracking.and_then(|id| {
@@ -391,7 +412,7 @@ impl Panel {
                 };
             // Leave the marker and its target visible. Clicking the floating
             // bar opens the inbox when the user is ready to return.
-            } else if result.state != "done" || result.task.mode != Mode::Point {
+            } else if result.state != "done" || result.task.mode != Mode::Guide {
                 self.open(cx);
             }
         }
@@ -409,6 +430,10 @@ impl Panel {
         self.choice = self.picked().map(|i| self.jobs[i].id);
     }
     fn send(&self, req: Request, cx: &mut Context<Self>) {
+        // Tests must not reach the agent of an installed Skyhand.
+        if cx.is_test() {
+            return;
+        }
         self.work(cx, move || request(req), |s, res, cx| s.sync(res, cx));
     }
     fn work<T: Send + Sync + 'static>(
@@ -512,9 +537,9 @@ impl Panel {
             None,
             size(
                 px(if cfg!(target_os = "macos") {
-                    460.
+                    600.
                 } else {
-                    540.
+                    680.
                 }),
                 px(56.),
             ),
@@ -545,21 +570,40 @@ impl Panel {
         window.minimize_window();
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(stop) = self.mic.take() {
-            stop.store(true, Ordering::SeqCst)
-        }
-        self.control = None;
+        self.end_listening();
         self.cancelled.store(true, Ordering::SeqCst);
         self.status = "Stop requested".into();
         self.pending = false;
         self.send(Request::Stop, cx);
         cx.notify()
     }
-    /// Turn voice control on or off.
-    fn toggle_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Turn off the microphone. Voice control also gives up its mode.
+    fn end_listening(&mut self) {
         if let Some(stop) = self.mic.take() {
             stop.store(true, Ordering::SeqCst);
-            self.control = None;
+        }
+        if self.control.take().is_some() {
+            self.mode = self.typed;
+        }
+    }
+    /// Change what Skyhand may do, including a task that already runs.
+    fn switch(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        if let Some(starting) = &self.starting {
+            *starting.lock().unwrap() = mode;
+        }
+        if self.busy || self.tracking.is_some() {
+            self.send(Request::Switch(mode), cx);
+        }
+    }
+    /// Turn voice control on or off.
+    fn toggle_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mic.is_some() {
+            self.end_listening();
+            return;
+        }
+        if self.locked {
+            self.status = EMERGENCY.into();
             return;
         }
         let missing = if !self.scan.speech {
@@ -584,6 +628,9 @@ impl Panel {
         let (tx, rx) = mpsc::channel();
         self.mic = Some(stop.clone());
         self.control = Some(rx);
+        // Asking to control the computer by voice is asking for this mode.
+        self.typed = self.mode;
+        self.switch(Mode::Control, cx);
         self.heard.clear();
         // An audio stream has to stay on the thread that opened it.
         std::thread::spawn(move || {
@@ -602,16 +649,12 @@ impl Panel {
             match control.try_recv() {
                 Ok(Ok(text)) => self.obey(&text, cx),
                 Ok(Err(error)) => {
-                    self.mic = None;
-                    self.control = None;
+                    self.end_listening();
                     self.status = error.to_string();
                     self.open(cx);
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.mic = None;
-                    self.control = None;
-                }
+                Err(mpsc::TryRecvError::Disconnected) => self.end_listening(),
             }
             cx.notify();
         }
@@ -625,16 +668,30 @@ impl Panel {
                 self.heard = "Stopped".into();
                 self.send(Request::Stop, cx);
             }
+            Spoken::Halt => {
+                self.tracking = None;
+                self.cancelled.store(true, Ordering::SeqCst);
+                self.locked = true;
+                self.send(Request::Halt, cx);
+            }
+            Spoken::Switch(mode) => {
+                self.switch(mode, cx);
+                self.heard = format!("{} mode", mode.name());
+            }
             Spoken::Sleep => {
-                if let Some(stop) = self.mic.take() {
-                    stop.store(true, Ordering::SeqCst);
-                }
-                self.control = None;
+                self.end_listening();
                 self.heard.clear();
             }
             Spoken::Show => {
                 self.show_inbox();
                 self.open(cx);
+            }
+            Spoken::Run(_, mode) if mode > self.mode => {
+                self.heard = format!(
+                    "Say “{} mode” first. This is {} mode.",
+                    mode.name(),
+                    self.mode.name()
+                );
             }
             Spoken::Run(goal, mode) => self.say(goal, mode, true, cx),
             Spoken::Ask(goal) => {
@@ -645,7 +702,7 @@ impl Panel {
                         .first()
                         .is_some_and(|b| b.local || self.prefs.consent.contains(&b.id));
                 if ready {
-                    self.say(goal, Mode::Act, false, cx)
+                    self.say(goal, self.mode, false, cx)
                 } else {
                     self.heard = format!("Choose a model in Brains for “{goal}”");
                 }
@@ -679,13 +736,17 @@ impl Panel {
         if self.busy {
             return;
         }
+        if self.locked {
+            self.status = EMERGENCY.into();
+            return;
+        }
         if job.goal.trim().is_empty() {
             self.status = "Enter a task first.".into();
             return;
         }
-        if !self.scan.access[1] || (job.mode == Mode::Act && !self.scan.access[2]) {
+        if !self.scan.access[1] || (job.mode == Mode::Control && !self.scan.access[2]) {
             self.page = Page::Permissions;
-            self.status = "Allow Accessibility and, for Act, Input Monitoring.".into();
+            self.status = "Allow Accessibility and, for Control, Input Monitoring.".into();
             return;
         }
         let commands = job.brain == COMMANDS || self.using_commands();
@@ -716,6 +777,8 @@ impl Panel {
         self.busy = true;
         self.cancelled = Default::default();
         let cancelled = self.cancelled.clone();
+        let mode = Arc::new(Mutex::new(job.mode));
+        self.starting = Some(mode.clone());
         self.status = "Starting…".into();
         self.compact(window, cx);
         let work = cx
@@ -732,7 +795,7 @@ impl Panel {
                     },
                     None => Request::Submit {
                         goal: job.goal,
-                        mode: job.mode,
+                        mode: *mode.lock().unwrap(),
                         commands,
                         spoken: false,
                     },
@@ -743,6 +806,7 @@ impl Panel {
             let _ = this.update(cx, |s, cx| {
                 s.pending = false;
                 s.busy = false;
+                s.starting = None;
                 match result {
                     Ok(res) => {
                         s.tracking = id.or_else(|| res.jobs.iter().map(|r| r.id).max());
@@ -793,7 +857,8 @@ impl Panel {
                 |s, _, _| s.status = "Check again after changing permissions.".into(),
             ),
             Cmd::Refresh => self.refresh(cx),
-            Cmd::Choose(m) => self.mode = m,
+            Cmd::Choose(mode) => self.switch(mode, cx),
+            Cmd::Unlock => self.send(Request::Unlock, cx),
             Cmd::Example(t) => {
                 self.task.update(cx, |f, cx| f.set(t.into(), cx));
                 window.focus(&self.task.focus_handle(cx), cx);
@@ -1259,7 +1324,7 @@ mod tests {
             p.page = Page::Permissions;
             assert_eq!(p.prefs.pinned, COMMANDS);
             assert!(p.using_commands());
-            assert_eq!(p.mode, Mode::Point);
+            assert_eq!(p.mode, Mode::Ask);
             cx.notify();
         });
         cx.run_until_parked();
@@ -1278,7 +1343,7 @@ mod tests {
                         state: "done".into(),
                         updated: 1,
                         task: Job {
-                            mode: Mode::Point,
+                            mode: Mode::Guide,
                             ..Default::default()
                         },
                     }],
@@ -1307,9 +1372,10 @@ mod tests {
             p.pill = true;
             p.mic = Some(Default::default());
             p.control = Some(rx);
+            p.mode = Mode::Control;
             p.tracking = Some(7);
             let task = Job {
-                mode: Mode::Act,
+                mode: Mode::Control,
                 summary: "Open Safari".into(),
                 ..Default::default()
             };
@@ -1328,6 +1394,62 @@ mod tests {
             tx.send(Ok("Stop listening.".into())).unwrap();
             p.hear(cx);
             assert!(p.control.is_none() && p.mic.is_none() && p.pill);
+            // Control ends with voice control.
+            assert_eq!(p.mode, Mode::Ask);
+        });
+    }
+    #[gpui::test]
+    fn voice_cannot_do_more_than_the_mode_allows(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            p.control = Some(mpsc::channel().1);
+            p.mode = Mode::Control;
+            p.obey("Just show me how.", cx);
+            assert_eq!((p.mode, p.heard.as_str()), (Mode::Guide, "Guide mode"));
+            p.obey("Click Save.", cx);
+            assert!(p.heard.contains("Say “Control mode” first"), "{}", p.heard);
+            p.obey("Find Save.", cx);
+            // Allowed here, so it got as far as the missing agent.
+            assert!(p.heard.contains("agent is connecting"), "{}", p.heard);
+            p.obey("Ask mode.", cx);
+            p.obey("Find Save.", cx);
+            assert!(p.heard.contains("Say “Guide mode” first"), "{}", p.heard);
+        });
+    }
+    #[gpui::test]
+    fn an_emergency_stop_waits_for_a_click(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update_in(cx, |p, w, cx| {
+            p.page = Page::Tasks;
+            p.control = Some(mpsc::channel().1);
+            p.obey("Emergency stop.", cx);
+            assert!(p.locked);
+            p.end_listening();
+            p.scan.speech = true;
+            p.scan.access = [true; 5];
+            p.command(Cmd::Control, w, cx);
+            assert!(p.mic.is_none() && p.status == EMERGENCY);
+            p.task.update(cx, |f, cx| f.set("Open Safari".into(), cx));
+            p.command(Cmd::Submit, w, cx);
+            assert!(!p.busy && p.status == EMERGENCY);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Turn back on").is_some());
+        p.update(cx, |p, cx| {
+            p.sync(Status::default(), cx);
+            assert!(!p.locked);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Turn back on").is_none());
+    }
+    #[gpui::test]
+    fn a_mode_chosen_during_the_countdown_counts(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            let starting = Arc::new(Mutex::new(Mode::Control));
+            p.starting = Some(starting.clone());
+            p.switch(Mode::Ask, cx);
+            assert_eq!(*starting.lock().unwrap(), Mode::Ask);
         });
     }
     #[gpui::test]
@@ -1347,10 +1469,10 @@ mod tests {
         let (p, _) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update(cx, |p, _| p.pill = true);
         let (_, cx) = cx.add_window_view(|_, _| views::Pill(p.downgrade()));
-        click(cx, "Act");
-        p.update(cx, |p, _| assert_eq!(p.mode, Mode::Act));
-        click(cx, "Point");
-        p.update(cx, |p, _| assert_eq!(p.mode, Mode::Point));
+        for mode in [Mode::Control, Mode::Guide, Mode::Ask] {
+            click(cx, mode.name());
+            p.update(cx, |p, _| assert_eq!(p.mode, mode));
+        }
     }
     #[gpui::test]
     fn brain_picker(cx: &mut TestAppContext) {

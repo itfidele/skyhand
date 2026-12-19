@@ -29,7 +29,7 @@ impl Mark {
     }
 }
 
-/// Wait for the ghost to arrive before allowing ACT. Do not wait for its fade.
+/// Wait for the ghost to arrive before allowing input. Do not wait for its fade.
 pub fn show(x: i32, y: i32, caption: &str, speed: f32) -> Result<()> {
     let request = Mark {
         x,

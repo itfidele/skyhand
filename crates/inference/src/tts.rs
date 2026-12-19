@@ -9,7 +9,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     path::Path,
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Str = *const c_char;
@@ -173,7 +173,13 @@ impl Playback {
     }
 }
 
-fn play<T>(device: &cpal::Device, cfg: &cpal::StreamConfig, mono: Vec<f32>, rate: u32) -> Result<()>
+fn play<T>(
+    device: &cpal::Device,
+    cfg: &cpal::StreamConfig,
+    mono: Vec<f32>,
+    rate: u32,
+    stop: impl Fn() -> bool,
+) -> Result<()>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
@@ -209,16 +215,21 @@ where
         None,
     )?;
     stream.play()?;
-    ensure!(
-        receiver
-            .recv_timeout(timeout)
-            .context("Audio output stalled")?,
-        "Audio device disconnected"
-    );
+    let end = Instant::now() + timeout;
+    while !stop() {
+        match receiver.recv_timeout(Duration::from_millis(30)) {
+            Ok(finished) => {
+                ensure!(finished, "Audio device disconnected");
+                break;
+            }
+            Err(_) => ensure!(Instant::now() < end, "Audio output stalled"),
+        }
+    }
     Ok(())
 }
 
-pub fn speak(text: &str) -> Result<()> {
+/// Read `text` aloud until it ends or `stop` returns true.
+pub fn speak(text: &str, stop: impl Fn() -> bool) -> Result<()> {
     if text.trim().is_empty() {
         return Ok(());
     }
@@ -234,10 +245,10 @@ pub fn speak(text: &str) -> Result<()> {
     );
     let (samples, rate) = synthesize(&root, text)?;
     match output.sample_format() {
-        SampleFormat::F32 => play::<f32>(&device, &cfg, samples, rate),
-        SampleFormat::I16 => play::<i16>(&device, &cfg, samples, rate),
-        SampleFormat::U16 => play::<u16>(&device, &cfg, samples, rate),
-        SampleFormat::I32 => play::<i32>(&device, &cfg, samples, rate),
+        SampleFormat::F32 => play::<f32>(&device, &cfg, samples, rate, stop),
+        SampleFormat::I16 => play::<i16>(&device, &cfg, samples, rate, stop),
+        SampleFormat::U16 => play::<u16>(&device, &cfg, samples, rate, stop),
+        SampleFormat::I32 => play::<i32>(&device, &cfg, samples, rate, stop),
         _ => bail!("Unsupported speaker format"),
     }
 }

@@ -54,14 +54,9 @@ pub(super) fn approval_detail(request: &skyhand_core::safety::Approval) -> Strin
 }
 
 fn task_details(task: &Job) -> String {
-    let mode = if task.mode == Mode::Point {
-        "Point"
-    } else {
-        "Act"
-    };
     let count = task.steps.len();
     let unit = if count == 1 { "step" } else { "steps" };
-    let mut parts = vec![mode.to_string()];
+    let mut parts = vec![task.mode.name().to_string()];
     if task.active == COMMANDS {
         parts.push("Built-in commands".into());
     } else if !task.active.is_empty() {
@@ -301,6 +296,34 @@ impl Panel {
             })
     }
 
+    /// Only a click here turns input back on. No voice command or model can.
+    fn emergency(&self, t: Theme, cx: &mut Context<Self>) -> Div {
+        row()
+            .flex_shrink_0()
+            .px(px(20.))
+            .py(px(10.))
+            .gap(px(10.))
+            .border_b_1()
+            .border_color(t.line)
+            .bg(t.warn.opacity(0.1))
+            .child(glyph("alert", t.warn, 18.))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Emergency stop is on"),
+                    )
+                    .child(t.small("Skyhand cannot look, click or type. Everything that was running or waiting was cancelled.")),
+            )
+            .child(
+                t.primary("unlock", "Turn back on")
+                    .on_click(run(cx, Cmd::Unlock)),
+            )
+    }
+
     fn status_bar(&self, t: Theme) -> Div {
         row()
             .flex_shrink_0()
@@ -324,11 +347,11 @@ impl Panel {
             )
             .child(
                 t.small(if cfg!(windows) {
-                    "Ctrl+Alt+Esc stops the task"
+                    "Ctrl+Alt+Esc is the emergency stop"
                 } else if cfg!(target_os = "linux") {
-                    "Alt+Esc stops the task"
+                    "Alt+Esc is the emergency stop"
                 } else {
-                    "⌥⎋ stops the task"
+                    "⌥⎋ is the emergency stop"
                 })
                 .flex_shrink_0(),
             )
@@ -404,7 +427,7 @@ impl Panel {
             (
                 "mouse",
                 "Input Monitoring",
-                "Pause Act when you move the mouse or press a key.",
+                "Pause Control when you move the mouse or press a key.",
             ),
             (
                 "mic",
@@ -598,28 +621,49 @@ impl Panel {
     }
 
     fn tasks(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
-        let point = self.mode == Mode::Point;
         let listening = self.mic.is_some() && self.control.is_none();
         let focused = self.task.focus_handle(cx).is_focused(window);
-        let hint = match (self.using_commands(), point) {
-            (true, true) => "Name a visible control. Skyhand highlights it without clicking.",
-            (true, false) => "Give one command at a time. Sensitive actions wait for approval.",
-            (false, true) => "Skyhand highlights a control without clicking it.",
-            (false, false) => "Skyhand works on its own. Sensitive actions wait for approval.",
+        let hint = match (self.using_commands(), self.mode) {
+            (true, Mode::Ask) => {
+                "Ask what you can click or where a control is. For other questions, choose a model in Brains."
+            }
+            (false, Mode::Ask) => {
+                "Skyhand looks at the window and answers. It never clicks or types."
+            }
+            (true, Mode::Guide) => {
+                "Name a visible control. Skyhand highlights it without clicking."
+            }
+            (false, Mode::Guide) => "Skyhand highlights a control without clicking it.",
+            (true, Mode::Control) => {
+                "Give one command at a time. Sensitive actions wait for approval."
+            }
+            (false, Mode::Control) => {
+                "Skyhand works on its own. Sensitive actions wait for approval."
+            }
         };
-        let examples = match (self.using_commands(), point) {
-            (true, true) => ["Find Search", "Point to Settings", "Find Save"],
-            (true, false) => [
+        let examples = match (self.using_commands(), self.mode) {
+            (true, Mode::Ask) => [
+                "What can I click?",
+                "Where is Search?",
+                "Where is Settings?",
+            ],
+            (false, Mode::Ask) => [
+                "What is this window for?",
+                "Summarize what is on screen",
+                "What should I do next?",
+            ],
+            (true, Mode::Guide) => ["Find Search", "Point to Settings", "Find Save"],
+            (true, Mode::Control) => [
                 "Search for events near me",
                 "Click Search",
                 "Type quarterly report",
             ],
-            (false, true) => [
+            (false, Mode::Guide) => [
                 "Where do I turn on dark mode?",
                 "Show me the search field",
                 "Where can I change the view?",
             ],
-            (false, false) => [
+            (false, Mode::Control) => [
                 "Turn on dark mode",
                 "Focus the search field",
                 "Scroll down one page",
@@ -672,11 +716,8 @@ impl Panel {
                     .child(t.segments(
                         "mode",
                         cx,
-                        [("Point".into(), point), ("Act".into(), !point)],
-                        |s: &mut Panel, i, w, cx| {
-                            let mode = if i == 0 { Mode::Point } else { Mode::Act };
-                            s.command(Cmd::Choose(mode), w, cx)
-                        },
+                        Mode::ALL.map(|mode| (mode.name().into(), self.mode == mode)),
+                        |s: &mut Panel, i, w, cx| s.command(Cmd::Choose(Mode::ALL[i]), w, cx),
                     ))
                     .child(div().flex_1())
                     .child(
@@ -770,7 +811,7 @@ impl Panel {
                 ),
             )
             .child(
-                t.small("Schedules run Act tasks in the background, even with this window closed.")
+                t.small("Schedules run Control tasks in the background, even with this window closed.")
                     .mt(px(-8.)),
             )
     }
@@ -1160,6 +1201,7 @@ impl Render for Panel {
                     .h_full()
                     .bg(t.window)
                     .child(self.toolbar(t, cx))
+                    .when(self.locked, |d| d.child(self.emergency(t, cx)))
                     .child(page)
                     .child(self.status_bar(t)),
             )
@@ -1180,17 +1222,23 @@ impl Render for Pill {
         }
         let t = Theme::get(cx);
         let active = s.jobs.iter().find(|r| r.state == "running");
-        let name = active
-            .filter(|r| !r.task.active.is_empty())
-            .map(|r| format!("{}  ·  Step {}", r.task.active, r.task.steps.len() + 1))
-            .unwrap_or_else(|| s.provider_label());
         let control = s.control.is_some();
-        let name = if control {
-            "Voice control is on".into()
+        let name = if s.locked {
+            "Skyhand cannot look, click or type".into()
+        } else if control {
+            // The microphone stays on while a command runs or waits.
+            let busy = s.phase.working() || s.phase == Phase::WaitingForApproval;
+            let doing = if busy { s.phase } else { Phase::Listening };
+            format!("Voice control  ·  {}", doing.label())
+        } else if let Some(r) = active.filter(|r| !r.task.active.is_empty()) {
+            let step = r.task.steps.len() + 1;
+            format!("{}  ·  Step {step}  ·  {}", r.task.active, s.phase.label())
         } else {
-            name
+            s.provider_label()
         };
-        let status = if control {
+        let status = if s.locked {
+            "Emergency stop is on"
+        } else if control {
             [s.status.as_str(), s.heard.as_str()]
                 .into_iter()
                 .find(|text| !text.is_empty())
@@ -1210,7 +1258,8 @@ impl Render for Pill {
         }
         .to_owned();
         let listening = s.mic.is_some();
-        let point = s.mode == Mode::Point;
+        let locked = s.locked;
+        let mode = s.mode;
         let click = |cmd: Cmd| {
             let weak = self.0.clone();
             move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
@@ -1221,10 +1270,9 @@ impl Render for Pill {
         let modes = t.segments(
             "mode",
             cx,
-            [("Point".into(), point), ("Act".into(), !point)],
+            Mode::ALL.map(|each| (each.name().into(), mode == each)),
             move |_: &mut Pill, i, w, cx| {
-                let mode = if i == 0 { Mode::Point } else { Mode::Act };
-                let _ = weak.update(cx, |s, cx| s.command(Cmd::Choose(mode), w, cx));
+                let _ = weak.update(cx, |s, cx| s.command(Cmd::Choose(Mode::ALL[i]), w, cx));
             },
         );
         row()
@@ -1265,25 +1313,30 @@ impl Render for Pill {
                     )
                     .child(t.small(name).truncate()),
             )
-            .child(
-                t.tool(
-                    "voice",
-                    if listening {
-                        "Stop listening"
-                    } else {
-                        "Voice control"
-                    },
-                    "mic",
-                    listening,
+            .when(!locked, |d| {
+                d.child(
+                    t.tool(
+                        "voice",
+                        if listening {
+                            "Stop listening"
+                        } else {
+                            "Voice control"
+                        },
+                        "mic",
+                        listening,
+                    )
+                    .on_click(click(Cmd::Control)),
                 )
-                .on_click(click(Cmd::Control)),
-            )
-            .child(modes)
-            .child(
+                .child(modes)
+            })
+            .child(if locked {
+                t.primary("unlock", "Turn back on")
+                    .on_click(click(Cmd::Unlock))
+            } else {
                 t.button("stop", "Stop")
                     .text_color(t.bad)
-                    .on_click(click(Cmd::Stop)),
-            )
+                    .on_click(click(Cmd::Stop))
+            })
     }
 }
 
@@ -1295,12 +1348,15 @@ mod tests {
     #[test]
     fn inbox_shows_local_steps_and_the_exact_approval_target() {
         let job = Job {
-            mode: Mode::Act,
+            mode: Mode::Control,
             active: COMMANDS.into(),
             steps: vec!["Click Search in Finder".into()],
             ..Default::default()
         };
-        assert_eq!(task_details(&job), "Act  ·  Built-in commands  ·  1 step");
+        assert_eq!(
+            task_details(&job),
+            "Control  ·  Built-in commands  ·  1 step"
+        );
         let mut request = Approval {
             action: Action::Click { id: 4 },
             target: "Mail · New Message · AXButton Send".into(),

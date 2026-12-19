@@ -1,4 +1,6 @@
+use skyhand_core::Mode;
 use skyhand_daemon::{Request, Status};
+use skyhand_session::state::Phase;
 use std::{
     io::Write,
     path::Path,
@@ -33,36 +35,80 @@ impl Drop for Agent {
         let _ = self.0.wait();
     }
 }
+fn start(dir: &Path) -> Agent {
+    let mut agent = Agent(
+        Command::new(env!("CARGO_BIN_EXE_skyhand-daemon"))
+            .env("SKYHAND_HOME", dir)
+            .spawn()
+            .unwrap(),
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    while connect(dir).is_err() {
+        assert_eq!(
+            agent.0.try_wait().unwrap(),
+            None,
+            "daemon exited during startup"
+        );
+        assert!(Instant::now() < until, "daemon never became ready");
+        thread::sleep(Duration::from_millis(20));
+    }
+    agent
+}
+fn ask(dir: &Path, req: Request) -> Status {
+    let (mut stream, key) = connect(dir).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    writeln!(stream, "{}", serde_json::to_string(&(key, req)).unwrap()).unwrap();
+    serde_json::from_reader(stream).unwrap()
+}
+
+#[test]
+fn an_emergency_stop_survives_a_killed_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("agent");
+    let submit = || Request::Submit {
+        goal: "Find Search".into(),
+        mode: Mode::Guide,
+        commands: true,
+        spoken: false,
+    };
+    let first = start(&dir);
+    assert!(!ask(&dir, Request::Status).locked);
+    assert!(ask(&dir, Request::Halt).locked);
+    drop(first);
+    let _second = start(&dir);
+    assert!(ask(&dir, Request::Status).locked);
+    let refused = ask(&dir, submit()).error.unwrap();
+    assert!(refused.contains("Emergency stop is on"), "{refused}");
+    let status = ask(&dir, Request::Unlock);
+    assert!(status.error.is_none() && !status.locked && status.jobs.is_empty());
+}
+
+#[test]
+fn the_agent_reports_what_the_session_is_doing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("agent");
+    let _agent = start(&dir);
+    assert_eq!(ask(&dir, Request::Status).phase, Phase::Idle);
+    let status = ask(&dir, Request::Listening(true));
+    assert_eq!(status.phase, Phase::Listening);
+    assert!(status.activity.microphone && !status.activity.capture);
+    // Without the app, nothing listens any more.
+    let until = Instant::now() + Duration::from_secs(12);
+    while ask(&dir, Request::Ping).phase != Phase::Idle {
+        assert!(Instant::now() < until, "a closed app still listens");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn schedules_survive_a_process_restart() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("agent");
-    let start = || {
-        let mut agent = Agent(
-            Command::new(env!("CARGO_BIN_EXE_skyhand-daemon"))
-                .env("SKYHAND_HOME", &dir)
-                .spawn()
-                .unwrap(),
-        );
-        let until = Instant::now() + Duration::from_secs(10);
-        while connect(&dir).is_err() {
-            assert_eq!(
-                agent.0.try_wait().unwrap(),
-                None,
-                "daemon exited during startup"
-            );
-            assert!(Instant::now() < until, "daemon never became ready");
-            thread::sleep(Duration::from_millis(20));
-        }
-        agent
-    };
+    let start = || start(&dir);
     let send = |req: Request| {
-        let (mut stream, key) = connect(&dir).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        writeln!(stream, "{}", serde_json::to_string(&(key, req)).unwrap()).unwrap();
-        let status: Status = serde_json::from_reader(stream).unwrap();
+        let status = ask(&dir, req);
         assert!(status.error.is_none());
         status
     };

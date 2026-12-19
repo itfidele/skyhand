@@ -143,7 +143,7 @@ impl Store {
             {
                 self.enqueue(&Task {
                     goal,
-                    mode: Mode::Act,
+                    mode: Mode::Control,
                     unattended: true,
                     ..Default::default()
                 })?;

@@ -131,6 +131,25 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Whether an emergency stop is on. It also holds after a restart.
+    pub fn locked(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE id=2)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn lock(&self, on: bool) -> Result<()> {
+        self.conn.execute(
+            if on {
+                "INSERT OR REPLACE INTO settings VALUES(2,'emergency stop')"
+            } else {
+                "DELETE FROM settings WHERE id=2"
+            },
+            [],
+        )?;
+        Ok(())
+    }
     pub fn enqueue(&self, t: &Task) -> Result<i64> {
         ensure!(
             !t.goal.trim().is_empty() && t.goal.len() <= 8192,
@@ -206,6 +225,14 @@ mod tests {
         prefs.local_only = true;
         db.save_settings(&prefs).unwrap();
         assert!(db.settings().unwrap().local_only);
+        // The emergency stop is separate, so saving preferences cannot clear it.
+        assert!(!db.locked().unwrap());
+        db.lock(true).unwrap();
+        db.lock(true).unwrap();
+        db.save_settings(&Settings::default()).unwrap();
+        assert!(db.locked().unwrap());
+        db.lock(false).unwrap();
+        assert!(!db.locked().unwrap() && !db.settings().unwrap().local_only);
     }
     #[cfg(unix)]
     #[test]

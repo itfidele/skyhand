@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use skyhand_core::{Action, Element, Mode, Observation, Task};
 
-const HELP: &str = "Try “Find Search” in Point, or “Click Search”, “Focus Name”, “Type hello”, “Scroll down”, “Open Calculator”, “Go back” or “Search for events near me” in Act.";
+const HELP: &str = "Try “Find Search” in Guide, or “Click Search”, “Focus Name”, “Type hello”, “Scroll down”, “Open Calculator”, “Go back” or “Search for events near me” in Control.";
 
 /// The trimmed command and an ASCII-lowercase copy. ASCII folding keeps byte
 /// offsets intact, so text can still be taken unchanged from the original.
@@ -24,8 +24,8 @@ fn command(task: &Task) -> Result<(&str, String)> {
 /// so the caller runs it without reading the screen.
 pub fn standalone(task: &Task) -> Result<Option<Action>> {
     let (goal, lower) = command(task)?;
-    // In Point, these words can only be the name of a visible control.
-    if task.mode == Mode::Point {
+    // In other modes, these words can only be about the visible window.
+    if task.mode != Mode::Control {
         return Ok(None);
     }
     let action = if let Some(query) = search(goal, &lower)? {
@@ -176,6 +176,10 @@ fn several(words: &str) -> bool {
 pub enum Spoken {
     /// Cancel running tasks and keep listening.
     Stop,
+    /// Turn off all input until the user turns it back on by hand.
+    Halt,
+    /// Change what Skyhand may do from now on.
+    Switch(Mode),
     /// Turn voice control off.
     Sleep,
     /// Bring Skyhand forward.
@@ -188,7 +192,50 @@ pub enum Spoken {
     Unknown,
 }
 
-const POINTERS: &[&str] = &["show me ", "point to ", "where is ", "find "];
+const POINTERS: &[&str] = &["show me ", "point to ", "where is ", "where's ", "find "];
+
+/// Questions that the screen answers without a model.
+const CONTENTS: &[&str] = &[
+    "what can i click",
+    "what can i click here",
+    "what is on screen",
+    "what is on the screen",
+    "what is on my screen",
+    "what's on screen",
+    "what's on the screen",
+    "what's on my screen",
+];
+
+/// “Guide mode”, “switch to guide mode”. Without “mode”, it could be an app.
+fn mode(lower: &str) -> Option<Mode> {
+    let name = strip(
+        lower,
+        &["switch to ", "go to ", "change to ", "turn on ", "use "],
+    )
+    .unwrap_or(lower)
+    .strip_suffix(" mode")?;
+    Mode::ALL
+        .into_iter()
+        .find(|mode| mode.name().eq_ignore_ascii_case(name))
+}
+
+/// Speech recognition can hear “emergency stock”. Stopping by mistake is safer
+/// than missing a stop.
+fn emergency(lower: &str) -> bool {
+    let mut words = lower.split([' ', ',', '.', '!']).filter(|w| !w.is_empty());
+    words.next() == Some("emergency")
+        && words.next().is_none_or(|word| word.starts_with("st"))
+        && words.next().is_none()
+}
+/// “Stop”, also when said several times in a hurry. Speech recognition can
+/// hear that as “stop and stop”.
+fn stop(lower: &str) -> bool {
+    let mut words = lower
+        .split([' ', ',', '.', '!'])
+        .filter(|w| !w.is_empty())
+        .peekable();
+    words.peek() == Some(&"stop") && words.all(|word| matches!(word, "stop" | "and"))
+}
 
 pub fn spoken(heard: &str) -> Spoken {
     // Speech recognition describes sounds in brackets.
@@ -199,21 +246,36 @@ pub fn spoken(heard: &str) -> Spoken {
     let (said, called) = addressed(heard);
     let text = tidy(said);
     let lower = text.to_ascii_lowercase();
+    if emergency(&lower) {
+        return Spoken::Halt;
+    }
+    if stop(&lower) {
+        return Spoken::Stop;
+    }
     match lower.as_str() {
         "" => return Spoken::Unknown,
-        "stop" | "stop it" | "stop that" | "stop now" => return Spoken::Stop,
+        "stop it" | "stop that" | "stop now" => return Spoken::Stop,
+        "just show me" | "just show me how" | "just show me how to do it" => {
+            return Spoken::Switch(Mode::Guide);
+        }
         "stop listening" | "go to sleep" | "turn off voice control" => return Spoken::Sleep,
         "open skyhand" | "show skyhand" | "show inbox" | "open inbox" | "open task inbox" => {
             return Spoken::Show;
         }
         _ => {}
     }
+    if let Some(mode) = mode(&lower) {
+        return Spoken::Switch(mode);
+    }
+    if CONTENTS.contains(&lower.as_str()) {
+        return Spoken::Run(text, Mode::Ask);
+    }
     // “Computer, find a flight” is a request. “Find Search” names a control.
     if !called && strip(&lower, POINTERS).is_some() {
-        return Spoken::Run(text, Mode::Point);
+        return Spoken::Run(text, Mode::Guide);
     }
     if acts(&lower) {
-        return Spoken::Run(text, Mode::Act);
+        return Spoken::Run(text, Mode::Control);
     }
     if called {
         Spoken::Ask(text)
@@ -260,7 +322,7 @@ fn tidy(said: &str) -> String {
     text
 }
 
-/// Whether this is worded like a command for Act.
+/// Whether this is worded like a command for Control.
 fn acts(lower: &str) -> bool {
     strip(
         lower,
@@ -345,14 +407,17 @@ pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
         "The active app has no open window. Open the app you want to use and try again."
     );
     let action = match task.mode {
-        Mode::Point => {
+        Mode::Ask => Action::Done {
+            summary: answer(obs, &lower)?,
+        },
+        Mode::Guide => {
             let name = strip(&lower, POINTERS)
                 .unwrap_or(&lower)
                 .trim_end_matches(['?', '.']);
             let el = target(obs, name, Intent::Point).map_err(|error| {
                 if acts(&lower) {
                     anyhow::anyhow!(
-                        "Point only highlights controls. Switch to Act for this command."
+                        "Guide only highlights controls. Switch to Control for this command."
                     )
                 } else {
                     error
@@ -363,7 +428,7 @@ pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
                 caption: el.label.trim().to_owned(),
             }
         }
-        Mode::Act => match lower.as_str() {
+        Mode::Control => match lower.as_str() {
             _ if let Some((_, dy)) = SCROLLS.iter().find(|(phrase, _)| *phrase == lower) => {
                 Action::Scroll { dy: *dy }
             }
@@ -385,6 +450,61 @@ pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
     };
     action.validate()?;
     Ok(action)
+}
+
+/// Answer from the names of visible controls. Anything else needs a model.
+fn answer(obs: &Observation, lower: &str) -> Result<String> {
+    let question = lower.trim_end_matches(['?', '.', ' ']);
+    if CONTENTS.contains(&question) {
+        let mut names: Vec<&str> = vec![];
+        for el in &obs.elements {
+            let name = el.label.trim();
+            if !el.secure && !name.is_empty() && !names.contains(&name) {
+                names.push(name)
+            }
+        }
+        ensure!(
+            !names.is_empty(),
+            "{} shares no control names. Choose a model in Brains to look at the window.",
+            obs.app
+        );
+        let more = match names.len().saturating_sub(12) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        names.truncate(12);
+        return Ok(format!("{} shows {}{more}.", obs.app, names.join(", ")));
+    }
+    if let Some(name) = strip(question, POINTERS) {
+        let el = target(obs, name, Intent::Point)?;
+        return Ok(format!(
+            "“{}” is {} of the screen, in {}.",
+            el.label.trim(),
+            place(el, obs),
+            obs.app
+        ));
+    }
+    if acts(question) {
+        bail!("Ask only answers questions. Switch to Control for this command.")
+    }
+    bail!(
+        "Built-in commands can answer “What can I click?” and “Where is Search?”. Choose a model in Brains for other questions."
+    )
+}
+
+/// Where a control is, in words. Positions are relative to the main display.
+fn place(el: &Element, obs: &Observation) -> &'static str {
+    let (x, y) = el.center();
+    let third = |at: i32, size: u32| match i64::from(at) * 3 / i64::from(size.max(1)) {
+        ..=0 => 0,
+        1 => 1,
+        _ => 2,
+    };
+    [
+        ["at the top left", "at the top", "at the top right"],
+        ["on the left", "in the middle", "on the right"],
+        ["at the bottom left", "at the bottom", "at the bottom right"],
+    ][third(y, obs.height)][third(x, obs.width)]
 }
 
 #[derive(Clone, Copy)]
@@ -566,7 +686,7 @@ mod tests {
             ("Find Save", 3),
         ] {
             assert!(
-                matches!(command(Mode::Point, goal, &obs), Ok(Action::Point {id, ..}) if id == expected)
+                matches!(command(Mode::Guide, goal, &obs), Ok(Action::Point {id, ..}) if id == expected)
             );
         }
         for goal in [
@@ -576,7 +696,7 @@ mod tests {
             "Scroll down",
             "Open Calculator",
         ] {
-            assert!(command(Mode::Point, goal, &obs).is_err(), "{goal}");
+            assert!(command(Mode::Guide, goal, &obs).is_err(), "{goal}");
         }
     }
 
@@ -584,43 +704,46 @@ mod tests {
     fn roles_disambiguate_but_duplicate_names_fail_closed() {
         let mut obs = screen();
         obs.elements[1].label = "Search".into();
-        for (mode, goal) in [(Mode::Point, "Find Search"), (Mode::Act, "Click Search")] {
+        for (mode, goal) in [
+            (Mode::Guide, "Find Search"),
+            (Mode::Control, "Click Search"),
+        ] {
             assert!(command(mode, goal, &obs).is_err());
         }
         assert_eq!(
-            command(Mode::Act, "Focus the Search field", &obs).unwrap(),
+            command(Mode::Control, "Focus the Search field", &obs).unwrap(),
             Action::Click { id: 1 }
         );
         assert_eq!(
-            command(Mode::Act, "Click on the Search button", &obs).unwrap(),
+            command(Mode::Control, "Click on the Search button", &obs).unwrap(),
             Action::Click { id: 2 }
         );
         // The current value is not part of a name.
         obs.elements[1].label = "Wi-Fi [1]".into();
         assert_eq!(
-            command(Mode::Act, "Click Wi-Fi", &obs).unwrap(),
+            command(Mode::Control, "Click Wi-Fi", &obs).unwrap(),
             Action::Click { id: 2 }
         );
         obs.elements[2].label = "Wi-Fi [0]".into();
-        assert!(command(Mode::Act, "Click Wi-Fi", &obs).is_err());
+        assert!(command(Mode::Control, "Click Wi-Fi", &obs).is_err());
         obs.elements[2].label = "Save".into();
         obs.elements[1].label = "Search field".into();
         assert_eq!(
-            command(Mode::Act, "Click Search field", &obs).unwrap(),
+            command(Mode::Control, "Click Search field", &obs).unwrap(),
             Action::Click { id: 1 }
         );
         obs.elements[0].secure = true;
-        assert!(command(Mode::Act, "Focus Search", &obs).is_err());
-        assert!(command(Mode::Act, "Type hello", &obs).is_err());
+        assert!(command(Mode::Control, "Focus Search", &obs).is_err());
+        assert!(command(Mode::Control, "Type hello", &obs).is_err());
     }
 
     #[test]
     fn explicit_sensitive_click_still_requires_approval() {
         let obs = screen();
-        let action = command(Mode::Act, "Click Send", &obs).unwrap();
+        let action = command(Mode::Control, "Click Send", &obs).unwrap();
         assert_eq!(action, Action::Click { id: 4 });
         assert!(matches!(
-            Policy::default().authorize(&action, &obs, Mode::Act),
+            Policy::default().authorize(&action, &obs, Mode::Control),
             Ok(Decision::Ask(_))
         ));
         for goal in [
@@ -631,7 +754,7 @@ mod tests {
             "Click Save and Send",
             "Press Send",
         ] {
-            assert!(command(Mode::Act, goal, &obs).is_err(), "{goal}");
+            assert!(command(Mode::Control, goal, &obs).is_err(), "{goal}");
         }
     }
 
@@ -643,7 +766,7 @@ mod tests {
             ("TYPE “Héllo  and goodbye!”", "Héllo  and goodbye!"),
         ] {
             assert_eq!(
-                command(Mode::Act, goal, &obs).unwrap(),
+                command(Mode::Control, goal, &obs).unwrap(),
                 Action::TypeText { text: text.into() }
             );
         }
@@ -657,12 +780,12 @@ mod tests {
             "Type sudo reboot",
             "Type ./script",
         ] {
-            assert!(command(Mode::Act, goal, &obs).is_err(), "{goal}");
+            assert!(command(Mode::Control, goal, &obs).is_err(), "{goal}");
         }
         obs.elements[1].focused = true;
-        assert!(command(Mode::Act, "Type hello", &obs).is_err());
+        assert!(command(Mode::Control, "Type hello", &obs).is_err());
         obs.elements[0].focused = false;
-        assert!(command(Mode::Act, "Type hello", &obs).is_err());
+        assert!(command(Mode::Control, "Type hello", &obs).is_err());
     }
 
     #[test]
@@ -679,7 +802,7 @@ mod tests {
             ("Look up “read and then click”", "read and then click"),
         ] {
             assert_eq!(
-                command(Mode::Act, goal, &desktop).unwrap(),
+                command(Mode::Control, goal, &desktop).unwrap(),
                 Action::WebSearch {
                     query: query.into()
                 }
@@ -691,22 +814,22 @@ mod tests {
             "Click Search",
             "Scroll down",
         ] {
-            assert!(command(Mode::Act, goal, &desktop).is_err(), "{goal}");
+            assert!(command(Mode::Control, goal, &desktop).is_err(), "{goal}");
         }
-        let error = command(Mode::Point, "Search for events", &screen()).unwrap_err();
-        assert!(error.to_string().contains("Switch to Act"));
+        let error = command(Mode::Guide, "Search for events", &screen()).unwrap_err();
+        assert!(error.to_string().contains("Switch to Control"));
         // A control named like a search is still reachable by its exact name.
         let mut obs = screen();
         obs.elements[1].label = "Search for events".into();
         assert_eq!(
-            command(Mode::Act, "Click Search for events", &obs).unwrap(),
+            command(Mode::Control, "Click Search for events", &obs).unwrap(),
             Action::Click { id: 2 }
         );
     }
 
     #[test]
     fn speech_becomes_a_command_only_when_it_is_worded_like_one() {
-        let act = |goal: &str| Spoken::Run(goal.into(), Mode::Act);
+        let act = |goal: &str| Spoken::Run(goal.into(), Mode::Control);
         for (heard, meaning) in [
             (" Scroll down.", act("Scroll down")),
             ("Click, Search.", act("Click Search")),
@@ -723,7 +846,7 @@ mod tests {
             ),
             (
                 "Where is settings?",
-                Spoken::Run("Where is settings".into(), Mode::Point),
+                Spoken::Run("Where is settings".into(), Mode::Guide),
             ),
             (
                 "Hey computer, book a table for two.",
@@ -770,7 +893,7 @@ mod tests {
             ("Press delete", "backspace"),
             ("Press space", "space"),
         ] {
-            let action = command(Mode::Act, goal, &obs);
+            let action = command(Mode::Control, goal, &obs);
             if keys.is_empty() {
                 assert!(action.is_err());
                 continue;
@@ -789,15 +912,15 @@ mod tests {
     fn scroll_and_open_are_bounded_and_cannot_replay() {
         let obs = screen();
         assert_eq!(
-            command(Mode::Act, "Scroll down", &obs).unwrap(),
+            command(Mode::Control, "Scroll down", &obs).unwrap(),
             Action::Scroll { dy: 240 }
         );
         assert_eq!(
-            command(Mode::Act, "Scroll up one page", &obs).unwrap(),
+            command(Mode::Control, "Scroll up one page", &obs).unwrap(),
             Action::Scroll { dy: -720 }
         );
         assert_eq!(
-            command(Mode::Act, "Open calculator", &obs).unwrap(),
+            command(Mode::Control, "Open calculator", &obs).unwrap(),
             Action::OpenApp {
                 name: "calculator".into()
             }
@@ -808,26 +931,114 @@ mod tests {
             "Open Calculator and click 5",
             "Open Calculator then click 5",
         ] {
-            assert!(command(Mode::Act, goal, &obs).is_err(), "{goal}");
+            assert!(command(Mode::Control, goal, &obs).is_err(), "{goal}");
         }
         // Any app can be named, so the policy has to refuse the unsafe ones.
         for goal in ["Open Terminal", "Open cmd.exe", "Switch to Keychain Access"] {
-            let action = command(Mode::Act, goal, &obs).unwrap();
+            let action = command(Mode::Control, goal, &obs).unwrap();
             assert!(
                 Policy::default()
-                    .authorize(&action, &obs, Mode::Act)
+                    .authorize(&action, &obs, Mode::Control)
                     .is_err(),
                 "{goal}"
             );
         }
         let mut task = Task {
             goal: "Click Send".into(),
-            mode: Mode::Act,
+            mode: Mode::Control,
             steps: vec!["Click Send in Notes".into()],
             ..Default::default()
         };
         assert!(matches!(next(&task, &obs), Ok(Action::Done { .. })));
         task.in_flight = Some("Click Send".into());
         assert!(next(&task, &obs).is_err());
+    }
+
+    #[test]
+    fn ask_answers_from_the_screen_and_refuses_the_rest() {
+        let mut obs = screen();
+        (obs.width, obs.height) = (1500, 900);
+        (obs.elements[1].x, obs.elements[1].y) = (1400, 20);
+        let ask = |goal: &str, obs: &Observation| match command(Mode::Ask, goal, obs) {
+            Ok(Action::Done { summary }) => summary,
+            Ok(other) => panic!("{goal}: {other:?}"),
+            Err(error) => format!("refused: {error}"),
+        };
+        assert_eq!(
+            ask("What can I click?", &obs),
+            "Notes shows Search, Settings, Save, Send, Search history."
+        );
+        for goal in ["Where is Settings?", "Find Settings", "where's settings"] {
+            assert_eq!(
+                ask(goal, &obs),
+                "“Settings” is at the top right of the screen, in Notes."
+            );
+        }
+        for goal in ["Click Save", "Open Safari", "Type hello", "Copy"] {
+            let reply = ask(goal, &obs);
+            assert!(reply.contains("Switch to Control"), "{reply}");
+        }
+        assert!(ask("Summarize this page", &obs).contains("Choose a model"));
+        // A long list stays short, and repeats are named once.
+        for i in 0..40 {
+            obs.elements.push(Element {
+                id: 100 + i,
+                label: format!("Item {}", i / 2),
+                ..Default::default()
+            });
+        }
+        assert!(ask("What's on the screen?", &obs).ends_with("and 13 more."));
+        obs.elements.clear();
+        assert!(ask("What can I click?", &obs).contains("shares no control names"));
+    }
+
+    #[test]
+    fn voice_changes_the_mode_and_stops_everything() {
+        for (heard, mode) in [
+            ("Guide mode.", Mode::Guide),
+            ("Switch to control mode", Mode::Control),
+            ("Computer, ask mode.", Mode::Ask),
+            ("Just show me how to do it.", Mode::Guide),
+        ] {
+            assert_eq!(spoken(heard), Spoken::Switch(mode), "{heard}");
+        }
+        for heard in [
+            "Emergency stop!",
+            "Emergency. Stop.",
+            "Emergency stock.",
+            "Emergency!",
+            "Computer, emergency stop.",
+        ] {
+            assert_eq!(spoken(heard), Spoken::Halt, "{heard}");
+        }
+        for heard in [
+            "Stop.",
+            "Stop, stop, stop!",
+            "Stop. Stop.",
+            "Stop and stop.",
+        ] {
+            assert_eq!(spoken(heard), Spoken::Stop, "{heard}");
+        }
+        // Words that only contain the phrase are not an emergency.
+        for heard in ["Emergency contacts", "The emergency stop button"] {
+            assert_eq!(spoken(heard), Spoken::Unknown, "{heard}");
+        }
+        assert_eq!(
+            spoken("Find Emergency stop"),
+            Spoken::Run("Find Emergency stop".into(), Mode::Guide)
+        );
+        assert_eq!(
+            spoken("What can I click?"),
+            Spoken::Run("What can I click".into(), Mode::Ask)
+        );
+        // These are still an app and a control.
+        assert_eq!(
+            spoken("Switch to Finder"),
+            Spoken::Run("Switch to Finder".into(), Mode::Control)
+        );
+        assert_eq!(
+            spoken("Find dark mode"),
+            Spoken::Run("Find dark mode".into(), Mode::Guide)
+        );
     }
 }

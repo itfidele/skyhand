@@ -1,16 +1,18 @@
 use anyhow::{Context, Result};
-use skyhand_core::{PRODUCT, VERSION};
-use skyhand_mcp::{Session, protocol};
+use skyhand_core::{Mode, PRODUCT, VERSION};
+use skyhand_mcp as protocol;
+use skyhand_session::Session;
 use std::io::IsTerminal;
 
 const HELP: &str = "Usage: skyhand <command>
 
   doctor [--local-only]       Check permissions, data directory and available models
   brains [--local-only]       List available providers
-  run <task> [--act]          Point to controls or opt into desktop input
+  run <task> [--ask | --control]   Highlight a control. Use --ask to get an
+                              answer instead, or --control to allow input
       [--brain <id>] [--local-only] [--share-screen-with <id>]
-  schedule <task> --cron <expression>   Schedule an ACT task
-  mcp [--http <port>] [--act]           Serve MCP over stdio or loopback HTTP
+  schedule <task> --cron <expression>   Schedule a Control task
+  mcp [--http <port>] [--ask | --control]   Serve MCP over stdio or loopback HTTP
   -V, --version               Print the installed version
   -h, --help                  Show this help
 
@@ -39,11 +41,15 @@ fn main() -> Result<()> {
     let mut session = Session::default();
     session.settings = skyhand_core::store::Store::open()?.settings()?;
     session.settings.local_only |= flag("--local-only");
-    if flag("--act") {
-        session.task.mode = skyhand_core::Mode::Act;
-        if args[0] == "mcp" {
-            session.attach()?;
-        }
+    // Earlier versions called this option --act.
+    session.task.mode = match (flag("--ask"), flag("--control") || flag("--act")) {
+        (true, true) => anyhow::bail!("Choose either --ask or --control"),
+        (true, false) => Mode::Ask,
+        (false, true) => Mode::Control,
+        (false, false) => Mode::Guide,
+    };
+    if session.task.mode == Mode::Control && args[0] == "mcp" {
+        session.attach()?;
     }
     match args[0].as_str() {
         "doctor" | "brains" => {
@@ -60,13 +66,16 @@ fn main() -> Result<()> {
                     session.settings.login,
                     session.settings.local_only
                 );
+                if skyhand_core::store::Store::open()?.locked()? {
+                    println!("{}", skyhand_session::lock::EMERGENCY);
+                }
             }
             println!("{}   Built-in commands (offline)", skyhand_core::COMMANDS);
             if args[0] == "doctor" && session.settings.pinned == skyhand_core::COMMANDS {
                 println!("Run skyhand brains to discover optional models.");
                 return Ok(());
             }
-            let brains = skyhand_mcp::ordered(
+            let brains = skyhand_session::ordered(
                 skyhand_brains::discover(session.settings.local_only),
                 &session.settings.order,
                 &session.settings.pinned,

@@ -15,6 +15,9 @@ pub struct Arbiter {
     stop: Arc<AtomicBool>,
     last: Arc<AtomicU64>,
     origin: Instant,
+    /// Emergency stops so far, and how many of them the user has cleared.
+    halts: Arc<AtomicU64>,
+    cleared: Arc<AtomicU64>,
 }
 impl Default for Arbiter {
     fn default() -> Self {
@@ -23,6 +26,8 @@ impl Default for Arbiter {
             stop: Default::default(),
             last: Default::default(),
             origin: Instant::now(),
+            halts: Default::default(),
+            cleared: Default::default(),
         }
     }
 }
@@ -38,9 +43,27 @@ impl Arbiter {
     pub fn generation(&self) -> u64 {
         self.epoch.load(SeqCst)
     }
-    pub fn stopped(&self) -> bool {
-        self.stop.load(SeqCst)
+    /// Stop at once and stay stopped. Unlike `interrupt`, starting another task
+    /// does not clear it. Only the user can, with `reactivate`.
+    pub fn halt(&self) {
+        self.halts.fetch_add(1, SeqCst);
+        self.interrupt(true);
     }
+    pub fn halts(&self) -> u64 {
+        self.halts.load(SeqCst)
+    }
+    pub fn halted(&self) -> bool {
+        self.halts() > self.cleared.load(SeqCst)
+    }
+    /// Clear the emergency stops that the user has seen. A newer one, pressed
+    /// in the meantime, still holds. Work that was running stays stopped.
+    pub fn reactivate(&self, seen: u64) {
+        self.cleared.fetch_max(seen, SeqCst);
+    }
+    pub fn stopped(&self) -> bool {
+        self.stop.load(SeqCst) || self.halted()
+    }
+    /// Clear an ordinary stop before new work.
     pub fn fresh(&self) {
         self.stop.store(false, SeqCst)
     }
@@ -186,6 +209,10 @@ impl Policy {
                 && !obs.elements.iter().any(|e| e.focused && e.secure),
             "Protected app or field"
         );
+        ensure!(
+            mode != Mode::Ask || !matches!(action, Action::Point { .. }),
+            "Highlighting is off in Ask mode"
+        );
         if matches!(
             action,
             Action::Point { .. }
@@ -195,7 +222,11 @@ impl Policy {
         ) {
             return Ok(Decision::Allow);
         }
-        ensure!(mode == Mode::Act, "Input is disabled in Point mode");
+        ensure!(
+            mode == Mode::Control,
+            "Input is off in {} mode",
+            mode.name()
+        );
         let context = format!(
             "{} {}",
             obs.title,
@@ -310,6 +341,26 @@ impl Policy {
 mod tests {
     use super::*;
     #[test]
+    fn an_emergency_stop_outlasts_new_work_until_the_user_clears_it() {
+        let driver = Arbiter::default();
+        let before = driver.generation();
+        driver.halt();
+        assert!(driver.halted() && driver.check(before).is_err());
+        driver.fresh();
+        assert!(driver.stopped(), "new work cleared an emergency stop");
+        let seen = driver.halts();
+        // Pressed again while the first one was being cleared.
+        driver.halt();
+        driver.reactivate(seen);
+        assert!(driver.halted());
+        driver.reactivate(driver.halts());
+        assert!(!driver.halted());
+        // What was running must not continue on its own.
+        assert!(driver.stopped());
+        driver.fresh();
+        assert!(driver.check(driver.generation()).is_ok());
+    }
+    #[test]
     fn generation_and_stop() {
         let driver = Arbiter::default();
         let old = driver.generation();
@@ -356,10 +407,16 @@ mod tests {
         let search = Action::WebSearch {
             query: "events near me".into(),
         };
-        assert_eq!(decide(&open("Finder"), Mode::Act).unwrap(), Decision::Allow);
-        assert!(matches!(decide(&search, Mode::Act), Ok(Decision::Ask(_))));
+        assert_eq!(
+            decide(&open("Finder"), Mode::Control).unwrap(),
+            Decision::Allow
+        );
+        assert!(matches!(
+            decide(&search, Mode::Control),
+            Ok(Decision::Ask(_))
+        ));
         for action in [open("Notes"), open("Terminal")] {
-            assert!(decide(&action, Mode::Act).is_err());
+            assert!(decide(&action, Mode::Control).is_err());
         }
         for action in [
             Action::Key { key: "tab".into() },
@@ -367,10 +424,10 @@ mod tests {
             Action::TypeText { text: "x".into() },
             Action::Click { id: 1 },
         ] {
-            assert!(decide(&action, Mode::Act).is_err(), "{action:?}");
+            assert!(decide(&action, Mode::Control).is_err(), "{action:?}");
         }
         for action in [open("Finder"), search] {
-            assert!(decide(&action, Mode::Point).is_err());
+            assert!(decide(&action, Mode::Guide).is_err());
         }
     }
     #[test]
@@ -430,21 +487,21 @@ mod tests {
             o.elements[0].label = label.into();
             let a = Action::Click { id: 1 };
             assert!(matches!(
-                policy.authorize(&a, &o, Mode::Act),
+                policy.authorize(&a, &o, Mode::Control),
                 Ok(Decision::Ask(_))
             ));
-            assert!(policy.authorize(&a, &o, Mode::Point).is_err());
+            assert!(policy.authorize(&a, &o, Mode::Guide).is_err());
         }
         o.elements[0].label = "Verify you are human".into();
         assert!(
             policy
-                .authorize(&Action::Click { id: 1 }, &o, Mode::Act)
+                .authorize(&Action::Click { id: 1 }, &o, Mode::Control)
                 .is_err()
         );
         o.elements[0].secure = true;
         assert!(
             policy
-                .authorize(&Action::TypeText { text: "x".into() }, &o, Mode::Act)
+                .authorize(&Action::TypeText { text: "x".into() }, &o, Mode::Control)
                 .is_err()
         );
     }

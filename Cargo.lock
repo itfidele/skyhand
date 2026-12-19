@@ -5875,9 +5875,9 @@ dependencies = [
  "skyhand-core",
  "skyhand-daemon",
  "skyhand-inference",
- "skyhand-mcp",
  "skyhand-overlay",
  "skyhand-perception",
+ "skyhand-session",
  "unicode-segmentation",
  "windows-sys 0.61.2",
 ]
@@ -5911,6 +5911,7 @@ dependencies = [
  "skyhand-mcp",
  "skyhand-overlay",
  "skyhand-perception",
+ "skyhand-session",
 ]
 
 [[package]]
@@ -5948,6 +5949,7 @@ dependencies = [
  "skyhand-mcp",
  "skyhand-overlay",
  "skyhand-perception",
+ "skyhand-session",
  "tempfile",
 ]
 
@@ -5974,15 +5976,9 @@ name = "skyhand-mcp"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "rand 0.9.5",
- "serde",
  "serde_json",
- "skyhand-actuation",
- "skyhand-brains",
  "skyhand-core",
- "skyhand-overlay",
- "skyhand-perception",
 ]
 
 [[package]]
@@ -6022,6 +6018,24 @@ dependencies = [
  "windows-capture",
  "x11rb",
  "zbus 6.6.0",
+]
+
+[[package]]
+name = "skyhand-session"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "skyhand-actuation",
+ "skyhand-brains",
+ "skyhand-core",
+ "skyhand-mcp",
+ "skyhand-overlay",
+ "skyhand-perception",
+ "tempfile",
 ]
 
 [[package]]

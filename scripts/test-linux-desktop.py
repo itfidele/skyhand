@@ -185,8 +185,13 @@ def main(binary, screenshot=None):
         subprocess.run(["xdotool", "key", "alt+Escape"], check=True)
         time.sleep(0.3)
         ok, detail = s.call("ui_tree")
-        assert not ok and "topped" in json.dumps(detail), detail
-        print("ok  stops on Alt+Escape")
+        assert not ok and "Emergency stop" in json.dumps(detail), detail
+        again = subprocess.run(
+            [binary, "run", "Open Files", "--control", "--brain", "commands"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+            env={**os.environ, "SKYHAND_HOME": str(work / "stop")})
+        assert again.returncode != 0 and "Emergency stop" in again.stderr, again
+        print("ok  stops on Alt+Escape and stays stopped")
         window.terminate()
 
         app("Login")

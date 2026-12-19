@@ -136,12 +136,30 @@ impl Policy {
             && (self.allow.is_empty() || self.allow.iter().any(|p| p.eq_ignore_ascii_case(app)))
     }
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+/// What the user allows, from least to most. Saved tasks and older versions use
+/// the names in quotes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Mode {
+    /// Read the screen and answer. Never highlight, click or type.
     #[default]
-    Point,
-    Act,
+    #[serde(rename = "ask")]
+    Ask,
+    /// Highlight where to look. The user does the rest.
+    #[serde(rename = "point")]
+    Guide,
+    /// Click, type and open apps, within the safety policy.
+    #[serde(rename = "act")]
+    Control,
+}
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::Ask, Self::Guide, Self::Control];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Guide => "Guide",
+            Self::Control => "Control",
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -218,10 +236,16 @@ pub struct Task {
 }
 impl Task {
     pub fn prompt(&self) -> String {
-        let choices = if self.mode == Mode::Point {
-            r#"POINT only. Return {"action":"point","id":1,"caption":"where to look"}. Never click. If unavailable explain via done."#
-        } else {
-            r#"ACT. Choose one of {"action":"click","id":1}, {"action":"key","key":"enter"}, {"action":"type_text","text":"value"}, {"action":"scroll","dy":240}, {"action":"open_app","name":"Finder"}, {"action":"web_search","query":"words from the task"}, {"action":"wait_for_change"}. If the app is Desktop, no window is open. Start with open_app or web_search. Use point only for guidance."#
+        let choices = match self.mode {
+            Mode::Ask => {
+                r#"ASK mode. Answer from the observation and change nothing. Return {"action":"done","summary":"the answer in one to three short sentences"}. If the observation does not contain the answer, say so in the summary. Never click, type or highlight."#
+            }
+            Mode::Guide => {
+                r#"GUIDE mode. Return {"action":"point","id":1,"caption":"where to look"}. Never click. If unavailable explain via done."#
+            }
+            Mode::Control => {
+                r#"CONTROL mode. Choose one of {"action":"click","id":1}, {"action":"key","key":"enter"}, {"action":"type_text","text":"value"}, {"action":"scroll","dy":240}, {"action":"open_app","name":"Finder"}, {"action":"web_search","query":"words from the task"}, {"action":"wait_for_change"}. If the app is Desktop, no window is open. Start with open_app or web_search. Use point only for guidance."#
+            }
         };
         format!(
             "{GUARD}\nTask: {:?}\nHistory: {:?}\n{choices} Use only visible element IDs. If you need pixels request {{\"action\":\"screenshot\"}}. After verifying success in the observation, return {{\"action\":\"done\",\"summary\":\"what you observed\"}}. Return exactly one JSON object.",
@@ -245,6 +269,29 @@ mod tests {
         ] {
             assert!(Action::parse(bad).is_err())
         }
+    }
+    #[test]
+    fn modes_keep_their_saved_names_and_order() {
+        for (mode, saved) in Mode::ALL
+            .into_iter()
+            .zip(["\"ask\"", "\"point\"", "\"act\""])
+        {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), saved);
+            assert_eq!(serde_json::from_str::<Mode>(saved).unwrap(), mode);
+        }
+        assert_eq!(Task::default().mode, Mode::Ask);
+        assert!(Mode::Ask < Mode::Guide && Mode::Guide < Mode::Control);
+        // Only Control may offer input to a model.
+        let prompt = |mode| {
+            Task {
+                mode,
+                ..Default::default()
+            }
+            .prompt()
+        };
+        assert!(!prompt(Mode::Ask).contains(r#""action":"point""#));
+        assert!(!prompt(Mode::Guide).contains(r#""action":"click""#));
+        assert!(prompt(Mode::Control).contains(r#""action":"click""#));
     }
     #[test]
     fn protected() {

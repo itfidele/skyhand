@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 skyhand-core.workspace = true
 skyhand-mcp.workspace = true
+skyhand-session.workspace = true
 skyhand-brains.workspace = true
 skyhand-overlay.workspace = true
 skyhand-perception.workspace = true

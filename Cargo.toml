@@ -17,6 +17,7 @@ skyhand-actuation = { path = "crates/actuation" }
 skyhand-overlay = { path = "crates/overlay" }
 skyhand-brains = { path = "crates/brains" }
 skyhand-mcp = { path = "crates/mcp" }
+skyhand-session = { path = "crates/session" }
 anyhow = "1"
 serde = {version = "1", features = ["derive"]}
 serde_json = "1"

@@ -6,6 +6,10 @@ use skyhand_core::{
     safety::Arbiter,
     store::{Record, Settings, Store, home, home_path},
 };
+use skyhand_session::{
+    lock,
+    state::{Activity, Controller, Event, Phase},
+};
 #[cfg(windows)]
 use std::net::{TcpListener as Listener, TcpStream as Stream};
 #[cfg(unix)]
@@ -14,7 +18,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -41,7 +45,15 @@ pub enum Request {
         updated: i64,
     },
     Stop,
+    /// Stop, and refuse new work until `Unlock`.
+    Halt,
+    /// The user turned control back on after an emergency stop.
+    Unlock,
     Interrupt(String),
+    /// Continue the running task in another mode.
+    Switch(Mode),
+    /// Whether the app has the microphone on.
+    Listening(bool),
     Schedule(String, String),
     Remove(i64),
 }
@@ -52,6 +64,13 @@ pub struct Status {
     pub error: Option<String>,
     #[serde(default)]
     pub version: String,
+    #[serde(default)]
+    pub phase: Phase,
+    #[serde(default)]
+    pub activity: Activity,
+    /// An emergency stop is on.
+    #[serde(default)]
+    pub locked: bool,
 }
 impl Status {
     /// An update replaces the files, but the agent keeps running the old code.
@@ -155,11 +174,42 @@ pub fn start() -> Result<()> {
 struct Control {
     active: Arc<Mutex<Option<Active>>>,
     ui: Arc<Mutex<Option<Instant>>>,
+    session: Controller,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+}
+impl Control {
+    /// Start new work now instead of at the next check of the queue.
+    fn wake(&self) {
+        *self.wake.0.lock().unwrap() = true;
+        self.wake.1.notify_one();
+    }
+    fn wait(&self, limit: Duration) {
+        let ready = self.wake.0.lock().unwrap();
+        let (mut ready, _) = self
+            .wake
+            .1
+            .wait_timeout_while(ready, limit, |ready| !*ready)
+            .unwrap();
+        *ready = false;
+    }
 }
 struct Active {
     id: i64,
     driver: Arbiter,
-    correction: Option<String>,
+    mode: Mode,
+    change: Option<Change>,
+}
+/// What the user changed while the task was running. It restarts with it.
+enum Change {
+    Correction(String),
+    Mode(Mode),
+}
+impl Active {
+    fn change(&mut self, change: Change, session: &Controller) {
+        self.change = Some(change);
+        self.driver.interrupt(true);
+        session.interrupt();
+    }
 }
 fn ui_running(ctl: &Control) -> bool {
     ctl.ui
@@ -167,11 +217,12 @@ fn ui_running(ctl: &Control) -> bool {
         .unwrap()
         .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
 }
-fn stop(db: &Store, active: &mut Option<Active>) -> Result<()> {
+fn stop(db: &Store, active: &mut Option<Active>, session: &Controller) -> Result<()> {
     if let Some(task) = active {
-        task.correction = None;
+        task.change = None;
         task.driver.interrupt(true);
     }
+    session.stop();
     db.conn.execute("UPDATE tasks SET state='stopped' WHERE state IN ('queued','paused','running','approval','approved','restart')",[])?;
     Ok(())
 }
@@ -184,13 +235,32 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 ..Default::default()
             });
         }
-        Request::Stop => stop(db, &mut ctl.active.lock().unwrap())?,
+        Request::Stop => stop(db, &mut ctl.active.lock().unwrap(), &ctl.session)?,
+        Request::Halt => {
+            // Stop first. Saving the lock can fail, and stopping must not.
+            let stopped = stop(db, &mut ctl.active.lock().unwrap(), &ctl.session);
+            lock::halt(db)?;
+            stopped?
+        }
+        Request::Unlock => lock::reactivate(db)?,
+        Request::Listening(on) => ctl.session.microphone(on),
+        Request::Switch(mode) => {
+            let mut active = ctl.active.lock().unwrap();
+            if let Some(task) = active.as_mut()
+                && task.mode != mode
+                && !task.driver.stopped()
+                && db.get(task.id)?.state == "running"
+            {
+                task.change(Change::Mode(mode), &ctl.session);
+            }
+        }
         Request::Submit {
             goal,
             mode,
             commands,
             spoken,
         } => {
+            ensure!(!db.locked()?, lock::EMERGENCY);
             db.enqueue(&Task {
                 goal,
                 mode,
@@ -204,6 +274,7 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 },
                 ..Task::default()
             })?;
+            ctl.wake();
         }
         Request::Interrupt(text) => {
             ensure!(
@@ -216,14 +287,14 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 !task.driver.stopped() && db.get(task.id)?.state == "running",
                 "Task is no longer running"
             );
-            task.correction = Some(text);
-            task.driver.interrupt(true);
+            task.change(Change::Correction(text), &ctl.session);
         }
         Request::Review {
             id,
             approve,
             updated,
         } => {
+            ensure!(!approve || !db.locked()?, lock::EMERGENCY);
             let next = if approve { "approved" } else { "denied" };
             ensure!(
                 db.conn.execute(
@@ -234,6 +305,7 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 "This request expired or was already resolved"
             );
             db.log(id, next)?;
+            ctl.wake();
         }
         Request::Schedule(goal, expression) => {
             db.schedule(&goal, &expression)?;
@@ -248,6 +320,9 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
         schedules: db.schedules()?,
         error: None,
         version: VERSION.into(),
+        phase: ctl.session.phase(),
+        activity: ctl.session.activity(),
+        locked: db.locked()?,
     })
 }
 fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Result<()> {
@@ -316,10 +391,11 @@ fn authorize_pdf_rule(prefs: &Settings, unattended: bool, idle: f64) -> Result<(
 
 fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
     let id = r.id;
-    let mut session = skyhand_mcp::Session::default();
+    let mut session = skyhand_session::Session::default();
     session.task = r.task;
     session.settings = db.settings()?;
     session.id = Some(id);
+    session.control = ctl.session.clone();
     let attached = session.attach();
     {
         let mut active = ctl.active.lock().unwrap();
@@ -335,11 +411,13 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
         *active = Some(Active {
             id,
             driver: session.driver.clone(),
-            correction: None,
+            mode: session.task.mode,
+            change: None,
         });
     }
     // A disabled rule must never fall through to an unconstrained AI task.
-    if session.task.goal.trim().eq_ignore_ascii_case(PDF_RULE) && session.task.mode == Mode::Act {
+    if session.task.goal.trim().eq_ignore_ascii_case(PDF_RULE) && session.task.mode == Mode::Control
+    {
         let unattended = session.task.unattended;
         let authorize = || {
             authorize_pdf_rule(
@@ -376,17 +454,21 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
     }
     let result = session.resume(r.state == "approved");
     let mut active = ctl.active.lock().unwrap();
-    if let Some(instruction) = active.take().and_then(|a| a.correction) {
-        session
-            .task
-            .goal
-            .push_str(&format!("\nUser correction: {instruction}"));
+    if let Some(change) = active.take().and_then(|a| a.change) {
+        match change {
+            Change::Correction(text) => session
+                .task
+                .goal
+                .push_str(&format!("\nUser correction: {text}")),
+            Change::Mode(mode) => session.task.mode = mode,
+        }
         session.task.held = None;
         session.task.summary.clear();
         db.conn.execute(
             "UPDATE tasks SET data=?,state='restart' WHERE id=? AND state='stopped'",
             (serde_json::to_string(&session.task)?, id),
         )?;
+        ctl.wake();
         return Ok(());
     }
     drop(active);
@@ -396,9 +478,16 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
     if session.state == "done"
         && session.settings.voice
         && !session.task.spoken
-        && let Err(e) = skyhand_inference::speak(&session.task.summary)
+        && session.report(Event::Speak).is_ok()
     {
-        db.log(id, &format!("Audio unavailable · {e}"))?;
+        // Stop ends the playback too, by retiring this run.
+        let spoken = skyhand_inference::speak(&session.task.summary, || {
+            ctl.session.phase() != Phase::Speaking
+        });
+        let _ = session.report(Event::Finish);
+        if let Err(e) = spoken {
+            db.log(id, &format!("Audio unavailable · {e}"))?;
+        }
     }
     if let Err(e) = result
         && db.get(id)?.state == "running"
@@ -487,7 +576,7 @@ fn worker(ctl: Control) -> Result<()> {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(350));
+        ctl.wait(Duration::from_millis(350));
     }
 }
 pub fn serve() -> Result<()> {
@@ -527,7 +616,7 @@ pub fn serve() -> Result<()> {
     #[cfg(windows)]
     let (listener, secret) = {
         let listener = Listener::bind(("127.0.0.1", 0))?;
-        let token = skyhand_mcp::protocol::token();
+        let token = skyhand_mcp::token();
         fs::write(
             root.join("agent.endpoint"),
             serde_json::to_vec(&(listener.local_addr()?.port(), &token))?,
@@ -542,17 +631,20 @@ pub fn serve() -> Result<()> {
     thread::spawn(move || {
         let db = watchdog_db;
         let mut last = Instant::now() - Duration::from_secs(5);
+        let mut halted = false;
         loop {
             if work.is_finished() {
                 std::process::exit(1)
             }
             {
                 let mut active = watchdog.active.lock().unwrap();
-                if active
-                    .as_ref()
-                    .is_some_and(|a| a.driver.stopped() && a.correction.is_none())
+                let before = std::mem::replace(&mut halted, lock::halted());
+                if (halted && !before)
+                    || active
+                        .as_ref()
+                        .is_some_and(|a| a.driver.stopped() && a.change.is_none())
                 {
-                    let _ = stop(&db, &mut active);
+                    let _ = stop(&db, &mut active, &watchdog.session);
                 }
             }
             if last.elapsed() > Duration::from_secs(3) {
@@ -561,6 +653,15 @@ pub fn serve() -> Result<()> {
                     .unwrap_or_default();
                 let _ = db.tick(&app);
                 let _ = expire(&db);
+                // Work that comes due during an emergency stop must not all
+                // start at once when the user turns control back on.
+                if db.locked().unwrap_or(true) {
+                    let _ = stop(&db, &mut watchdog.active.lock().unwrap(), &watchdog.session);
+                }
+                // The app is gone, and its microphone with it.
+                if !ui_running(&watchdog) {
+                    watchdog.session.microphone(false);
+                }
                 last = Instant::now();
             }
             thread::sleep(Duration::from_millis(40));
@@ -582,7 +683,7 @@ mod tests {
             .enqueue(&Task {
                 goal: PDF_RULE.to_owned(),
                 unattended: true,
-                mode: Mode::Act,
+                mode: Mode::Control,
                 ..Default::default()
             })
             .unwrap();
@@ -703,5 +804,82 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn an_emergency_stop_refuses_new_work_until_the_user_returns() {
+        let db = Store::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let ctl = Control::default();
+        let submit = || Request::Submit {
+            goal: "Open Safari".into(),
+            mode: Mode::Control,
+            commands: true,
+            spoken: true,
+        };
+        let id = handle(&db, &ctl, submit()).unwrap().jobs[0].id;
+        let status = handle(&db, &ctl, Request::Halt).unwrap();
+        assert!(status.locked);
+        assert_eq!(status.jobs[0].state, "stopped");
+        assert!(handle(&db, &ctl, submit()).is_err());
+        // An earlier approval cannot start it either.
+        db.conn
+            .execute("UPDATE tasks SET state='approval'", [])
+            .unwrap();
+        let review = |approve| Request::Review {
+            id,
+            approve,
+            updated: db.get(id).unwrap().updated,
+        };
+        assert!(handle(&db, &ctl, review(true)).is_err());
+        assert!(handle(&db, &ctl, review(false)).is_ok());
+        assert!(!handle(&db, &ctl, Request::Unlock).unwrap().locked);
+        assert!(handle(&db, &ctl, submit()).is_ok());
+    }
+
+    #[test]
+    fn changing_the_mode_restarts_only_the_running_task() {
+        let db = Store::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let ctl = Control::default();
+        // Nothing is running, so there is nothing to change.
+        handle(&db, &ctl, Request::Switch(Mode::Guide)).unwrap();
+        let id = db
+            .enqueue(&Task {
+                goal: "Turn on dark mode".into(),
+                mode: Mode::Control,
+                ..Default::default()
+            })
+            .unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='running'", [])
+            .unwrap();
+        let driver = Arbiter::default();
+        *ctl.active.lock().unwrap() = Some(Active {
+            id,
+            driver: driver.clone(),
+            mode: Mode::Control,
+            change: None,
+        });
+        let run = ctl.session.begin();
+        handle(&db, &ctl, Request::Switch(Mode::Control)).unwrap();
+        assert!(!driver.stopped());
+        let status = handle(&db, &ctl, Request::Switch(Mode::Guide)).unwrap();
+        assert_eq!(status.phase, Phase::Interrupted);
+        assert!(driver.stopped() && ctl.session.apply(run, Event::Act).is_err());
+        let active = ctl.active.lock().unwrap();
+        assert!(matches!(
+            active.as_ref().unwrap().change,
+            Some(Change::Mode(Mode::Guide))
+        ));
+    }
+
+    #[test]
+    fn new_work_wakes_the_worker() {
+        let ctl = Control::default();
+        let other = ctl.clone();
+        let start = Instant::now();
+        let waiting = thread::spawn(move || other.wait(Duration::from_secs(20)));
+        ctl.wake();
+        waiting.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

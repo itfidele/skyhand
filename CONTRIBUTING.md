@@ -60,7 +60,8 @@ or files in Downloads. Use disposable windows and data for live checks.
 | [perception](crates/perception), [actuation](crates/actuation), [overlay](crates/overlay) | Native desktop observation, input and visual guidance |
 | [brains](crates/brains), [inference](crates/inference) | Built-in commands, model integrations and local speech |
 | [daemon](crates/daemon) | Background execution, approvals and local IPC |
-| [cli](crates/cli), [mcp](crates/mcp) | Commands, MCP tools and shared task execution |
+| [session](crates/session) | Task execution, session states, modes and the emergency stop |
+| [cli](crates/cli), [mcp](crates/mcp) | Commands and the MCP protocol |
 
 ## Checks
 
@@ -87,6 +88,7 @@ cargo build --locked --workspace
 
 - Describe the user-visible change, the operating systems tested and any gaps.
 - Include a regression test for changes to approval, input or task recovery.
-- Keep POINT free of input and route ACT changes through the shared policy.
+- Keep Ask and Guide free of input and route Control changes through the shared
+  policy. Report new steps to the session `Controller`, so that Stop reaches them.
 - Remove credentials, task history, personal screenshots and window titles from
   logs and examples. Use a minimal reproduction with synthetic data.

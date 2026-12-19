@@ -239,7 +239,7 @@ impl Phrases {
 
 /// Words that voice control expects. Without them, the small model confuses
 /// short commands with everyday words, such as “Copy” with “Coffee”.
-const HINT: &str = "Voice commands: Scroll down. Click Search. Open Safari. Type hello. Go back. New tab. Press Escape. Select all. Copy. Paste. Undo. Stop listening.";
+const HINT: &str = "Voice commands: Scroll down. Click Search. Open Safari. Type hello. Go back. New tab. Press Escape. Select all. Copy. Paste. Undo. Guide mode. Control mode. Emergency stop. Stop listening.";
 
 /// Keep listening until `stop` is set. Calls `hear` with each phrase. Audio
 /// stays in memory and is dropped after it is transcribed.
