@@ -1,6 +1,6 @@
 //! One opt-in named rule. Paths cannot be supplied by a model.
 use anyhow::{Context, Result, ensure};
-use skyhand_core::safety::Arbiter;
+use skyhand_core::safety::{Arbiter, Held};
 use std::{fs, path::Path};
 pub fn sort(
     arbiter: &Arbiter,
@@ -13,8 +13,15 @@ pub fn sort(
     sort_dir(
         &root,
         || {
-            authorize()?;
-            arbiter.check(epoch)
+            loop {
+                authorize()?;
+                match arbiter.check(epoch) {
+                    // The user spoke. The check waited, and this rule does not
+                    // depend on the screen.
+                    Err(error) if error.is::<Held>() => {}
+                    result => return result,
+                }
+            }
         },
         log,
     )

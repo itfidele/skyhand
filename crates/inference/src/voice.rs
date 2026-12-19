@@ -1,340 +1,417 @@
-//! Model files are installed explicitly. Raw voice audio is never persisted.
-use anyhow::{Context, Result, bail, ensure};
-use cpal::{
-    SampleFormat,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
-};
-use sha2::{Digest, Sha256};
+//! Live speech recognition. Sound stays in short buffers in memory and is
+//! dropped once it is recognized. Nothing here writes it to disk.
+use anyhow::{Result, bail, ensure};
 use std::{
-    io::Read,
-    path::PathBuf,
+    collections::VecDeque,
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    thread,
     time::{Duration, Instant},
 };
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
-};
-const SHA: &str = "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f";
-fn model() -> Result<PathBuf> {
-    Ok(skyhand_core::store::home()?.join("ggml-tiny.en.bin"))
+mod sound;
+#[cfg(feature = "voice")]
+mod whisper;
+#[cfg(not(feature = "voice"))]
+mod whisper {
+    use super::*;
+    pub fn ready() -> bool {
+        false
+    }
+    pub fn download() -> Result<()> {
+        engine().map(|_| ())
+    }
+    pub fn finish() {}
+    pub fn prepare() {}
+    pub fn engine() -> Result<(Box<dyn Recognizer>, Box<dyn Detector>)> {
+        bail!("This build omits speech recognition")
+    }
 }
-pub fn ready() -> bool {
-    model().is_ok_and(|p| p.is_file())
+pub use sound::microphones;
+pub use whisper::{download, finish, prepare, ready};
+
+/// Samples in a second. Engines get mono sound at this rate.
+const RATE: usize = 16000;
+/// Sound is judged in steps of 32 ms.
+const WINDOW: usize = 512;
+/// What to keep from before the first word. Words often start softly.
+const BEFORE: usize = RATE * 3 / 10;
+/// A longer phrase is cut here. Whisper hears at most 30 seconds at a time.
+const LONGEST: usize = RATE * 28;
+/// Quiet that a pass needs at its end before its last word counts as whole.
+const SETTLED: usize = windows(96);
+const fn windows(ms: usize) -> usize {
+    (RATE * ms / 1000).div_ceil(WINDOW)
 }
-pub fn download() -> Result<()> {
-    let db = skyhand_core::store::Store::open()?;
-    ensure!(
-        !db.settings()?.local_only,
-        "Local-only mode blocks downloads"
+
+/// Turns speech into words. Implement this and `Detector` to use another
+/// speech engine. Nothing outside this module depends on the current one.
+pub trait Recognizer: Send {
+    /// `hint` is example text that makes the words in it more likely.
+    fn text(&mut self, samples: &[f32], hint: &str) -> Result<Words>;
+}
+/// What a recognizer made of some sound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Words {
+    /// Empty for sound without words.
+    pub text: String,
+    /// False if this can be a guess. Music, for example, can sound like words.
+    pub sure: bool,
+}
+/// Tells speech from other sound.
+pub trait Detector: Send {
+    /// How likely the newest `window` is speech, from 0 to 1.
+    fn speech(&mut self, window: &[f32]) -> Result<f32>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Voice {
+    /// The microphone is on and the engine is loaded.
+    Ready,
+    /// The user started to speak.
+    Speech,
+    /// What the user said so far. The words can still change.
+    Partial(String),
+    /// The user paused. With `more`, they already speak again.
+    Phrase { words: Words, more: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// The name of a microphone. The system's choice is used if this is empty
+    /// or not connected.
+    pub microphone: String,
+    /// From 0 to 1. A higher value also picks up quiet speech, and more noise.
+    pub sensitivity: f32,
+}
+
+/// Words that voice control expects. Without them, a small model confuses
+/// short commands with everyday words, such as “Copy” with “Coffee”.
+const HINT: &str = "Scroll down. Click Search. Open Safari. Type hello. Go back. New tab. Press Escape. Select all. Copy. Paste. Undo. Close window. No, use the other one. Wait. Pause. Continue. Never mind. Cancel that. Guide mode. Control mode. Emergency stop. Stop listening. Stop.";
+
+/// Keep listening until `stop` is set. `finished` tells whether more words
+/// cannot change the meaning. Such a phrase ends after a shorter pause.
+pub fn control(
+    stop: &AtomicBool,
+    options: &Options,
+    finished: fn(&str) -> bool,
+    hear: impl FnMut(Voice),
+) -> Result<()> {
+    let live = Live::new(options.sensitivity, windows(600), finished, hear);
+    listen(stop, options, HINT, false, live)
+}
+
+/// Listen to one phrase. It ends at a long pause, or when `stop` is set.
+pub fn dictate(stop: &AtomicBool, options: &Options, mut hear: impl FnMut(Voice)) -> Result<()> {
+    let mut heard = false;
+    let live = Live::new(
+        options.sensitivity,
+        windows(1100),
+        |_| false,
+        |event| {
+            if let Voice::Phrase { words, .. } = &event {
+                heard |= !words.text.is_empty();
+            }
+            hear(event)
+        },
     );
-    let path = model()?;
-    let mut bytes = Vec::new();
-    ureq::AgentBuilder::new()
-        .https_only(true)
-        .timeout(Duration::from_secs(300))
-        .build()
-        .get("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin")
-        .call()
-        .map_err(|_| anyhow::anyhow!("Speech model download failed"))?
-        .into_reader()
-        .take(80_000_000)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        format!("{:x}", Sha256::digest(&bytes)) == SHA,
-        "Speech model checksum mismatch"
-    );
-    let tmp = path.with_extension("download");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, path)?;
+    listen(stop, options, "", true, live)?;
+    ensure!(heard, "No words recognized");
     Ok(())
 }
-fn stream<T>(
-    device: &cpal::Device,
-    cfg: &cpal::StreamConfig,
-    tx: mpsc::SyncSender<Vec<f32>>,
-) -> Result<cpal::Stream>
-where
-    T: cpal::SizedSample,
-    f32: cpal::FromSample<T>,
-{
-    let channels = usize::from(cfg.channels);
-    Ok(device.build_input_stream(
-        cfg,
-        move |data: &[T], _| {
-            let mono = data
-                .chunks_exact(channels)
-                .map(|frame| {
-                    frame.iter().map(|v| v.to_sample::<f32>()).sum::<f32>() / channels as f32
-                })
-                .collect();
-            let _ = tx.try_send(mono);
-        },
-        |_| {},
-        None,
-    )?)
+
+/// What the listening loop waits for.
+enum Input {
+    Sound(Vec<f32>),
+    /// The result of a pass, and how long it took.
+    Words(Result<Words>, Duration),
+    /// The microphone was unplugged or failed.
+    Lost,
 }
-fn resample(signal: &[f32], rate: u32) -> Vec<f32> {
-    let step = rate as f64 / 16000.;
-    (0..(signal.len() as f64 / step) as usize)
-        .map(|i| {
-            let p = i as f64 * step;
-            let a = p as usize;
-            let x = signal[a];
-            x + (signal.get(a + 1).copied().unwrap_or(x) - x) * p.fract() as f32
-        })
-        .collect()
+
+fn listen(
+    stop: &AtomicBool,
+    options: &Options,
+    hint: &str,
+    once: bool,
+    live: Live<impl FnMut(Voice)>,
+) -> Result<()> {
+    // Loading can take seconds the first time. Open the microphone after it,
+    // so nothing said before voice control was ready runs late.
+    let (recognizer, detector) = whisper::engine()?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let (tx, input) = mpsc::sync_channel(1024);
+    let mic = sound::Microphone::open(&options.microphone, tx.clone())?;
+    let engine = (recognizer, detector, hint);
+    follow(stop, mic.rate, (tx, input), engine, once, live)
 }
-fn voiced(chunk: &[f32]) -> bool {
-    chunk.iter().map(|v| v * v).sum::<f32>() > 0.0001 * chunk.len() as f32
-}
-struct Microphone {
-    _stream: cpal::Stream,
+
+/// Pass sound to the engine and its words to `live`. Recognition has a thread
+/// of its own, so speech is noticed while an earlier phrase is recognized.
+fn follow(
+    stop: &AtomicBool,
     rate: u32,
-    chunks: mpsc::Receiver<Vec<f32>>,
-}
-impl Microphone {
-    /// `backlog` is how many chunks to keep while the caller is busy.
-    fn open(backlog: usize) -> Result<Self> {
-        ensure!(ready(), "Download speech recognition in Settings");
-        let device = cpal::default_host()
-            .default_input_device()
-            .context("No input device")?;
-        let config = device.default_input_config()?;
-        let cfg = config.config();
-        let (tx, chunks) = mpsc::sync_channel(backlog);
-        let stream = match config.sample_format() {
-            SampleFormat::F32 => stream::<f32>(&device, &cfg, tx)?,
-            SampleFormat::I16 => stream::<i16>(&device, &cfg, tx)?,
-            SampleFormat::U16 => stream::<u16>(&device, &cfg, tx)?,
-            _ => bail!("Unsupported microphone format"),
-        };
-        stream.play()?;
-        Ok(Self {
-            _stream: stream,
-            rate: cfg.sample_rate.0,
-            chunks,
-        })
-    }
-}
-
-/// Loading the model takes longer than a short command, so keep it loaded.
-struct Recognizer(WhisperState);
-impl Recognizer {
-    fn load() -> Result<Self> {
-        let ctx = WhisperContext::new_with_params(
-            model()?.to_str().context("Model path")?,
-            WhisperContextParameters::default(),
-        )?;
-        Ok(Self(ctx.create_state()?))
-    }
-    /// `hint` is example text that makes the listed words more likely.
-    fn text(&mut self, samples: &[f32], rate: u32, hint: &str) -> Result<String> {
-        let mut mono = resample(samples, rate);
-        mono.resize(mono.len().max(16000), 0.);
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(Some("en"));
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-        params.set_print_special(false);
-        if !hint.is_empty() {
-            params.set_initial_prompt(hint);
-            params.set_no_context(true);
-            params.set_suppress_nst(true);
-        }
-        self.0.full(params, &mono)?;
-        let text = self
-            .0
-            .as_iter()
-            // The model invents words for background noise and marks them.
-            .filter(|segment| hint.is_empty() || segment.no_speech_probability() < 0.6)
-            .map(|segment| segment.to_string())
-            .collect::<String>();
-        Ok(text.trim().into())
-    }
-}
-
-/// Record one task and stop at the first long pause.
-pub fn listen(stop: Arc<AtomicBool>) -> Result<String> {
-    let mic = Microphone::open(32)?;
-    let start = Instant::now();
-    let mut samples = Vec::new();
-    let mut speech = None;
-    while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(30) {
-        if let Ok(chunk) = mic.chunks.recv_timeout(Duration::from_millis(40)) {
-            if voiced(&chunk) {
-                speech = Some(Instant::now());
+    (tx, input): (mpsc::SyncSender<Input>, mpsc::Receiver<Input>),
+    (mut recognizer, mut detector, hint): (Box<dyn Recognizer>, Box<dyn Detector>, &str),
+    once: bool,
+    mut live: Live<impl FnMut(Voice)>,
+) -> Result<()> {
+    thread::scope(|scope| {
+        // Both ends close when this closure returns, which ends the thread.
+        let input = input;
+        let (jobs, work) = mpsc::sync_channel::<Vec<f32>>(1);
+        scope.spawn(move || {
+            for samples in work {
+                let start = Instant::now();
+                let words = recognizer.text(&samples, hint);
+                if tx.send(Input::Words(words, start.elapsed())).is_err() {
+                    break;
+                }
             }
-            samples.extend_from_slice(&chunk);
+        });
+        let mut resampler = sound::Resampler::new(rate);
+        let mut pending = Vec::new();
+        let started = Instant::now();
+        let mut last = started;
+        let (mut ready, mut silent) = (false, true);
+        loop {
+            let stopping = stop.load(Ordering::Acquire);
+            if stopping && (!once || live.idle()) || once && live.heard {
+                return Ok(());
+            }
+            if stopping && live.speaking {
+                // The user ended dictation by hand instead of pausing.
+                live.close()?;
+            }
+            match input.recv_timeout(Duration::from_millis(100)) {
+                Ok(Input::Sound(chunk)) if !stopping => {
+                    last = Instant::now();
+                    if !ready {
+                        ready = true;
+                        (live.hear)(Voice::Ready);
+                    }
+                    // Without permission, macOS delivers exact zeros instead
+                    // of an error.
+                    silent &= chunk.iter().all(|v| *v == 0.);
+                    ensure!(
+                        !silent || started.elapsed() < Duration::from_secs(20),
+                        "No sound from the microphone. Check Microphone in Permissions."
+                    );
+                    resampler.push(&chunk, &mut pending);
+                    let (whole, rest) = pending.as_chunks::<WINDOW>();
+                    for window in whole {
+                        live.sound(window, detector.speech(window)?)?;
+                    }
+                    pending = rest.to_vec();
+                    ensure!(
+                        !once || !live.idle() || last - started < Duration::from_secs(30),
+                        "No speech detected"
+                    );
+                }
+                Ok(Input::Words(words, took)) => live.words(words?, took),
+                Ok(Input::Lost) => bail!("The microphone was disconnected."),
+                Ok(Input::Sound(_)) => {}
+                Err(_) => ensure!(
+                    last.elapsed() < Duration::from_secs(5),
+                    "The microphone stopped. Check the input device and start again."
+                ),
+            }
+            if let Some(samples) = live.next() {
+                ensure!(jobs.send(samples).is_ok(), "Speech recognition stopped");
+            }
         }
-        if speech.is_some_and(|t| t.elapsed() > Duration::from_millis(1100)) {
-            break;
-        }
-    }
-    let rate = mic.rate;
-    drop(mic);
-    ensure!(speech.is_some(), "No speech detected");
-    let text = Recognizer::load()?.text(&samples, rate, "")?;
-    ensure!(!text.is_empty(), "No words recognized");
-    Ok(text)
+    })
 }
 
-/// Cuts a live signal into phrases at each short pause. It counts samples
-/// instead of reading a clock, so a busy computer cannot split a phrase.
-struct Phrases {
-    rate: usize,
-    samples: Vec<f32>,
-    speech: usize,
-    quiet: usize,
-    /// The level of steady background sound, such as a fan.
-    floor: f32,
+/// A stretch of sound on its way to the recognizer.
+struct Pass {
+    phrase: u64,
+    /// How much of the phrase it covers.
+    len: usize,
+    /// The phrase is over, and this covers all of it.
+    last: bool,
 }
-impl Phrases {
-    fn new(rate: u32) -> Self {
+
+/// Decides when a phrase starts and ends, and what to recognize next. It
+/// counts sound instead of reading a clock, so a busy computer cannot split a
+/// phrase. While the user speaks, the phrase so far is recognized again and
+/// again. That gives live words, and often the final ones before the pause is
+/// over.
+struct Live<F> {
+    hear: F,
+    /// How likely speech has to be.
+    limit: f32,
+    /// Quiet windows that end a phrase.
+    pause: usize,
+    finished: fn(&str) -> bool,
+    /// The current phrase, or the moment before the next one.
+    sound: Vec<f32>,
+    speaking: bool,
+    /// Windows of speech, and of quiet, up to now.
+    run: usize,
+    quiet: usize,
+    /// Where the last speech in `sound` ends.
+    end: usize,
+    /// The number of the current phrase.
+    phrase: u64,
+    /// How much of `sound` was sent to the recognizer, and what came back.
+    asked: usize,
+    known: Option<(usize, Words)>,
+    /// New windows between two passes.
+    every: usize,
+    /// The pass that the recognizer works on.
+    current: Option<Pass>,
+    /// Phrases that are over and still need a pass.
+    closed: VecDeque<(u64, Vec<f32>)>,
+    /// A phrase with words was reported.
+    heard: bool,
+}
+impl<F: FnMut(Voice)> Live<F> {
+    fn new(sensitivity: f32, pause: usize, finished: fn(&str) -> bool, hear: F) -> Self {
         Self {
-            rate: rate as usize,
-            samples: Vec::new(),
-            speech: 0,
+            hear,
+            limit: (1. - sensitivity).clamp(0.2, 0.9),
+            pause,
+            finished,
+            sound: Vec::new(),
+            speaking: false,
+            run: 0,
             quiet: 0,
-            floor: 0.,
+            end: 0,
+            phrase: 0,
+            asked: 0,
+            known: None,
+            every: 0,
+            current: None,
+            closed: VecDeque::new(),
+            heard: false,
         }
     }
-    fn push(&mut self, chunk: &[f32]) -> Option<Vec<f32>> {
-        if chunk.is_empty() {
-            return None;
-        }
-        let level = (chunk.iter().map(|v| v * v).sum::<f32>() / chunk.len() as f32).sqrt();
-        // Drop to a quieter level at once and rise over many seconds, so the
-        // gaps inside a sentence keep speech from counting as background.
-        let seconds = chunk.len() as f32 / self.rate as f32;
-        self.floor = level.min(self.floor + (level - self.floor) * (seconds / 20.).min(1.));
-        self.samples.extend_from_slice(chunk);
-        if level > 0.01_f32.max(self.floor * 2.5) {
-            self.speech += chunk.len();
+    /// Nothing was said that is still to be reported.
+    fn idle(&self) -> bool {
+        !self.speaking && self.current.is_none() && self.closed.is_empty()
+    }
+    /// The length at which a pass covers everything said in this phrase.
+    fn whole(&self) -> usize {
+        self.end + SETTLED * WINDOW
+    }
+    fn sound(&mut self, window: &[f32], speech: f32) -> Result<()> {
+        self.sound.extend_from_slice(window);
+        // Softer sounds count once someone speaks, such as the end of a word.
+        if speech > self.limit - if self.speaking { 0.15 } else { 0. } {
+            self.run += 1;
             self.quiet = 0;
         } else {
-            self.quiet += chunk.len();
+            self.run = 0;
+            self.quiet += 1;
         }
-        if self.speech == 0 {
-            // Keep a little sound from before the first loud chunk. Words often
-            // start softly.
-            let keep = self.rate * 3 / 10;
-            self.samples
-                .drain(..self.samples.len().saturating_sub(keep));
-            return None;
+        if !self.speaking {
+            // One window alone is a tap or a click.
+            if self.run < 2 {
+                let keep = BEFORE + self.run * WINDOW;
+                self.sound.drain(..self.sound.len().saturating_sub(keep));
+                return Ok(());
+            }
+            self.speaking = true;
+            self.asked = self.sound.len();
+            (self.hear)(Voice::Speech);
         }
-        if self.quiet < self.rate * 6 / 10 && self.samples.len() < self.rate * 30 {
-            return None;
+        if self.quiet == 0 {
+            self.end = self.sound.len();
         }
-        self.quiet = 0;
-        let phrase = std::mem::take(&mut self.samples);
-        // A key press or a tap on the desk is shorter than any word.
-        (std::mem::take(&mut self.speech) >= self.rate / 10).then_some(phrase)
-    }
-}
-
-/// Words that voice control expects. Without them, the small model confuses
-/// short commands with everyday words, such as “Copy” with “Coffee”.
-const HINT: &str = "Voice commands: Scroll down. Click Search. Open Safari. Type hello. Go back. New tab. Press Escape. Select all. Copy. Paste. Undo. Guide mode. Control mode. Emergency stop. Stop listening.";
-
-/// Keep listening until `stop` is set. Calls `hear` with each phrase. Audio
-/// stays in memory and is dropped after it is transcribed.
-pub fn control(stop: &AtomicBool, mut hear: impl FnMut(String)) -> Result<()> {
-    let mut recognizer = Recognizer::load()?;
-    // Enough for speech that continues while the last phrase is transcribed.
-    let mic = Microphone::open(1024)?;
-    let mut phrases = Phrases::new(mic.rate);
-    let started = Instant::now();
-    let mut last = started;
-    let mut silent = true;
-    while !stop.load(Ordering::Acquire) {
-        let Ok(chunk) = mic.chunks.recv_timeout(Duration::from_millis(100)) else {
-            ensure!(
-                last.elapsed() < Duration::from_secs(5),
-                "The microphone stopped. Check the input device and start again."
-            );
-            continue;
+        let enough = match &self.known {
+            Some((len, Words { text, sure }))
+                if *len >= self.whole() && (text.is_empty() || *sure && (self.finished)(text)) =>
+            {
+                self.pause.min(windows(320))
+            }
+            _ => self.pause,
         };
-        last = Instant::now();
-        // Without permission, macOS delivers exact zeros instead of an error.
-        silent &= chunk.iter().all(|v| *v == 0.);
-        ensure!(
-            !silent || started.elapsed() < Duration::from_secs(20),
-            "No sound from the microphone. Check Microphone in Permissions."
-        );
-        if let Some(phrase) = phrases.push(&chunk) {
-            let text = recognizer.text(&phrase, mic.rate, HINT)?;
-            if !text.is_empty() && !stop.load(Ordering::Acquire) {
-                hear(text);
+        if self.quiet >= enough || self.sound.len() >= LONGEST {
+            self.close()?;
+        }
+        Ok(())
+    }
+    /// End the phrase. Its words follow at once if they are known already.
+    fn close(&mut self) -> Result<()> {
+        let whole = self.whole();
+        let phrase = self.phrase;
+        let sound = std::mem::take(&mut self.sound);
+        self.phrase += 1;
+        self.speaking = false;
+        self.run = 0;
+        match (self.known.take(), &mut self.current) {
+            (Some((len, words)), _) if len >= whole => self.report(words),
+            (_, Some(pass)) if pass.phrase == phrase && pass.len >= whole => pass.last = true,
+            _ => {
+                self.closed.push_back((phrase, sound));
+                // Acting on words from long ago is worse than giving up.
+                ensure!(
+                    self.closed.len() <= 4,
+                    "This computer is too slow to follow your voice."
+                );
             }
         }
+        Ok(())
     }
-    Ok(())
+    fn report(&mut self, words: Words) {
+        self.heard |= !words.text.is_empty();
+        (self.hear)(Voice::Phrase {
+            words,
+            more: self.speaking,
+        });
+    }
+    /// The sound to recognize now, if the recognizer is free. Finished phrases
+    /// go first and in order.
+    fn next(&mut self) -> Option<Vec<f32>> {
+        if self.current.is_some() {
+            return None;
+        }
+        if let Some((phrase, sound)) = self.closed.pop_front() {
+            self.current = Some(Pass {
+                phrase,
+                len: sound.len(),
+                last: true,
+            });
+            return Some(sound);
+        }
+        let len = self.sound.len();
+        let due = if self.quiet == 0 {
+            len >= self.asked + self.every.max(windows(256)) * WINDOW
+        } else {
+            self.quiet >= SETTLED && self.asked < self.whole()
+        };
+        (self.speaking && due).then(|| {
+            self.asked = len;
+            self.current = Some(Pass {
+                phrase: self.phrase,
+                len,
+                last: false,
+            });
+            self.sound.clone()
+        })
+    }
+    /// The words of the pass that `next` started.
+    fn words(&mut self, words: Words, took: Duration) {
+        let Some(pass) = self.current.take() else {
+            return;
+        };
+        // Leave a slow computer half of its time, also for the last pass.
+        self.every = windows(took.as_millis() as usize * 2);
+        if pass.last {
+            self.report(words);
+        } else if pass.phrase == self.phrase {
+            let old = self.known.as_ref().map_or("", |(_, old)| &old.text);
+            if !words.text.is_empty() && words.text != old {
+                (self.hear)(Voice::Partial(words.text.clone()));
+            }
+            self.known = Some((pass.len, words));
+        }
+    }
 }
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn silent_noise_and_voice() {
-        assert!(!voiced(&[0.005; 160]));
-        assert!(voiced(&[0.03; 160]));
-    }
-    /// Feed a signal in 10 ms chunks and return the length of each phrase in ms.
-    fn phrases(parts: &[(f32, usize)]) -> Vec<usize> {
-        let mut cutter = Phrases::new(16000);
-        let mut found = Vec::new();
-        for (level, ms) in parts {
-            for _ in 0..ms / 10 {
-                // A square wave has an RMS level equal to its amplitude.
-                let chunk: Vec<f32> = (0..160)
-                    .map(|i| if i % 2 == 0 { *level } else { -level })
-                    .collect();
-                found.extend(cutter.push(&chunk).map(|p| p.len() / 16));
-            }
-        }
-        found
-    }
-    #[test]
-    fn pauses_separate_phrases() {
-        // Two commands, the second with a short gap between its words.
-        let found = phrases(&[
-            (0.001, 1000),
-            (0.1, 500),
-            (0.001, 1000),
-            (0.1, 400),
-            (0.001, 300),
-            (0.1, 400),
-            (0.001, 1000),
-        ]);
-        assert_eq!(found.len(), 2, "{found:?}");
-        // Each keeps the sound just before it and the pause after it.
-        assert!((1300..=1500).contains(&found[0]), "{found:?}");
-        assert!((1900..=2100).contains(&found[1]), "{found:?}");
-    }
-    #[test]
-    fn taps_and_steady_noise_are_not_phrases() {
-        assert!(phrases(&[(0.001, 500), (0.5, 20), (0.001, 2000)]).is_empty());
-        assert!(phrases(&[(0., 5000)]).is_empty());
-        // A fan that is louder than the fixed limit still lets commands end.
-        let found = phrases(&[
-            (0.02, 60000),
-            (0.2, 500),
-            (0.02, 1000),
-            (0.2, 500),
-            (0.02, 1000),
-        ]);
-        assert!(
-            found[found.len() - 2..].iter().all(|ms| *ms < 1500),
-            "{found:?}"
-        );
-    }
-    #[test]
-    fn mono_rate() {
-        assert_eq!(resample(&[1.; 480], 48000), vec![1.; 160]);
-        assert!(resample(&[], 44100).is_empty());
-    }
-}
+mod tests;

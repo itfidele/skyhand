@@ -8,6 +8,17 @@ use std::{
     time::Instant,
 };
 
+/// The user was talking when input was about to be sent, so none was. Whatever
+/// was verified before that is out of date. Verify it again, or plan again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held;
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Paused while the user spoke. Read the screen again before you act.")
+    }
+}
+impl std::error::Error for Held {}
+
 /// Every event invalidates the outstanding lease. Resuming requires a new observation.
 #[derive(Clone)]
 pub struct Arbiter {
@@ -18,6 +29,8 @@ pub struct Arbiter {
     /// Emergency stops so far, and how many of them the user has cleared.
     halts: Arc<AtomicU64>,
     cleared: Arc<AtomicU64>,
+    /// The user is talking, or asked to wait.
+    hold: Arc<AtomicBool>,
 }
 impl Default for Arbiter {
     fn default() -> Self {
@@ -28,6 +41,7 @@ impl Default for Arbiter {
             origin: Instant::now(),
             halts: Default::default(),
             cleared: Default::default(),
+            hold: Default::default(),
         }
     }
 }
@@ -63,12 +77,33 @@ impl Arbiter {
     pub fn stopped(&self) -> bool {
         self.stop.load(SeqCst) || self.halted()
     }
+    /// Keep input back without giving up the task.
+    pub fn hold(&self, on: bool) {
+        self.hold.store(on, SeqCst)
+    }
+    pub fn held(&self) -> bool {
+        self.hold.load(SeqCst)
+    }
+    /// Return when input is no longer on hold. A stop ends the wait.
+    pub fn wait(&self) -> Result<()> {
+        while self.held() {
+            ensure!(!self.stopped(), "Stopped");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        Ok(())
+    }
     /// Clear an ordinary stop before new work.
     pub fn fresh(&self) {
         self.stop.store(false, SeqCst)
     }
+    /// Call this last before input. If the user is talking, it waits and then
+    /// fails with `Held`, because the screen may have changed meanwhile.
     pub fn check(&self, generation: u64) -> Result<()> {
         ensure!(!self.stopped(), "Stopped");
+        if self.held() {
+            self.wait()?;
+            return Err(Held.into());
+        }
         ensure!(
             self.generation() == generation,
             "Another driver took control"
@@ -359,6 +394,28 @@ mod tests {
         assert!(driver.stopped());
         driver.fresh();
         assert!(driver.check(driver.generation()).is_ok());
+    }
+    #[test]
+    fn a_hold_blocks_input_until_released_and_never_hides_a_stop() {
+        let driver = Arbiter::default();
+        let generation = driver.generation();
+        let blocked = |then: &dyn Fn()| {
+            driver.hold(true);
+            std::thread::scope(|s| {
+                let check = s.spawn(|| driver.check(generation));
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                assert!(!check.is_finished(), "input went out during a hold");
+                then();
+                check.join().unwrap()
+            })
+        };
+        // Even a short hold means that the screen has to be read again.
+        let result = blocked(&|| driver.hold(false));
+        assert!(result.unwrap_err().is::<Held>());
+        assert!(driver.check(generation).is_ok());
+        let result = blocked(&|| driver.interrupt(true));
+        assert_eq!(result.unwrap_err().to_string(), "Stopped");
+        assert!(driver.check(generation).is_err());
     }
     #[test]
     fn generation_and_stop() {

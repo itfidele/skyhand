@@ -1,5 +1,6 @@
 use super::*;
 use crate::ui::{M, Theme, col, glyph, line, row};
+use gpui::{AnyElement, Toggled};
 
 pub fn icon(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -53,6 +54,9 @@ pub(super) fn approval_detail(request: &skyhand_core::safety::Approval) -> Strin
     format!("{action} · {target}")
 }
 
+pub(super) fn approval_prompt(request: &skyhand_core::safety::Approval) -> String {
+    format!("Select to approve: {}", approval_detail(request))
+}
 fn task_details(task: &Job) -> String {
     let count = task.steps.len();
     let unit = if count == 1 { "step" } else { "steps" };
@@ -819,12 +823,14 @@ impl Panel {
     fn settings(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         const SPEND: [(f64, &str); 4] = [(0.25, "$0.25"), (1., "$1"), (2., "$2"), (5., "$5")];
         const SPEED: [(f32, &str); 4] = [(0.5, "0.5×"), (1., "1×"), (1.5, "1.5×"), (2., "2×")];
+        const SENSITIVITY: [(f32, &str); 3] = [(0.3, "Low"), (0.5, "Normal"), (0.65, "High")];
         const IDLE: [(u64, &str); 4] =
             [(30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")];
         let p = &self.prefs;
         let spend = SPEND.map(|(v, name)| (name.into(), p.spend == v));
         let speed = SPEED.map(|(v, name)| (name.into(), p.speed == v));
         let idle = IDLE.map(|(v, name)| (name.into(), p.idle == v));
+        let sensitivity = SENSITIVITY.map(|(v, name)| (name.into(), p.sensitivity == v));
         let focused = self.filter.focus_handle(cx).is_focused(window);
         col()
             .child(
@@ -881,7 +887,7 @@ impl Panel {
                     [
                         t.setting(
                             "Voice input",
-                            "Transcribe your microphone on this computer.",
+                            "Recognize speech on this computer. The download is 61 MB.",
                         )
                         .child(if self.scan.speech {
                             row()
@@ -895,6 +901,18 @@ impl Panel {
                                 .on_click(run(cx, Cmd::Download))
                                 .into_any_element()
                         }),
+                        t.setting(
+                            "Sensitivity",
+                            "Choose Low for a noisy room or High if you speak softly.",
+                        )
+                        .child(t.segments(
+                            "sensitivity",
+                            cx,
+                            sensitivity,
+                            |s: &mut Panel, i, w, cx| {
+                                s.command(Cmd::Sensitivity(SENSITIVITY[i].0), w, cx)
+                            },
+                        )),
                         t.setting("Read results aloud", "Requires local Kokoro voice files.")
                             .child(
                                 t.switch("voice", "Read results aloud", p.voice)
@@ -903,6 +921,7 @@ impl Panel {
                     ],
                 ),
             )
+            .child(t.group("Microphone", self.microphones(t, cx)))
             .child(
                 t.group(
                     "Additional blocked apps",
@@ -928,6 +947,42 @@ impl Panel {
                     ],
                 ),
             )
+    }
+
+    /// One row for each microphone, as in the sound settings of the system.
+    fn microphones(&self, t: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let chosen = &self.prefs.microphone;
+        let connected = &self.scan.microphones;
+        let mut rows = vec![(String::new(), "System default".to_owned())];
+        rows.extend(connected.iter().map(|name| (name.clone(), name.clone())));
+        if !chosen.is_empty() && !connected.contains(chosen) {
+            let hint = format!("{chosen} (not connected, using the system default)");
+            rows.push((chosen.clone(), hint));
+        }
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, (name, label))| {
+                let on = *chosen == name;
+                line()
+                    .id(("microphone", i))
+                    .debug_selector(|| label.clone())
+                    .role(Role::RadioButton)
+                    .aria_label(label.clone())
+                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                    .tab_index(0)
+                    .focusable()
+                    .focus_visible(move |s| s.bg(t.fill))
+                    .cursor_default()
+                    .hover(move |s| s.bg(t.fill))
+                    .active(move |s| s.bg(t.pressed))
+                    .min_h(px(M.nav))
+                    .py(px(3.))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(on, |d| d.child(glyph("check", t.tint, 14.)))
+                    .on_click(run(cx, Cmd::Microphone(name)))
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// The task shown beside the list: the chosen one, else the first that
@@ -1208,6 +1263,24 @@ impl Render for Panel {
     }
 }
 
+/// How many characters of live speech fit in the floating bar.
+const SPOKEN: usize = if cfg!(target_os = "macos") { 40 } else { 48 };
+/// The end of what the user is saying, which matters most when there is no
+/// room for all of it.
+fn newest(words: &str) -> String {
+    let Some((start, _)) = words.char_indices().rev().nth(SPOKEN) else {
+        return if words.is_empty() {
+            "Listening…"
+        } else {
+            words
+        }
+        .into();
+    };
+    let end = &words[start..];
+    let end = end.split_once(' ').map_or(end, |(_, rest)| rest);
+    format!("…{end}")
+}
+
 pub struct Pill(pub WeakEntity<Panel>);
 impl Render for Pill {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1223,11 +1296,15 @@ impl Render for Pill {
         let t = Theme::get(cx);
         let active = s.jobs.iter().find(|r| r.state == "running");
         let control = s.control.is_some();
+        let words = s.control.as_ref().and_then(|ear| ear.words.as_deref());
+        let paused = s.phase == Phase::Paused && !s.locked;
         let name = if s.locked {
             "Skyhand cannot look, click or type".into()
         } else if control {
             // The microphone stays on while a command runs or waits.
-            let busy = s.phase.working() || s.phase == Phase::WaitingForApproval;
+            let busy = words.is_none()
+                && (s.phase.working()
+                    || matches!(s.phase, Phase::WaitingForApproval | Phase::Paused));
             let doing = if busy { s.phase } else { Phase::Listening };
             format!("Voice control  ·  {}", doing.label())
         } else if let Some(r) = active.filter(|r| !r.task.active.is_empty()) {
@@ -1236,13 +1313,21 @@ impl Render for Pill {
         } else {
             s.provider_label()
         };
+        let live;
         let status = if s.locked {
             "Emergency stop is on"
+        } else if let Some(words) = words {
+            live = newest(words);
+            &live
         } else if control {
             [s.status.as_str(), s.heard.as_str()]
                 .into_iter()
                 .find(|text| !text.is_empty())
-                .unwrap_or("Say a command, such as “Scroll down”")
+                .unwrap_or(if s.control.as_ref().is_some_and(|ear| ear.ready) {
+                    "Say a command, such as “Scroll down”"
+                } else {
+                    "Getting ready…"
+                })
         } else if s.mic.is_some() {
             "Listening…"
         } else if s.pending {
@@ -1327,7 +1412,13 @@ impl Render for Pill {
                     )
                     .on_click(click(Cmd::Control)),
                 )
-                .child(modes)
+                .child(if paused {
+                    t.button("continue", "Continue")
+                        .on_click(click(Cmd::Resume))
+                        .into_any_element()
+                } else {
+                    modes.into_any_element()
+                })
             })
             .child(if locked {
                 t.primary("unlock", "Turn back on")
@@ -1343,6 +1434,14 @@ impl Render for Pill {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_words_keep_their_end() {
+        assert_eq!(newest(""), "Listening…");
+        assert_eq!(newest("Scroll down"), "Scroll down");
+        let long = newest(&"wörter und ".repeat(20));
+        assert!(long.starts_with("…") && long.ends_with("und "), "{long}");
+        assert!(long.chars().count() <= SPOKEN + 1);
+    }
     use skyhand_core::{Action, safety::Approval};
 
     #[test]

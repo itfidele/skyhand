@@ -73,36 +73,60 @@ fn verify(mut src: impl Read, mut dst: impl Write, expected: &str, limit: u64) -
     Ok(())
 }
 
-pub fn download() -> Result<()> {
-    ensure!(SUPPORTED, "The built-in model needs an Apple Silicon Mac");
-    let dir = home()?;
-    let db = Store::open()?;
+/// A file that the user agreed to download.
+pub(crate) struct Asset<'a> {
+    pub name: &'a str,
+    pub url: &'a str,
+    /// SHA-256. A file with any other content is never saved.
+    pub digest: &'a str,
+    pub limit: u64,
+}
+/// Download the files that `dir` does not have yet.
+pub(crate) fn fetch(db: &Store, dir: &Path, assets: &[Asset]) -> Result<()> {
     let agent = ureq::AgentBuilder::new()
         .https_only(true)
         .timeout(Duration::from_secs(1200))
         .build();
-    for (name, digest, limit) in ASSETS {
+    for asset in assets {
+        let name = asset.name;
         ensure!(
             !db.settings()?.local_only,
             "Local-only mode blocks downloads"
         );
         let target = dir.join(name);
         if let Ok(file) = File::open(&target)
-            && verify(file, std::io::sink(), digest, limit).is_ok()
+            && verify(file, std::io::sink(), asset.digest, asset.limit).is_ok()
         {
             continue;
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         let stream = agent
-            .get(&url(name))
+            .get(asset.url)
             .call()
             .map_err(|_| anyhow::anyhow!("Could not download {name}"))?
             .into_reader();
-        verify(stream, &mut tmp, digest, limit).with_context(|| format!("Invalid {name}"))?;
+        verify(stream, &mut tmp, asset.digest, asset.limit)
+            .with_context(|| format!("Invalid {name}"))?;
         tmp.as_file().sync_all()?;
         tmp.persist(target)?;
     }
     Ok(())
+}
+
+pub fn download() -> Result<()> {
+    ensure!(SUPPORTED, "The built-in model needs an Apple Silicon Mac");
+    let urls = ASSETS.map(|(name, _, _)| url(name));
+    let assets: Vec<_> = ASSETS
+        .iter()
+        .zip(&urls)
+        .map(|((name, digest, limit), url)| Asset {
+            name,
+            url,
+            digest,
+            limit: *limit,
+        })
+        .collect();
+    fetch(&Store::open()?, &home()?, &assets)
 }
 
 struct Runtime {

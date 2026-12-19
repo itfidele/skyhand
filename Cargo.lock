@@ -5858,6 +5858,7 @@ name = "skyhand-app"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "block2 0.6.2",
  "embed-resource",
  "gpui",
@@ -5960,6 +5961,7 @@ dependencies = [
  "anyhow",
  "cpal",
  "flate2",
+ "libc",
  "libloading",
  "png 0.17.16",
  "serde_json",

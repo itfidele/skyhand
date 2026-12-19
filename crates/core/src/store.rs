@@ -55,7 +55,12 @@ pub struct Settings {
     pub setup: bool,
     pub login: bool,
     pub router: bool,
+    /// Read results aloud.
     pub voice: bool,
+    /// The microphone to use. Empty for the system's choice.
+    pub microphone: String,
+    /// How easily a sound counts as speech, from 0 to 1.
+    pub sensitivity: f32,
     pub spend: f64,
     pub sort_pdfs: bool,
 }
@@ -73,6 +78,8 @@ impl Default for Settings {
             login: false,
             router: false,
             voice: false,
+            microphone: String::new(),
+            sensitivity: 0.5,
             spend: 1.,
             sort_pdfs: false,
         }

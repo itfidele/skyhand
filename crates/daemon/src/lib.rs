@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use skyhand_core::{
-    Mode, Task, VERSION,
+    COMMANDS, Mode, Task, VERSION,
     safety::Arbiter,
     store::{Record, Settings, Store, home, home_path},
 };
@@ -24,6 +24,8 @@ use std::{
 };
 mod files;
 pub mod login;
+/// How long a task waits for “Continue”.
+const PATIENCE: Duration = Duration::from_secs(600);
 pub const PDF_RULE: &str = "Move PDFs from Downloads to ~/Documents/PDFs";
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Request {
@@ -49,7 +51,16 @@ pub enum Request {
     Halt,
     /// The user turned control back on after an emergency stop.
     Unlock,
+    /// Change the running task, or one that waits for the user.
     Interrupt(String),
+    /// The user started to talk. Send no input until the words are known.
+    Hold,
+    /// The words were not about the task. Undo `Hold`.
+    Release,
+    /// Keep the task, and wait for the user to say more.
+    Pause,
+    /// Go on after a pause.
+    Resume,
     /// Continue the running task in another mode.
     Switch(Mode),
     /// Whether the app has the microphone on.
@@ -176,8 +187,50 @@ struct Control {
     ui: Arc<Mutex<Option<Instant>>>,
     session: Controller,
     wake: Arc<(Mutex<bool>, Condvar)>,
+    /// Lock `active` first when both are needed.
+    hold: Arc<Mutex<Hold>>,
+}
+/// Why nothing may act at the moment, and since when.
+#[derive(Clone, Copy, Default)]
+enum Hold {
+    #[default]
+    No,
+    Speaking(Instant),
+    Paused(Instant),
 }
 impl Control {
+    fn held(&self) -> Hold {
+        *self.hold.lock().unwrap()
+    }
+    /// Apply a hold to the running task, if there is one. Later tasks wait in
+    /// the queue.
+    fn set_hold(&self, active: &Option<Active>, hold: Hold) {
+        *self.hold.lock().unwrap() = hold;
+        if let Some(task) = active {
+            task.driver.hold(!matches!(hold, Hold::No));
+        }
+        match hold {
+            Hold::No => {
+                self.session.release();
+                self.wake();
+            }
+            Hold::Speaking(_) => self.session.hold(false),
+            Hold::Paused(_) => self.session.hold(true),
+        }
+    }
+    /// Nobody is left to end this hold, or has for a long time.
+    fn abandoned(&self) -> bool {
+        match self.held() {
+            Hold::No => false,
+            Hold::Speaking(since) => {
+                // The app repeats the hold for each phrase, and none is longer
+                // than half a minute.
+                let limit = if ui_running(self) { 60 } else { 3 };
+                since.elapsed() > Duration::from_secs(limit)
+            }
+            Hold::Paused(since) => since.elapsed() > PATIENCE,
+        }
+    }
     /// Start new work now instead of at the next check of the queue.
     fn wake(&self) {
         *self.wake.0.lock().unwrap() = true;
@@ -197,12 +250,26 @@ struct Active {
     id: i64,
     driver: Arbiter,
     mode: Mode,
+    /// The driver's generation when the task was put on hold.
+    held: u64,
     change: Option<Change>,
 }
 /// What the user changed while the task was running. It restarts with it.
 enum Change {
     Correction(String),
     Mode(Mode),
+    /// Nothing, but the user used the computer. Look at it again.
+    Nothing,
+}
+impl Change {
+    fn apply(self, task: &mut Task) {
+        match self {
+            Change::Correction(text) => task.goal.push_str(&format!("\nUser correction: {text}")),
+            Change::Mode(mode) => task.mode = mode,
+            Change::Nothing => return,
+        }
+        task.held = None;
+    }
 }
 impl Active {
     fn change(&mut self, change: Change, session: &Controller) {
@@ -217,13 +284,28 @@ fn ui_running(ctl: &Control) -> bool {
         .unwrap()
         .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
 }
-fn stop(db: &Store, active: &mut Option<Active>, session: &Controller) -> Result<()> {
+fn stop(db: &Store, ctl: &Control, active: &mut Option<Active>) -> Result<()> {
     if let Some(task) = active {
         task.change = None;
         task.driver.interrupt(true);
     }
-    session.stop();
+    ctl.session.stop();
+    ctl.set_hold(active, Hold::No);
     db.conn.execute("UPDATE tasks SET state='stopped' WHERE state IN ('queued','paused','running','approval','approved','restart')",[])?;
+    Ok(())
+}
+/// End a hold that began when the user started to talk. A pause stays.
+fn release(ctl: &Control) {
+    let active = ctl.active.lock().unwrap();
+    if let Hold::Speaking(_) = ctl.held() {
+        ctl.set_hold(&active, Hold::No);
+    }
+}
+fn correctable(task: &Task) -> Result<()> {
+    ensure!(
+        task.brain != COMMANDS && task.active != COMMANDS,
+        "Built-in commands run one step. Say or type the whole command again."
+    );
     Ok(())
 }
 fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
@@ -235,15 +317,78 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 ..Default::default()
             });
         }
-        Request::Stop => stop(db, &mut ctl.active.lock().unwrap(), &ctl.session)?,
+        Request::Stop => stop(db, ctl, &mut ctl.active.lock().unwrap())?,
         Request::Halt => {
             // Stop first. Saving the lock can fail, and stopping must not.
-            let stopped = stop(db, &mut ctl.active.lock().unwrap(), &ctl.session);
+            let stopped = stop(db, ctl, &mut ctl.active.lock().unwrap());
             lock::halt(db)?;
             stopped?
         }
         Request::Unlock => lock::reactivate(db)?,
-        Request::Listening(on) => ctl.session.microphone(on),
+        Request::Listening(on) => {
+            ctl.session.microphone(on);
+            if !on {
+                release(ctl);
+            }
+        }
+        Request::Hold => {
+            let mut active = ctl.active.lock().unwrap();
+            match ctl.held() {
+                Hold::No => {
+                    if let Some(task) = active.as_mut() {
+                        task.held = task.driver.generation();
+                    }
+                    ctl.set_hold(&active, Hold::Speaking(Instant::now()));
+                }
+                // Still talking.
+                Hold::Speaking(_) => ctl.set_hold(&active, Hold::Speaking(Instant::now())),
+                // A pause outlasts whatever else the user says.
+                Hold::Paused(_) => {}
+            }
+        }
+        Request::Release => release(ctl),
+        Request::Pause => {
+            let mut active = ctl.active.lock().unwrap();
+            if let Some(task) = active.as_mut() {
+                if let Hold::No = ctl.held() {
+                    task.held = task.driver.generation();
+                }
+            } else {
+                // These would start, or go on, without another word.
+                let waiting: bool = db.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks
+                     WHERE state IN ('queued','approved','restart','paused')
+                     AND (state NOT IN ('approved','paused') OR updated>(unixepoch('subsec')-86400)*1000))",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !waiting {
+                    drop(active);
+                    release(ctl);
+                    bail!("Nothing is running")
+                }
+            }
+            ctl.set_hold(&active, Hold::Paused(Instant::now()));
+        }
+        Request::Resume => {
+            let mut active = ctl.active.lock().unwrap();
+            let held = !matches!(ctl.held(), Hold::No);
+            ctl.set_hold(&active, Hold::No);
+            if let Some(task) = active.as_mut() {
+                // The user did something by hand meanwhile. Go on from there.
+                if held && task.driver.generation() != task.held && !task.driver.stopped() {
+                    task.change(Change::Nothing, &ctl.session);
+                }
+            } else {
+                // A spoken task that paused when the user took the mouse.
+                db.conn.execute(
+                    "UPDATE tasks SET state='restart' WHERE id=(SELECT MAX(id) FROM tasks
+                     WHERE state='paused' AND updated>(unixepoch('subsec')-86400)*1000)",
+                    [],
+                )?;
+                ctl.wake();
+            }
+        }
         Request::Switch(mode) => {
             let mut active = ctl.active.lock().unwrap();
             if let Some(task) = active.as_mut()
@@ -252,6 +397,7 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 && db.get(task.id)?.state == "running"
             {
                 task.change(Change::Mode(mode), &ctl.session);
+                ctl.set_hold(&active, Hold::No);
             }
         }
         Request::Submit {
@@ -268,12 +414,16 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 // Keep a local submission local even if preferences change
                 // while it is waiting in the queue.
                 brain: if commands {
-                    skyhand_core::COMMANDS.into()
+                    COMMANDS.into()
                 } else {
                     String::new()
                 },
                 ..Task::default()
             })?;
+            // The new task is what the user was saying.
+            if spoken {
+                release(ctl);
+            }
             ctl.wake();
         }
         Request::Interrupt(text) => {
@@ -282,12 +432,38 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 "Invalid instruction"
             );
             let mut active = ctl.active.lock().unwrap();
-            let task = active.as_mut().context("No active task")?;
-            ensure!(
-                !task.driver.stopped() && db.get(task.id)?.state == "running",
-                "Task is no longer running"
-            );
-            task.change(Change::Correction(text), &ctl.session);
+            let change = Change::Correction(text);
+            if let Some(task) = active.as_mut() {
+                let record = db.get(task.id)?;
+                ensure!(
+                    !task.driver.stopped() && record.state == "running",
+                    "Task is no longer running"
+                );
+                correctable(&record.task)?;
+                task.change(change, &ctl.session);
+            } else {
+                // It waits for an approval or after a pause. Only the newest
+                // can be what the user means.
+                let id: Option<i64> = db.conn.query_row(
+                    "SELECT MAX(id) FROM tasks WHERE state IN ('approval','paused')
+                     AND updated>(unixepoch('subsec')-86400)*1000",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let record = db.get(id.context("No active task")?)?;
+                correctable(&record.task)?;
+                let mut task = record.task;
+                change.apply(&mut task);
+                ensure!(
+                    db.conn.execute(
+                        "UPDATE tasks SET data=?1,state='restart' WHERE id=?2 AND updated=?3",
+                        (serde_json::to_string(&task)?, record.id, record.updated),
+                    )? == 1,
+                    "This request expired or was already resolved"
+                );
+                ctl.wake();
+            }
+            ctl.set_hold(&active, Hold::No);
         }
         Request::Review {
             id,
@@ -412,8 +588,11 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
             id,
             driver: session.driver.clone(),
             mode: session.task.mode,
+            held: session.driver.generation(),
             change: None,
         });
+        // The user started to talk after the queue was checked.
+        ctl.set_hold(&active, ctl.held());
     }
     // A disabled rule must never fall through to an unconstrained AI task.
     if session.task.goal.trim().eq_ignore_ascii_case(PDF_RULE) && session.task.mode == Mode::Control
@@ -455,14 +634,7 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
     let result = session.resume(r.state == "approved");
     let mut active = ctl.active.lock().unwrap();
     if let Some(change) = active.take().and_then(|a| a.change) {
-        match change {
-            Change::Correction(text) => session
-                .task
-                .goal
-                .push_str(&format!("\nUser correction: {text}")),
-            Change::Mode(mode) => session.task.mode = mode,
-        }
-        session.task.held = None;
+        change.apply(&mut session.task);
         session.task.summary.clear();
         db.conn.execute(
             "UPDATE tasks SET data=?,state='restart' WHERE id=? AND state='stopped'",
@@ -478,6 +650,8 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
     if session.state == "done"
         && session.settings.voice
         && !session.task.spoken
+        // Voice control would hear the result as a command.
+        && !ctl.session.activity().microphone
         && session.report(Event::Speak).is_ok()
     {
         // Stop ends the playback too, by retiring this run.
@@ -547,7 +721,9 @@ fn next_task(db: &Store, idle: f64, threshold: u64) -> Result<Option<Record>> {
         if r.task.unattended && idle < threshold as f64 {
             continue;
         }
-        if r.state == "paused" && (r.task.held.is_some() || idle < 4.) {
+        // A spoken task goes on when the user says so. They may be busy with
+        // something else by the time the computer is idle.
+        if r.state == "paused" && (r.task.held.is_some() || r.task.spoken || idle < 4.) {
             continue;
         }
         return Ok(Some(r));
@@ -560,7 +736,10 @@ fn worker(ctl: Control) -> Result<()> {
     loop {
         let prefs = db.settings()?;
         let idle = skyhand_actuation::idle_seconds();
-        let ready = next_task(&db, idle, prefs.idle)?;
+        let ready = match ctl.held() {
+            Hold::No => next_task(&db, idle, prefs.idle)?,
+            _ => None,
+        };
         if let Some(r) = ready {
             let id = r.id;
             if let Err(e) = execute(&db, &ctl, r) {
@@ -643,8 +822,9 @@ pub fn serve() -> Result<()> {
                     || active
                         .as_ref()
                         .is_some_and(|a| a.driver.stopped() && a.change.is_none())
+                    || watchdog.abandoned()
                 {
-                    let _ = stop(&db, &mut active, &watchdog.session);
+                    let _ = stop(&db, &watchdog, &mut active);
                 }
             }
             if last.elapsed() > Duration::from_secs(3) {
@@ -656,7 +836,7 @@ pub fn serve() -> Result<()> {
                 // Work that comes due during an emergency stop must not all
                 // start at once when the user turns control back on.
                 if db.locked().unwrap_or(true) {
-                    let _ = stop(&db, &mut watchdog.active.lock().unwrap(), &watchdog.session);
+                    let _ = stop(&db, &watchdog, &mut watchdog.active.lock().unwrap());
                 }
                 // The app is gone, and its microphone with it.
                 if !ui_running(&watchdog) {
@@ -857,6 +1037,7 @@ mod tests {
             id,
             driver: driver.clone(),
             mode: Mode::Control,
+            held: 0,
             change: None,
         });
         let run = ctl.session.begin();
@@ -870,6 +1051,167 @@ mod tests {
             active.as_ref().unwrap().change,
             Some(Change::Mode(Mode::Guide))
         ));
+    }
+
+    /// A control with one running task, and the driver that gives it input.
+    fn running(db: &Store, task: Task) -> (Control, Arbiter, i64) {
+        let id = db.enqueue(&task).unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='running'", [])
+            .unwrap();
+        let (ctl, driver) = (Control::default(), Arbiter::default());
+        *ctl.active.lock().unwrap() = Some(Active {
+            id,
+            driver: driver.clone(),
+            mode: task.mode,
+            held: 0,
+            change: None,
+        });
+        ctl.session.begin();
+        (ctl, driver, id)
+    }
+    fn memory() -> Store {
+        Store::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap()
+    }
+    fn report() -> Task {
+        Task {
+            goal: "Send the report".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn talking_holds_input_until_the_words_are_known() {
+        let db = memory();
+        let (ctl, driver, _) = running(&db, report());
+        let send = |req| handle(&db, &ctl, req).unwrap().phase;
+        assert_eq!(send(Request::Hold), Phase::Interrupted);
+        assert!(driver.held());
+        // A cough. The task goes on as if nothing had happened.
+        assert_eq!(send(Request::Release), Phase::Thinking);
+        assert!(!driver.held() && !driver.stopped());
+        // “Wait”. Other words after that do not let it go on.
+        send(Request::Hold);
+        assert_eq!(send(Request::Pause), Phase::Paused);
+        send(Request::Hold);
+        assert_eq!(send(Request::Release), Phase::Paused);
+        assert!(driver.held());
+        assert_eq!(send(Request::Resume), Phase::Thinking);
+        assert!(!driver.held() && !driver.stopped());
+        // “Stop” while on hold.
+        send(Request::Hold);
+        assert_eq!(send(Request::Stop), Phase::Stopped);
+        assert!(!driver.held() && driver.stopped());
+        assert!(matches!(ctl.held(), Hold::No));
+    }
+
+    #[test]
+    fn continue_looks_again_after_the_user_took_over() {
+        let db = memory();
+        let (ctl, driver, id) = running(&db, report());
+        for req in [Request::Hold, Request::Pause] {
+            handle(&db, &ctl, req).unwrap();
+        }
+        // The user moves something by hand.
+        driver.interrupt(false);
+        handle(&db, &ctl, Request::Resume).unwrap();
+        assert!(driver.stopped() && !driver.held());
+        let change = ctl.active.lock().unwrap().take().unwrap().change.unwrap();
+        let mut task = db.get(id).unwrap().task;
+        let goal = task.goal.clone();
+        change.apply(&mut task);
+        assert_eq!(task.goal, goal);
+    }
+
+    #[test]
+    fn a_correction_ends_the_hold_and_retires_the_old_plan() {
+        let db = memory();
+        let (ctl, driver, id) = running(&db, report());
+        handle(&db, &ctl, Request::Hold).unwrap();
+        handle(&db, &ctl, Request::Interrupt("Use the other one".into())).unwrap();
+        assert!(driver.stopped() && !driver.held());
+        assert!(matches!(ctl.held(), Hold::No));
+        // While it waits for an approval, the correction replaces the request.
+        *ctl.active.lock().unwrap() = None;
+        let mut task = db.get(id).unwrap().task;
+        task.held = Some(skyhand_core::safety::Approval {
+            action: skyhand_core::Action::Click { id: 1 },
+            target: "Send".into(),
+            fingerprint: 1,
+            pixels: false,
+        });
+        db.checkpoint(id, &task, "approval").unwrap();
+        let old = db.get(id).unwrap().updated;
+        handle(&db, &ctl, Request::Interrupt("Don't send it".into())).unwrap();
+        let record = db.get(id).unwrap();
+        assert_eq!(record.state, "restart");
+        assert!(record.task.goal.ends_with("Don't send it") && record.task.held.is_none());
+        let approve = Request::Review {
+            id,
+            approve: true,
+            updated: old,
+        };
+        assert!(handle(&db, &ctl, approve).is_err());
+        // A built-in command has no model to understand a correction.
+        db.conn
+            .execute("UPDATE tasks SET state='running'", [])
+            .unwrap();
+        db.checkpoint(
+            id,
+            &Task {
+                brain: COMMANDS.into(),
+                ..task
+            },
+            "paused",
+        )
+        .unwrap();
+        let refused = handle(&db, &ctl, Request::Interrupt("No".into()));
+        assert!(refused.err().unwrap().to_string().contains("whole command"));
+    }
+
+    #[test]
+    fn nothing_starts_during_a_hold() {
+        let db = memory();
+        let ctl = Control::default();
+        let pause = || handle(&db, &ctl, Request::Pause);
+        assert!(pause().err().unwrap().to_string().contains("Nothing"));
+        assert!(matches!(ctl.held(), Hold::No));
+        let task = Task {
+            spoken: true,
+            ..report()
+        };
+        let id = db.enqueue(&task).unwrap();
+        pause().unwrap();
+        assert!(matches!(ctl.held(), Hold::Paused(_)));
+        handle(&db, &ctl, Request::Resume).unwrap();
+        // The user took the mouse. Idle time alone does not bring it back.
+        db.conn
+            .execute("UPDATE tasks SET state='paused'", [])
+            .unwrap();
+        assert!(next_task(&db, 500., 60).unwrap().is_none());
+        handle(&db, &ctl, Request::Resume).unwrap();
+        assert_eq!(next_task(&db, 0., 60).unwrap().unwrap().id, id);
+        // The app disappeared while the user was talking.
+        handle(&db, &ctl, Request::Hold).unwrap();
+        assert!(!ctl.abandoned());
+        *ctl.hold.lock().unwrap() = Hold::Speaking(Instant::now() - Duration::from_secs(4));
+        assert!(ctl.abandoned());
+        *ctl.ui.lock().unwrap() = Some(Instant::now());
+        assert!(!ctl.abandoned());
+        // The end of a sentence got lost on the way.
+        *ctl.hold.lock().unwrap() = Hold::Speaking(Instant::now() - Duration::from_secs(61));
+        assert!(ctl.abandoned());
+        handle(&db, &ctl, Request::Hold).unwrap();
+        assert!(!ctl.abandoned());
+        // Submitting what was said ends the hold.
+        let submit = Request::Submit {
+            goal: "Open Safari".into(),
+            mode: Mode::Control,
+            commands: true,
+            spoken: true,
+        };
+        handle(&db, &ctl, submit).unwrap();
+        assert!(matches!(ctl.held(), Hold::No));
     }
 
     #[test]

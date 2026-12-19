@@ -1,7 +1,7 @@
 //! The caller owns policy and approval. This boundary revalidates observations
 //! against live OS state before dispatch. Never retry an ambiguous AX result.
 use anyhow::{Result, ensure};
-use skyhand_core::{Action, Observation};
+use skyhand_core::{Action, Observation, safety::Held};
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -33,6 +33,34 @@ fn search_url(query: &str) -> String {
         }
     }
     url
+}
+
+/// Some of the text was typed before an error. Typing it all again would
+/// repeat that part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Partial;
+impl std::fmt::Display for Partial {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Stopped partway through typing. Check the text before you continue.")
+    }
+}
+
+/// Type one character at a time. `send` verifies the field and then the gate.
+/// If the user spoke in between, nothing was sent, so it does both again.
+fn each<T>(
+    items: impl IntoIterator<Item = T>,
+    mut send: impl FnMut(&T) -> Result<()>,
+) -> Result<()> {
+    for (n, item) in items.into_iter().enumerate() {
+        loop {
+            match send(&item) {
+                Err(error) if error.is::<Held>() => continue,
+                Err(error) if n > 0 => return Err(error.context(Partial)),
+                result => break result?,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Skip the idle gate only for attended work. The cancellation check is mandatory.
@@ -75,6 +103,35 @@ mod tests {
             &|| anyhow::bail!("stop"),
         );
         assert_eq!(result.unwrap_err().to_string(), "stop");
+    }
+
+    #[test]
+    fn typing_goes_on_after_a_hold_without_repeating_anything() {
+        let type_with = |interrupt: &dyn Fn(usize) -> Result<()>| {
+            let (mut typed, mut calls) = (String::new(), 0);
+            let result = each("hello".chars(), |c| {
+                calls += 1;
+                interrupt(calls)?;
+                typed.push(*c);
+                Ok(())
+            });
+            (typed, result)
+        };
+        let (typed, result) = type_with(&|call| {
+            ensure!(!matches!(call, 1 | 4 | 5), Held);
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(typed, "hello");
+        // A stop after the first character says that some text is there.
+        let (typed, result) = type_with(&|call| {
+            ensure!(call < 3, "Stopped");
+            Ok(())
+        });
+        assert_eq!(typed, "he");
+        assert!(result.unwrap_err().is::<Partial>());
+        let (typed, result) = type_with(&|_| anyhow::bail!("Stopped"));
+        assert!(typed.is_empty() && !result.unwrap_err().is::<Partial>());
     }
 
     #[test]

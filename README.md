@@ -150,13 +150,14 @@ Select a screenshot to see the full macOS window with example data.
 ### Voice input
 
 Skyhand recognizes English on your computer with Whisper. In **Settings**,
-find **Voice input** and choose **Download model** (about 78 MB).
+find **Voice input** and choose **Download model** (about 61 MB). You can also
+choose a microphone there, and how easily it picks up your voice.
 
 **Voice control** runs each command as you say it, in the app you are using.
 Turn it on in **New task** or with the microphone on the floating bar. It needs
 **Accessibility**, **Input Monitoring**, and **Microphone** access. The bar shows
-what Skyhand heard and the result. Turning it on selects **Control**. Turning it
-off returns to the mode you had before.
+your words as you speak, then the result. Turning it on selects **Control**.
+Turning it off returns to the mode you had before.
 
 | Say | Result |
 | --- | --- |
@@ -170,9 +171,18 @@ off returns to the mode you had before.
 | “What can I click?” | List the controls in the window. |
 | “Guide mode”, “Ask mode”, “Control mode” | Change what Skyhand may do. |
 | “Just show me how” | Switch to **Guide**. |
-| “Stop” | Cancel the current task. |
+| “Wait”, “Continue” | Pause the current task, or go on with it. |
+| “No, open Safari instead” | Replace a built-in command with another one. |
+| “Use the other one”, “Don't send it” | Correct a task that a model works on. |
+| “Stop”, “Never mind” | Cancel the current task. |
 | “Emergency stop” | Cancel everything until you turn Skyhand back on by hand. |
 | “Stop listening” | Turn voice control off. |
+
+You can talk over a task at any time. Skyhand stops clicking and typing as soon
+as it hears you, even in the middle of a sentence it is typing, and then does
+what you said. If it cannot tell what you meant, it stays paused until you say
+“Continue” or choose **Continue** on the bar. After 10 minutes it cancels the
+task.
 
 Naming a control is enough to click it, unless it looks sensitive. Skyhand still
 waits for you to approve actions such as **Send** or **Delete** on the screen, and

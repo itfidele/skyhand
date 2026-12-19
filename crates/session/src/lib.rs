@@ -5,10 +5,11 @@ pub mod state;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use skyhand_actuation::Partial;
 use skyhand_brains::{Brain, Provider, Reply};
 use skyhand_core::{
     Action, COMMANDS, Mode, Observation, Task,
-    safety::{Arbiter, Decision},
+    safety::{Arbiter, Decision, Held},
     store::{Settings, Store},
 };
 use skyhand_mcp::{Tools, text};
@@ -155,6 +156,7 @@ impl Session {
         Ok(())
     }
     fn read(&mut self, pixels: bool) -> Result<&Observation> {
+        self.driver.wait()?;
         self.budget()?;
         ensure!(self.state == "running", "Session is paused");
         self.enter(Event::Observe)?;
@@ -235,7 +237,10 @@ impl Session {
         // compete for the lock of an installed Skyhand.
         #[cfg(not(test))]
         let _guard = self.driver.lock()?;
-        if self.driver.check(self.generation).is_err() {
+        if let Err(error) = self.driver.check(self.generation) {
+            if error.is::<Held>() {
+                return Err(error);
+            }
             self.state = "paused".into();
             bail!("Another driver took control");
         }
@@ -255,8 +260,8 @@ impl Session {
             self.log("Waiting for approval".into())?;
             bail!("Approval required")
         }
+        let approval = (self.approved, self.task.held.take());
         self.approved = false;
-        self.task.held = None;
         let step = match action {
             Action::Click { id } => {
                 let el = obs.element(*id)?;
@@ -299,13 +304,29 @@ impl Session {
         let result = skyhand_actuation::perform_guarded(action, obs, &check, &idle);
         self.task.in_flight = None;
         if let Err(e) = result {
+            if e.is::<Held>() {
+                // Nothing was sent. The caller reads the screen and tries
+                // again, with the same approval.
+                (self.approved, self.task.held) = approval;
+                self.enter(Event::Think)?;
+                self.save()?;
+                return Err(e);
+            }
+            let partial = e.is::<Partial>();
             if driver.stopped() {
                 self.state = "stopped".into()
+            } else if partial && self.task.active == COMMANDS {
+                // Starting the command again would type the same text twice.
+                self.state = "failed".into()
             } else if driver.check(generation).is_err() || e.to_string() == "Waiting for idle" {
                 self.state = "paused".into()
             } else {
                 // A model may try another way. Let it decide first.
                 self.enter(Event::Think)?;
+            }
+            if partial {
+                // A model sees this when it plans the rest.
+                self.task.steps.push(format!("{step}. {e}"));
             }
             self.log(format!("Interrupted {step} · {e}"))?;
             return Err(e);
@@ -443,6 +464,10 @@ impl Session {
                 }
             }
             if let Err(err) = self.execute(action) {
+                if err.is::<Held>() {
+                    self.last = None;
+                    continue;
+                }
                 if self.state != "running"
                     || self.task.replans >= 3
                     || self.task.mode != Mode::Control
@@ -518,19 +543,31 @@ impl Session {
         if self.task.spoken {
             self.settle()?;
         }
-        let action = if let Some(action) = skyhand_brains::commands::standalone(&self.task)? {
-            self.last = Some(Observation::desktop());
-            action
-        } else {
-            if self.last.is_none() {
-                self.read(false)?;
+        let result = loop {
+            let action = if let Some(action) = skyhand_brains::commands::standalone(&self.task)? {
+                self.last = Some(Observation::desktop());
+                action
+            } else {
+                if self.last.is_none() {
+                    self.read(false)?;
+                }
+                skyhand_brains::commands::next(
+                    &self.task,
+                    self.last.as_ref().context("No active window")?,
+                )?
+            };
+            match self.execute(action) {
+                // The user spoke, and it did not change this command. Find the
+                // target again, because the window may have changed.
+                Err(error) if error.is::<Held>() => {
+                    self.last = None;
+                    if self.task.spoken {
+                        self.settle()?;
+                    }
+                }
+                result => break result?,
             }
-            skyhand_brains::commands::next(
-                &self.task,
-                self.last.as_ref().context("No active window")?,
-            )?
         };
-        let result = self.execute(action)?;
         if self.task.summary.is_empty() {
             self.task.summary = result;
         }
@@ -549,12 +586,20 @@ impl Session {
         if self.task.held.is_some() {
             ensure!(self.approved, "Approval required");
             let held = self.task.held.clone().unwrap();
-            let obs = self.read(held.pixels)?;
-            ensure!(
-                obs.fingerprint == held.fingerprint,
-                "Target changed since approval. Start a new task."
-            );
-            self.execute(held.action)?;
+            loop {
+                let obs = self.read(held.pixels)?;
+                ensure!(
+                    obs.fingerprint == held.fingerprint,
+                    "Target changed since approval. Start a new task."
+                );
+                match self.execute(held.action.clone()) {
+                    Err(error) if error.is::<Held>() => continue,
+                    result => {
+                        result?;
+                        break;
+                    }
+                }
+            }
         }
         let pin = if self.task.brain.is_empty() {
             &self.settings.pinned
@@ -638,12 +683,17 @@ impl Session {
         if let Err(e) = &result {
             self.task.summary = e.to_string();
         }
-        // A paused task resumes once the computer is idle. By then, the user
-        // may have moved on to something that a spoken command would disturb.
+        // By the time the computer is idle, the user may have moved on to
+        // something that a spoken task would disturb. A single command is
+        // easily said again. Longer work waits for “Continue”.
         if self.task.spoken && self.state == "paused" {
-            self.state = "failed".into();
-            self.task.summary =
-                "You were using the mouse or keyboard. Let go and say it again.".into();
+            self.task.summary = if self.task.active == COMMANDS {
+                self.state = "failed".into();
+                "You were using the mouse or keyboard. Let go and say it again."
+            } else {
+                "Paused while you use the mouse or keyboard. Say “Continue” to go on."
+            }
+            .into();
         }
         // A report from a run that was stopped or corrected is refused, and the
         // user's choice stands.
@@ -795,15 +845,43 @@ mod tests {
     }
     #[test]
     fn a_spoken_command_never_runs_late() {
-        for (spoken, state) in [(true, "failed"), (false, "paused")] {
+        for (spoken, brain, state, hint) in [
+            (true, COMMANDS, "failed", "say it again"),
+            // Longer work keeps its progress, and waits to be told.
+            (true, "claude", "paused", "Say “Continue”"),
+            (false, COMMANDS, "paused", "Another driver"),
+        ] {
             let mut s = fixture();
             s.task.spoken = spoken;
+            s.task.active = brain.into();
             s.state = "paused".into();
             let result = Err(anyhow::anyhow!("Another driver took control"));
             assert!(s.finish(result).is_err());
             assert_eq!(s.state, state);
-            assert_eq!(s.task.summary.contains("say it again"), spoken);
+            assert!(s.task.summary.contains(hint), "{}", s.task.summary);
         }
+    }
+    #[test]
+    fn input_waits_while_the_user_talks_and_the_task_goes_on() {
+        let mut s = fixture();
+        s.task.mode = Mode::Control;
+        s.generation = s.driver.generation();
+        let driver = s.driver.clone();
+        driver.hold(true);
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| s.mutate(&Action::Scroll { dy: 240 }));
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(!step.is_finished());
+            driver.hold(false);
+            assert!(step.join().unwrap().unwrap_err().is::<Held>());
+        });
+        // Not a pause and not a failure. The caller reads the screen again.
+        assert_eq!(s.state, "running");
+        assert!(s.task.steps.is_empty() && s.task.in_flight.is_none());
+        // A stop does not wait for the user to finish talking.
+        driver.hold(true);
+        driver.interrupt(true);
+        assert!(s.read(false).is_err());
     }
     #[test]
     fn only_the_users_own_commands_skip_the_click_approval() {

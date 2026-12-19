@@ -18,5 +18,13 @@ flate2 = "1"
 tar = {version = "0.4", default-features = false}
 tempfile = "3"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 voice = ["dep:whisper-rs"]
+
+# The graphics processor recognizes speech several times faster. Every Mac with
+# Apple silicon has Metal.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+whisper-rs = { version = "0.16", optional = true, features = ["metal"] }

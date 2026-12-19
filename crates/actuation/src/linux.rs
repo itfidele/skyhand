@@ -94,11 +94,10 @@ fn type_text(obs: &Observation, text: &str, check: Gate, before_pixel: Gate) -> 
         .chars()
         .map(|c| driver.character(c))
         .collect::<Result<Vec<_>>>()?;
-    for chord in keys {
+    crate::each(keys, |chord| {
         run(target.verify(true))?;
-        driver.press(&chord, check, before_pixel)?;
-    }
-    Ok(())
+        driver.press(chord, check, before_pixel)
+    })
 }
 
 pub(super) fn dispatch(

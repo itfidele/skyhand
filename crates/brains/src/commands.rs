@@ -178,6 +178,12 @@ pub enum Spoken {
     Stop,
     /// Turn off all input until the user turns it back on by hand.
     Halt,
+    /// Keep the task, but do nothing until the user says more.
+    Wait,
+    /// Go on with a task that waits.
+    Continue,
+    /// A change to what the running task should do, in the user's own words.
+    Correct(String),
     /// Change what Skyhand may do from now on.
     Switch(Mode),
     /// Turn voice control off.
@@ -237,6 +243,132 @@ fn stop(lower: &str) -> bool {
     words.peek() == Some(&"stop") && words.all(|word| matches!(word, "stop" | "and"))
 }
 
+const WAITS: &[&str] = &[
+    "wait",
+    "wait wait",
+    "wait a minute",
+    "wait a moment",
+    "wait a second",
+    "hold on",
+    "hold on a second",
+    "hang on",
+    "pause",
+    "one moment",
+    "one second",
+    "just a minute",
+    "just a moment",
+    "just a second",
+];
+const CONTINUES: &[&str] = &[
+    "continue",
+    "continue from here",
+    "go on",
+    "go ahead",
+    "resume",
+    "resume from here",
+    "carry on",
+    "keep going",
+];
+const CANCELS: &[&str] = &[
+    "stop it",
+    "stop that",
+    "stop now",
+    "cancel",
+    "cancel it",
+    "cancel that",
+    "never mind",
+    "nevermind",
+    "forget it",
+    "forget that",
+];
+/// How people start to change their mind.
+const TURNS: &[&str] = &[
+    "no ",
+    "no, ",
+    "wait ",
+    "wait, ",
+    "actually ",
+    "actually, ",
+    "sorry ",
+    "sorry, ",
+    "hold on ",
+    "hold on, ",
+    "i meant ",
+    "i said ",
+];
+/// How an instruction about the current task starts. Anything else might be
+/// other conversation in the room.
+const CHANGES: &[&str] = &[
+    "use ",
+    "try ",
+    "choose ",
+    "pick ",
+    "select ",
+    "don't ",
+    "do not ",
+    "not ",
+    "send ",
+    "change ",
+    "make it ",
+    "make that ",
+    "put ",
+    "add ",
+    "remove ",
+    "skip ",
+    "close ",
+    "go ",
+    "the other ",
+    "the first ",
+    "the second ",
+    "the third ",
+    "the last ",
+    "the next ",
+    "the previous ",
+];
+
+/// What follows “no”, “wait” or “actually”.
+fn turn(lower: &str) -> &str {
+    let mut rest = lower;
+    while let Some(next) = strip(rest, TURNS) {
+        rest = next.trim_start();
+    }
+    rest
+}
+fn corrects(lower: &str) -> bool {
+    let rest = turn(lower);
+    strip(rest, CHANGES).is_some()
+        || (rest.len() < lower.len() && (acts(rest) || strip(rest, POINTERS).is_some()))
+        || lower.ends_with(" instead")
+}
+
+/// The complete command inside a correction, such as “open Safari” in “No,
+/// open Safari instead”. A built-in command has no model to interpret the rest.
+pub fn replacement(heard: &str) -> Option<(String, Mode)> {
+    let text = tidy(addressed(heard.trim()).0);
+    let lower = text.to_ascii_lowercase();
+    let rest = turn(&lower);
+    let text = &text[text.len() - rest.len()..];
+    let end = rest.strip_suffix(" instead").unwrap_or(rest).len();
+    match spoken(&text[..end]) {
+        Spoken::Run(goal, mode) => Some((goal, mode)),
+        _ => None,
+    }
+}
+
+/// Whether nothing the user could add would change the meaning. Voice control
+/// acts on these sooner, without waiting for a longer pause.
+pub fn complete(heard: &str) -> bool {
+    let lower = tidy(addressed(heard.trim()).0).to_ascii_lowercase();
+    match spoken(heard) {
+        Spoken::Stop | Spoken::Halt | Spoken::Switch(_) | Spoken::Sleep => true,
+        Spoken::Wait | Spoken::Continue => true,
+        Spoken::Run(..) => {
+            SCROLLS.iter().any(|(phrase, _)| *phrase == lower) || shortcut(&lower).is_some()
+        }
+        _ => false,
+    }
+}
+
 pub fn spoken(heard: &str) -> Spoken {
     // Speech recognition describes sounds in brackets.
     let heard = heard.trim();
@@ -254,7 +386,6 @@ pub fn spoken(heard: &str) -> Spoken {
     }
     match lower.as_str() {
         "" => return Spoken::Unknown,
-        "stop it" | "stop that" | "stop now" => return Spoken::Stop,
         "just show me" | "just show me how" | "just show me how to do it" => {
             return Spoken::Switch(Mode::Guide);
         }
@@ -263,6 +394,16 @@ pub fn spoken(heard: &str) -> Spoken {
             return Spoken::Show;
         }
         _ => {}
+    }
+    let plain = strip(&lower, &["okay ", "ok "]).unwrap_or(&lower);
+    if CANCELS.contains(&plain) {
+        return Spoken::Stop;
+    }
+    if WAITS.contains(&plain) {
+        return Spoken::Wait;
+    }
+    if CONTINUES.contains(&plain) {
+        return Spoken::Continue;
     }
     if let Some(mode) = mode(&lower) {
         return Spoken::Switch(mode);
@@ -276,6 +417,9 @@ pub fn spoken(heard: &str) -> Spoken {
     }
     if acts(&lower) {
         return Spoken::Run(text, Mode::Control);
+    }
+    if corrects(&lower) {
+        return Spoken::Correct(text);
     }
     if called {
         Spoken::Ask(text)
@@ -990,6 +1134,106 @@ mod tests {
         assert!(ask("What's on the screen?", &obs).ends_with("and 13 more."));
         obs.elements.clear();
         assert!(ask("What can I click?", &obs).contains("shares no control names"));
+    }
+
+    #[test]
+    fn voice_steers_a_running_task() {
+        for heard in ["Wait.", "Hold on!", "Pause.", "Wait, wait.", "One moment."] {
+            assert_eq!(spoken(heard), Spoken::Wait, "{heard}");
+        }
+        for heard in [
+            "Continue.",
+            "Go ahead.",
+            "Continue from here.",
+            "Okay, continue.",
+        ] {
+            assert_eq!(spoken(heard), Spoken::Continue, "{heard}");
+        }
+        for heard in ["Never mind.", "Nevermind.", "Cancel that.", "Stop it."] {
+            assert_eq!(spoken(heard), Spoken::Stop, "{heard}");
+        }
+        for heard in [
+            "Use the other one",
+            "No, the second one",
+            "Don't send it",
+            "Actually, open Safari instead",
+            "Wait, no, click Save",
+            "Computer, use the other one",
+            "The first one instead",
+        ] {
+            let said = heard.trim_start_matches("Computer, ");
+            match spoken(heard) {
+                Spoken::Correct(text) => assert_eq!(text.len(), said.replacen(", ", " ", 1).len()),
+                other => panic!("{heard}: {other:?}"),
+            }
+        }
+        // Conversation in the room. None of it may change a task.
+        for heard in [
+            "No problem.",
+            "Actually, that was funny.",
+            "Sorry, I was on the phone.",
+            "Yes.",
+            "No.",
+            "I'll wait for you outside",
+            "Please hold the door",
+        ] {
+            assert_eq!(spoken(heard), Spoken::Unknown, "{heard}");
+        }
+        // Commands of their own keep working.
+        assert_eq!(
+            spoken("Go back."),
+            Spoken::Run("Go back".into(), Mode::Control)
+        );
+        assert_eq!(
+            spoken("Select all."),
+            Spoken::Run("Select all".into(), Mode::Control)
+        );
+    }
+
+    #[test]
+    fn a_correction_can_replace_a_single_command() {
+        let run = |goal: &str, mode| Some((goal.to_owned(), mode));
+        for (heard, goal, mode) in [
+            (
+                "Actually, open Safari instead.",
+                "open Safari",
+                Mode::Control,
+            ),
+            ("No, click Save instead", "click Save", Mode::Control),
+            ("Wait, no, scroll up", "scroll up", Mode::Control),
+            ("No, find Settings", "find Settings", Mode::Guide),
+            ("Computer, actually, go back", "go back", Mode::Control),
+        ] {
+            assert_eq!(replacement(heard), run(goal, mode), "{heard}");
+        }
+        for heard in ["Use the other one", "Don't send it", "No", "No, stop"] {
+            assert_eq!(replacement(heard), None, "{heard}");
+        }
+    }
+
+    #[test]
+    fn only_finished_commands_run_early() {
+        for heard in [
+            "Stop.",
+            "Scroll down.",
+            "Copy.",
+            "Wait.",
+            "Guide mode.",
+            "Press Tab.",
+        ] {
+            assert!(complete(heard), "{heard}");
+        }
+        // More words may follow.
+        for heard in [
+            "Type hello",
+            "Open Safari",
+            "Click Save",
+            "Use the other one",
+            "No",
+            "",
+        ] {
+            assert!(!complete(heard), "{heard}");
+        }
     }
 
     #[test]

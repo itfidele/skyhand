@@ -158,7 +158,7 @@ fn type_text(obs: &Observation, text: &str, check: Gate, before_pixel: Gate) -> 
             return Ok(());
         }
     }
-    for ch in text.chars() {
+    crate::each(text.chars(), |ch| {
         ensure!(focused(&*live_app(obs)?)? == field, "Input changed");
         key_pair(
             0,
@@ -166,9 +166,8 @@ fn type_text(obs: &Observation, text: &str, check: Gate, before_pixel: Gate) -> 
             ch.encode_utf16(&mut [0; 2]),
             check,
             before_pixel,
-        )?;
-    }
-    Ok(())
+        )
+    })
 }
 
 fn hit_test(point: CGPoint) -> Result<CFRetained<AXUIElement>> {

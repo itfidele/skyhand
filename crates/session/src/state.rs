@@ -99,6 +99,9 @@ struct Machine {
     phase: Phase,
     activity: Activity,
     run: u64,
+    /// Shown instead of `phase` while a task waits for the user. The task keeps
+    /// its own state underneath, to go on from there.
+    hold: Option<Phase>,
 }
 impl Machine {
     /// With the microphone on, an idle session is listening.
@@ -123,7 +126,19 @@ impl Controller {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn phase(&self) -> Phase {
-        self.machine().phase
+        let m = self.machine();
+        m.hold.filter(|_| m.phase.working()).unwrap_or(m.phase)
+    }
+    /// The user started to talk over a task, or asked it to wait.
+    pub fn hold(&self, paused: bool) {
+        self.machine().hold = Some(if paused {
+            Phase::Paused
+        } else {
+            Phase::Interrupted
+        });
+    }
+    pub fn release(&self) {
+        self.machine().hold = None;
     }
     pub fn activity(&self) -> Activity {
         self.machine().activity
@@ -274,6 +289,29 @@ mod tests {
         assert_eq!(c.phase(), Interrupted);
         let new = c.begin();
         assert_eq!(c.apply(new, Event::Observe).unwrap(), Observing);
+    }
+
+    #[test]
+    fn a_hold_covers_the_task_without_changing_it() {
+        let (c, run) = at(Thinking);
+        c.hold(false);
+        assert_eq!(c.phase(), Interrupted);
+        // A model may answer while the user talks. Its reply is still valid.
+        c.apply(run, Event::Observe).unwrap();
+        c.hold(true);
+        assert_eq!(c.phase(), Paused);
+        c.release();
+        assert_eq!(c.phase(), Observing);
+        // Nothing to hold back, so the microphone's state shows.
+        c.apply(run, Event::Finish).unwrap();
+        c.microphone(true);
+        c.hold(false);
+        assert_eq!(c.phase(), Listening);
+        // Stop is never hidden behind a pause.
+        let (c, _) = at(Acting);
+        c.hold(true);
+        c.stop();
+        assert_eq!(c.phase(), Stopped);
     }
 
     #[test]

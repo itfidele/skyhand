@@ -242,7 +242,7 @@ fn type_text(
             }
         }
     }
-    for ch in text.chars() {
+    crate::each(text.chars(), |ch| {
         // SAFETY: compare live interfaces on this COM apartment before every
         // Unicode scalar. The entire surrogate pair goes in one input batch.
         ensure!(
@@ -259,9 +259,8 @@ fn type_text(
                 ]
             })
             .collect::<Vec<_>>();
-        send(&events, check, before_pixel)?;
-    }
-    Ok(())
+        send(&events, check, before_pixel)
+    })
 }
 
 pub(super) fn dispatch(
