@@ -8,8 +8,8 @@ use field::Field;
 use gpui::{
     Action, AnyWindowHandle, App, AssetSource, Bounds, ClickEvent, Context, Div, Entity,
     FocusHandle, Focusable, FontWeight, Global, KeyBinding, KeyDownEvent, Menu, MenuItem,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, OsAction, Pixels, Role,
-    ScrollHandle, SharedString, SystemMenuType, TitlebarOptions, WeakEntity, Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, OsAction, PathPromptOptions, Pixels,
+    Role, ScrollHandle, SharedString, SystemMenuType, TitlebarOptions, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowKind,
     WindowOptions, actions, div, point, prelude::*, px, size,
 };
@@ -21,6 +21,7 @@ use skyhand_core::{
 use skyhand_daemon::{Request, Status, request};
 use skyhand_inference::voice::{self, Voice, Words};
 use skyhand_session::{lock::EMERGENCY, ordered, state::Phase};
+use skyhand_skills::{Skill, servers, servers::Server};
 use std::{
     borrow::Cow,
     sync::{
@@ -51,6 +52,7 @@ actions!(
         ShowSchedules,
         ShowBrains,
         ShowPermissions,
+        ShowSkills,
         Minimize,
         Zoom,
         Website,
@@ -64,6 +66,7 @@ enum Page {
     Start,
     Permissions,
     Brains,
+    Skills,
     Tasks,
     Settings,
     Inbox,
@@ -90,9 +93,11 @@ struct Scan {
     access: [bool; 5],
     speech: bool,
     microphones: Vec<String>,
+    skills: Vec<Skill>,
+    servers: Vec<Server>,
 }
 impl Scan {
-    fn run(prefs: &Settings, discover: bool) -> Self {
+    fn run(prefs: &Settings, discover: bool, skills: bool) -> Self {
         let (screen, ax) = skyhand_perception::permissions();
         let (mic, notes) = native::extra_status();
         let brains = ordered(
@@ -123,6 +128,12 @@ impl Scan {
             ],
             speech: voice::ready(),
             microphones: voice::microphones(),
+            skills: if skills {
+                skyhand_skills::find()
+            } else {
+                vec![]
+            },
+            servers: if skills { servers::find() } else { vec![] },
         }
     }
 }
@@ -179,6 +190,9 @@ struct Panel {
     pill: bool,
     api: String,
     cron: Entity<Field>,
+    /// Where to get a skill, and an MCP server.
+    skill: Entity<Field>,
+    server: Entity<Field>,
     schedules: Vec<(i64, String, String)>,
     pending: bool,
     online: bool,
@@ -231,6 +245,15 @@ enum Cmd {
     Router,
     Spend(f64),
     Sort,
+    /// Turn one skill on or off, or all of them.
+    Skill(String),
+    Skills(bool),
+    AddSkill,
+    SkillFolder,
+    RemoveSkill(String),
+    Server(String),
+    AddServer,
+    RemoveServer(String),
 }
 impl Panel {
     fn init(main: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
@@ -252,6 +275,8 @@ impl Panel {
                 brains: vec![],
                 speech: false,
                 microphones: vec![],
+                skills: vec![],
+                servers: vec![],
             },
             status: "Opening…".into(),
             jobs: vec![],
@@ -269,6 +294,8 @@ impl Panel {
             pill: false,
             api: "openai".into(),
             cron: cx.new(|cx| Field::new("0 8 * * 1-5", false, cx)),
+            skill: cx.new(|cx| Field::new("GitHub link or owner/repo", false, cx)),
+            server: cx.new(|cx| Field::new("https://… or npx -y package", false, cx)),
             schedules: vec![],
             pending: false,
             online: false,
@@ -534,9 +561,10 @@ impl Panel {
         let id = self.scan_id;
         // Optional providers are discovered when the user opens Brains.
         let discover = self.page == Page::Brains || prefs.pinned != COMMANDS;
+        let skills = self.page == Page::Skills;
         self.work(
             cx,
-            move || Ok(Scan::run(&prefs, discover)),
+            move || Ok(Scan::run(&prefs, discover, skills)),
             move |s, scan, _| {
                 if s.scan_id == id {
                     s.scan = scan;
@@ -553,6 +581,15 @@ impl Panel {
                     .brains
                     .iter()
                     .any(|p| p.local || self.prefs.consent.contains(&p.id)))
+    }
+    /// Whether a model is set up and may see the screen.
+    fn ready(&self) -> bool {
+        !self.using_commands()
+            && self
+                .scan
+                .brains
+                .first()
+                .is_some_and(|b| b.local || self.prefs.consent.contains(&b.id))
     }
     fn provider_label(&self) -> String {
         if self.using_commands() {
@@ -890,13 +927,7 @@ impl Panel {
             }
             Spoken::Run(goal, mode) => self.command_by_voice(goal, mode, cx),
             Spoken::Ask(goal) => {
-                let ready = !self.using_commands()
-                    && self
-                        .scan
-                        .brains
-                        .first()
-                        .is_some_and(|b| b.local || self.prefs.consent.contains(&b.id));
-                if ready {
+                if self.ready() {
                     self.say(goal, self.mode, false, cx)
                 } else {
                     self.heard = format!("Choose a model in Brains for “{goal}”");
@@ -909,6 +940,10 @@ impl Panel {
             }
             Spoken::Unknown if !words.sure => {
                 self.heard = format!("Not sure I heard “{text}”. Say it again.")
+            }
+            Spoken::Unknown if self.ready() => {
+                let brain = self.provider_label();
+                self.heard = format!("To ask {brain}, start with “Computer”. Heard “{text}”")
             }
             Spoken::Unknown => self.heard = format!("Not a command: “{text}”"),
         }
@@ -980,6 +1015,8 @@ impl Panel {
             mode,
             commands,
             spoken: true,
+            // Built-in commands are faster, but they cannot do everything.
+            fallback: (commands && self.ready()).then_some(self.mode),
         };
         self.ask(submit, cx, |s, res| {
             s.tracking = res.jobs.iter().map(|r| r.id).max()
@@ -1051,6 +1088,7 @@ impl Panel {
                         mode: *mode.lock().unwrap(),
                         commands,
                         spoken: false,
+                        fallback: None,
                     },
                 })
             });
@@ -1075,6 +1113,30 @@ impl Panel {
         })
         .detach();
     }
+    /// Add skills from a folder or from GitHub, and turn them on.
+    fn install(&mut self, source: String, cx: &mut Context<Self>) {
+        self.status = "Adding skills…".into();
+        let local_only = self.prefs.local_only;
+        self.work(
+            cx,
+            move || skyhand_skills::install(&source, local_only),
+            |s, added, cx| {
+                s.status = match (added.skills.len(), added.kept.len()) {
+                    (0, _) => "You already have these skills. Remove one to add it again.".into(),
+                    (1, 0) => "Added 1 skill.".into(),
+                    (n, 0) => format!("Added {n} skills."),
+                    (n, kept) => {
+                        format!("Added {n}. You already had {kept}, which stay as they were.")
+                    }
+                };
+                s.prefs.skills.extend(added.skills);
+                s.persist(cx);
+                s.skill.update(cx, |f, cx| f.set(String::new(), cx));
+                s.refresh(cx);
+            },
+        );
+        cx.notify();
+    }
     fn command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         self.status.clear();
         match cmd {
@@ -1094,13 +1156,15 @@ impl Panel {
                     self.key.focus_handle(cx),
                     self.filter.focus_handle(cx),
                     self.cron.focus_handle(cx),
+                    self.skill.focus_handle(cx),
+                    self.server.focus_handle(cx),
                     self.list.clone(),
                     self.focus.clone(),
                 ];
                 if window.focused(cx).is_none_or(|f| mine.contains(&f)) {
                     window.focus(&target, cx);
                 }
-                if matches!(page, Page::Brains | Page::Settings) && !cx.is_test() {
+                if matches!(page, Page::Brains | Page::Settings | Page::Skills) && !cx.is_test() {
                     self.refresh(cx);
                 }
             }
@@ -1297,6 +1361,75 @@ impl Panel {
                 self.prefs.spend = v;
                 self.persist(cx);
             }
+            Cmd::Skill(id) => {
+                toggle(&mut self.prefs.skills, id);
+                self.persist(cx);
+            }
+            Cmd::Skills(on) => {
+                self.prefs.skills = if on {
+                    self.scan.skills.iter().map(Skill::id).collect()
+                } else {
+                    vec![]
+                };
+                self.persist(cx);
+            }
+            Cmd::AddSkill => {
+                let source = self.skill.read(cx).value();
+                if source.trim().is_empty() {
+                    self.status = "Enter a GitHub link first.".into();
+                } else {
+                    self.install(source, cx);
+                }
+            }
+            Cmd::SkillFolder => {
+                let folder = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Add".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = folder.await
+                        && let Some(path) = paths.first()
+                    {
+                        let source = path.display().to_string();
+                        let _ = this.update(cx, |s, cx| s.install(source, cx));
+                    }
+                })
+                .detach();
+            }
+            Cmd::RemoveSkill(id) => {
+                self.prefs.skills.retain(|on| *on != id);
+                self.persist(cx);
+                self.work(
+                    cx,
+                    move || skyhand_skills::remove(&id),
+                    |s, _, cx| s.refresh(cx),
+                );
+            }
+            Cmd::Server(id) => {
+                toggle(&mut self.prefs.servers, id);
+                self.persist(cx);
+            }
+            Cmd::AddServer => {
+                let text = self.server.read(cx).value();
+                self.work(
+                    cx,
+                    move || servers::add(&text),
+                    |s, server, cx| {
+                        s.status = format!("Added {}.", server.name);
+                        s.prefs.servers.push(server.id());
+                        s.persist(cx);
+                        s.server.update(cx, |f, cx| f.set(String::new(), cx));
+                        s.refresh(cx);
+                    },
+                );
+            }
+            Cmd::RemoveServer(id) => {
+                self.prefs.servers.retain(|on| *on != id);
+                self.persist(cx);
+                self.work(cx, move || servers::remove(&id), |s, _, cx| s.refresh(cx));
+            }
             Cmd::Builtin => {
                 if self.prefs.local_only {
                     self.status = "Downloads are disabled in local-only mode.".into();
@@ -1404,6 +1537,7 @@ fn commands(cx: &mut App) {
     visits::<ShowSchedules>(cx, Page::Schedules);
     visits::<ShowBrains>(cx, Page::Brains);
     visits::<ShowPermissions>(cx, Page::Permissions);
+    visits::<ShowSkills>(cx, Page::Skills);
     visits::<Preferences>(cx, Page::Settings);
     on::<CloseWindow>(cx, |s, w, cx| {
         if put_away(s.tray.is_some(), w, cx) {
@@ -1439,6 +1573,7 @@ fn commands(cx: &mut App) {
         KeyBinding::new(ui::chord!("3"), ShowSchedules, None),
         KeyBinding::new(ui::chord!("4"), ShowBrains, None),
         KeyBinding::new(ui::chord!("5"), ShowPermissions, None),
+        KeyBinding::new(ui::chord!("6"), ShowSkills, None),
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
     ]);
@@ -1491,6 +1626,7 @@ fn commands(cx: &mut App) {
             MenuItem::action("Schedules", ShowSchedules),
             MenuItem::action("Brains", ShowBrains),
             MenuItem::action("Permissions", ShowPermissions),
+            MenuItem::action("Skills", ShowSkills),
         ]),
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
@@ -1767,6 +1903,70 @@ mod tests {
             assert_eq!(say(p, "No, I think so too.", cx), ["Hold", "Release"]);
             assert!(p.heard.starts_with("Not a command"), "{}", p.heard);
         });
+    }
+    #[gpui::test]
+    fn voice_hands_a_command_to_the_chosen_model_if_needed(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            listening(p);
+            p.online = true;
+            let two = "Open Google Chrome and open Google.";
+            assert!(say(p, two, cx)[1].ends_with("fallback: None }"));
+            p.prefs.pinned = "codex".into();
+            p.scan.brains = vec![Choice {
+                id: "codex".into(),
+                model: String::new(),
+                local: false,
+            }];
+            // It may not see the screen yet.
+            assert!(say(p, two, cx)[1].ends_with("fallback: None }"));
+            p.prefs.consent = vec!["codex".into()];
+            let sent = say(p, two, cx);
+            assert!(sent[1].contains("commands: true"), "{sent:?}");
+            assert!(sent[1].ends_with("fallback: Some(Control) }"), "{sent:?}");
+            // A model gets no more than the user allows at the moment.
+            p.mode = Mode::Guide;
+            let sent = say(p, "Find Save.", cx);
+            assert!(sent[1].ends_with("fallback: Some(Guide) }"), "{sent:?}");
+            assert!(say(p, "Computer, plan my week.", cx)[1].contains("commands: false"));
+            assert_eq!(say(p, "Lovely weather.", cx), ["Hold", "Release"]);
+            assert!(p.heard.contains("start with “Computer”"), "{}", p.heard);
+        });
+    }
+    #[gpui::test]
+    fn skills_and_servers_are_turned_on_by_hand(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        let skill = |name: &str, source| Skill {
+            name: name.into(),
+            description: "é".repeat(200),
+            dir: name.into(),
+            source,
+        };
+        p.update(cx, |p, _| {
+            p.scan.skills = vec![skill("notes", PRODUCT), skill("pdf", "Claude")];
+            let setup = serde_json::json!({"mcpServers": {"files": {"command": "npx"}}});
+            p.scan.servers = servers::parse("Claude", &setup);
+        });
+        cx.simulate_resize(size(px(900.), px(1400.)));
+        click(cx, "Skills");
+        p.update(cx, |p, _| {
+            assert!(p.page == Page::Skills);
+            assert!(p.prefs.skills.is_empty() && p.prefs.servers.is_empty());
+        });
+        click(cx, "pdf");
+        click(cx, "files");
+        p.update(cx, |p, _| {
+            assert_eq!(p.prefs.skills, ["pdf"]);
+            assert_eq!(p.prefs.servers, ["Claude/files"]);
+        });
+        click(cx, "Use all skills");
+        p.update(cx, |p, _| assert_eq!(p.prefs.skills, ["notes", "pdf"]));
+        click(cx, "Use all skills");
+        p.update(cx, |p, _| assert!(p.prefs.skills.is_empty()));
+        click(cx, "Add skill");
+        p.update(cx, |p, _| assert!(p.status.contains("GitHub link")));
+        click(cx, "Choose a model");
+        p.update(cx, |p, _| assert!(p.page == Page::Brains));
     }
     #[gpui::test]
     fn a_paused_task_offers_to_continue(cx: &mut TestAppContext) {

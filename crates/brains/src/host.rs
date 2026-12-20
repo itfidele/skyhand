@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TOOLS: [&str; 12] = [
+const TOOLS: [&str; 15] = [
     "ui_tree",
     "screenshot",
     "find_element",
@@ -26,6 +26,9 @@ const TOOLS: [&str; 12] = [
     "web_search",
     "wait_for_change",
     "task_status",
+    "use_skill",
+    "list_tools",
+    "use_tool",
 ];
 const TOKEN: &str = "SKYHAND_MCP_BEARER";
 
@@ -139,7 +142,7 @@ impl Cli {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let guard = format!(
-            "{GUARD} Use only the skyhand MCP tools. Start with ui_tree, request screenshot only when necessary. Never invoke run_task. If a tool refuses an action, stop and report what remains. Finish with a short plain-text result."
+            "{GUARD} Use only the skyhand MCP tools. Request screenshot only when necessary. Never invoke run_task. If a tool refuses an action, stop and report what remains. Finish with a short plain-text result."
         );
         match self.name {
             "codex" => {
@@ -173,6 +176,11 @@ impl Cli {
                     format!("mcp_servers.skyhand.bearer_token_env_var={}", json!(TOKEN)),
                     format!("mcp_servers.skyhand.enabled_tools={}", json!(TOOLS)),
                     "mcp_servers.skyhand.required=true".into(),
+                    // Codex cannot ask anyone here, so it would cancel each call.
+                    // Skyhand decides which of its tools need an approval.
+                    "mcp_servers.skyhand.default_tools_approval_mode=\"approve\"".into(),
+                    // A server may have to download before its first answer.
+                    "mcp_servers.skyhand.tool_timeout_sec=180".into(),
                 ] {
                     cmd.arg("-c").arg(value);
                 }
@@ -330,13 +338,19 @@ fn summary(mut output: impl BufRead) -> Result<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fixture(name: &'static str, script: &str) -> (tempfile::TempDir, Cli) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
-        fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        // Another process writes the script. If this one did, a program started by a
+        // parallel test could inherit the open file and Linux would refuse to run it.
+        let written = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$2" >"$1" && chmod 700 "$1""#, "sh"])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\nset -eu\n{script}\n"))
+            .status()
+            .unwrap();
+        assert!(written.success());
         (dir, Cli { name, path })
     }
 
@@ -350,7 +364,7 @@ test "$1" = exec
 test "$2" = --json
 test "$SKYHAND_MCP_BEARER" = session_secret
 case "$*" in *session_secret*|*task_goal*) exit 1 ;; esac
-case "$*" in *--ephemeral*--ignore-user-config*read-only*developer_instructions*enabled_tools*) ;; *) exit 2 ;; esac
+case "$*" in *--ephemeral*--ignore-user-config*read-only*developer_instructions*enabled_tools*skyhand.default_tools_approval_mode=*) ;; *) exit 2 ;; esac
 read -r line
 test "$line" = task_goal
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}'

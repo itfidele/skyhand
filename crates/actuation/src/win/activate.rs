@@ -115,7 +115,7 @@ pub(super) fn activate(name: &str, check: Gate) -> Result<()> {
         "notepad" => "notepad.exe",
         "paint" | "mspaint" => "mspaint.exe",
         "explorer" => "explorer.exe",
-        _ => bail!("Open this app first to permit switching"),
+        _ => bail!(crate::Missing),
     };
     let mut buf = [0; 1024];
     // SAFETY: windows-rs passes the actual capacity of this UTF-16 buffer.

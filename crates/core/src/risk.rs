@@ -214,6 +214,37 @@ pub(crate) fn key(obs: &Observation, focus: Option<&Element>, keys: &str) -> boo
         keys => !each(SHORTCUTS).any(|known| known == keys),
     }
 }
+/// Names of tools that only look something up.
+const READS: &[&str] = &["get|list|search|read|find|describe|lookup|count|view"];
+
+/// Whether a tool of an MCP server only reads. The server may say so itself.
+pub(crate) fn reads(tool: &str, hint: Option<bool>) -> bool {
+    hint.unwrap_or_else(|| {
+        let name = plain(tool);
+        let first = name.split_whitespace().next().unwrap_or_default();
+        each(READS).any(|verb| verb == first) && !has(&name, COMMITS)
+    })
+}
+/// Whether the input has a web address that is not in the user's task. Opening
+/// one can hand something over to whoever runs that site.
+pub(crate) fn reveals(input: &serde_json::Value, goal: &str) -> bool {
+    use serde_json::Value;
+    let written = |address: &str| {
+        goal.split_whitespace()
+            .any(|word| word == address || word.trim_end_matches(['.', ',', '?', '!']) == address)
+    };
+    match input {
+        Value::String(text) => text
+            .split_whitespace()
+            .any(|word| word.contains("//") && !written(word)),
+        Value::Array(items) => items.iter().any(|v| reveals(v, goal)),
+        Value::Object(map) => map.iter().any(|(key, v)| {
+            let address = has(&plain(key), &["url|uri|href|host|hostname|domain"]);
+            reveals(v, goal) || (address && v.as_str().is_some_and(|text| !written(text)))
+        }),
+        _ => false,
+    }
+}
 /// One spelling for each shortcut, as the input drivers read them.
 fn chord(keys: &str) -> String {
     let keys = keys.to_lowercase();

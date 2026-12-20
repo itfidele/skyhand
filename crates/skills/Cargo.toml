@@ -1,0 +1,16 @@
+[package]
+name = "skyhand-skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+skyhand-core.workspace = true
+dirs = "6"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+toml = "0.8"
+ureq = { version = "2.12", features = ["json", "tls"] }

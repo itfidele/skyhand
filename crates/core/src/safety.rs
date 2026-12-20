@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::bail;
 use std::{
     fs::{File, OpenOptions},
     sync::{
@@ -182,6 +183,7 @@ impl Policy {
     }
     pub fn authorize(&self, action: &Action, obs: &Observation, mode: Mode) -> Result<Decision> {
         action.validate()?;
+        ensure!(!action.off_screen(), "Not a desktop step");
         ensure!(
             (obs.is_desktop() || self.allows(&obs.app, &obs.title))
                 && !obs.secure
@@ -285,9 +287,86 @@ impl Policy {
         }
     }
 }
+/// Whether a call to a tool of an MCP server may run now. `reads` is what the
+/// server says about the tool. The screen plays no part, so an approval holds
+/// for exactly this input, whatever is in front by then.
+pub fn tool(action: &Action, goal: &str, mode: Mode, reads: Option<bool>) -> Result<Decision> {
+    action.validate()?;
+    let Action::UseTool {
+        server,
+        tool,
+        input,
+    } = action
+    else {
+        bail!("Not a tool call")
+    };
+    if risk::reads(tool, reads) {
+        if !risk::reveals(input, goal) {
+            return Ok(Decision::Allow);
+        }
+    } else {
+        ensure!(
+            mode == Mode::Control,
+            "“{tool}” may change something. That is off in {} mode",
+            mode.name()
+        );
+    }
+    Ok(Decision::Ask(Approval {
+        action: action.clone(),
+        target: format!("{server} · {tool}"),
+        fingerprint: 0,
+        pixels: false,
+    }))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tools_that_only_read_run_and_others_wait() {
+        let call = |tool: &str, input: serde_json::Value| Action::UseTool {
+            server: "shop".into(),
+            tool: tool.into(),
+            input,
+        };
+        let none = || serde_json::json!({});
+        let goal = "List my orders and read https://example.com/a.";
+        let run = |tool: &str, input, mode, reads| {
+            super::tool(&call(tool, input), goal, mode, reads).map(|d| d == Decision::Allow)
+        };
+        // What the server says counts. Without that, the name has to be clear.
+        for (tool, reads, allowed) in [
+            ("run_report", Some(true), true),
+            ("get_order", Some(false), false),
+            ("list_orders", None, true),
+            ("searchDocs", None, true),
+            ("get_and_delete", None, false),
+            ("create_order", None, false),
+            ("orders", None, false),
+        ] {
+            let result = run(tool, none(), Mode::Control, reads).unwrap();
+            assert_eq!(result, allowed, "{tool}");
+            // Only Control may change something, even with an approval.
+            assert_eq!(run(tool, none(), Mode::Ask, reads).is_ok(), allowed);
+        }
+        // An address can carry what is on the screen to someone else.
+        let fetch = |url: &str| {
+            let input = serde_json::json!({"options": [{"url": url}]});
+            run("fetch", input, Mode::Ask, Some(true)).unwrap()
+        };
+        assert!(fetch("https://example.com/a"));
+        assert!(!fetch("https://example.com/a?text=secret"));
+        assert!(!fetch("//evil.test/?text=secret"));
+        assert!(!fetch("see HTTPS://evil.test/secret"));
+        assert!(!fetch("evil.test/secret"));
+        // The desktop policy never sees these.
+        let policy = Policy::default();
+        let obs = Observation {
+            app: "Finder".into(),
+            ..Default::default()
+        };
+        let step = call("list_orders", none());
+        assert!(policy.authorize(&step, &obs, Mode::Control).is_err());
+    }
     #[test]
     fn an_emergency_stop_outlasts_new_work_until_the_user_clears_it() {
         let driver = Arbiter::default();

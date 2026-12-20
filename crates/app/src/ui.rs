@@ -329,7 +329,12 @@ impl Theme {
             .child(glyph(symbol, if on { self.bad } else { self.muted }, 16.))
     }
 
-    pub fn switch(&self, id: impl Into<ElementId>, name: &'static str, on: bool) -> Stateful<Div> {
+    pub fn switch(
+        &self,
+        id: impl Into<ElementId>,
+        name: impl Into<SharedString>,
+        on: bool,
+    ) -> Stateful<Div> {
         self.base(id, &name.into(), Role::Switch)
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
             .justify_start()

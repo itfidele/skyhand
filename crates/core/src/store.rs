@@ -63,6 +63,10 @@ pub struct Settings {
     pub sensitivity: f32,
     pub spend: f64,
     pub sort_pdfs: bool,
+    /// Skills that a model may read, by folder.
+    pub skills: Vec<String>,
+    /// MCP servers that a model may use, by ID.
+    pub servers: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -82,6 +86,8 @@ impl Default for Settings {
             sensitivity: 0.5,
             spend: 1.,
             sort_pdfs: false,
+            skills: vec![],
+            servers: vec![],
         }
     }
 }

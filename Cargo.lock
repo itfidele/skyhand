@@ -5882,6 +5882,7 @@ dependencies = [
  "skyhand-overlay",
  "skyhand-perception",
  "skyhand-session",
+ "skyhand-skills",
  "unicode-segmentation",
  "windows-sys 0.61.2",
 ]
@@ -6040,7 +6041,23 @@ dependencies = [
  "skyhand-mcp",
  "skyhand-overlay",
  "skyhand-perception",
+ "skyhand-skills",
  "tempfile",
+]
+
+[[package]]
+name = "skyhand-skills"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "flate2",
+ "serde_json",
+ "skyhand-core",
+ "tar",
+ "tempfile",
+ "toml 0.8.23",
+ "ureq",
 ]
 
 [[package]]

@@ -40,6 +40,9 @@ pub enum Request {
         commands: bool,
         #[serde(default)]
         spoken: bool,
+        /// Let a model take over in this mode if built-in commands cannot.
+        #[serde(default)]
+        fallback: Option<Mode>,
     },
     Review {
         id: i64,
@@ -249,7 +252,6 @@ impl Control {
 struct Active {
     id: i64,
     driver: Arbiter,
-    mode: Mode,
     /// The driver's generation when the task was put on hold.
     held: u64,
     change: Option<Change>,
@@ -265,7 +267,10 @@ impl Change {
     fn apply(self, task: &mut Task) {
         match self {
             Change::Correction(text) => task.goal.push_str(&format!("\nUser correction: {text}")),
-            Change::Mode(mode) => task.mode = mode,
+            Change::Mode(mode) => {
+                task.mode = mode;
+                task.fallback = task.fallback.map(|_| mode);
+            }
             Change::Nothing => return,
         }
         task.held = None;
@@ -392,12 +397,15 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
         Request::Switch(mode) => {
             let mut active = ctl.active.lock().unwrap();
             if let Some(task) = active.as_mut()
-                && task.mode != mode
                 && !task.driver.stopped()
-                && db.get(task.id)?.state == "running"
             {
-                task.change(Change::Mode(mode), &ctl.session);
-                ctl.set_hold(&active, Hold::No);
+                // A model may have taken over in another mode since the start.
+                let r = db.get(task.id)?;
+                let now = [Some(r.task.mode), r.task.fallback];
+                if r.state == "running" && now.iter().flatten().any(|m| *m != mode) {
+                    task.change(Change::Mode(mode), &ctl.session);
+                    ctl.set_hold(&active, Hold::No);
+                }
             }
         }
         Request::Submit {
@@ -405,12 +413,14 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
             mode,
             commands,
             spoken,
+            fallback,
         } => {
             ensure!(!db.locked()?, lock::EMERGENCY);
             db.enqueue(&Task {
                 goal,
                 mode,
                 spoken,
+                fallback,
                 // Keep a local submission local even if preferences change
                 // while it is waiting in the queue.
                 brain: if commands {
@@ -587,7 +597,6 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
         *active = Some(Active {
             id,
             driver: session.driver.clone(),
-            mode: session.task.mode,
             held: session.driver.generation(),
             change: None,
         });
@@ -997,6 +1006,7 @@ mod tests {
             mode: Mode::Control,
             commands: true,
             spoken: true,
+            fallback: None,
         };
         let id = handle(&db, &ctl, submit()).unwrap().jobs[0].id;
         let status = handle(&db, &ctl, Request::Halt).unwrap();
@@ -1038,7 +1048,6 @@ mod tests {
         *ctl.active.lock().unwrap() = Some(Active {
             id,
             driver: driver.clone(),
-            mode: Mode::Control,
             held: 0,
             change: None,
         });
@@ -1055,6 +1064,34 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_task_that_a_model_takes_over_keeps_to_the_current_mode() {
+        let db = memory();
+        let task = Task {
+            mode: Mode::Guide,
+            fallback: Some(Mode::Control),
+            ..report()
+        };
+        let (ctl, driver, id) = running(&db, task);
+        // It points now, but a model would be allowed to click.
+        handle(&db, &ctl, Request::Switch(Mode::Guide)).unwrap();
+        assert!(driver.stopped());
+        let change = ctl.active.lock().unwrap().take().unwrap().change.unwrap();
+        let mut task = db.get(id).unwrap().task;
+        change.apply(&mut task);
+        assert_eq!((task.mode, task.fallback), (Mode::Guide, Some(Mode::Guide)));
+        // A model took over since the start.
+        let task = Task {
+            mode: Mode::Control,
+            ..report()
+        };
+        let (ctl, driver, _) = running(&db, task);
+        handle(&db, &ctl, Request::Switch(Mode::Control)).unwrap();
+        assert!(!driver.stopped());
+        handle(&db, &ctl, Request::Switch(Mode::Ask)).unwrap();
+        assert!(driver.stopped());
+    }
+
     /// A control with one running task, and the driver that gives it input.
     fn running(db: &Store, task: Task) -> (Control, Arbiter, i64) {
         let id = db.enqueue(&task).unwrap();
@@ -1065,7 +1102,6 @@ mod tests {
         *ctl.active.lock().unwrap() = Some(Active {
             id,
             driver: driver.clone(),
-            mode: task.mode,
             held: 0,
             change: None,
         });
@@ -1211,6 +1247,7 @@ mod tests {
             mode: Mode::Control,
             commands: true,
             spoken: true,
+            fallback: None,
         };
         handle(&db, &ctl, submit).unwrap();
         assert!(matches!(ctl.held(), Hold::No));

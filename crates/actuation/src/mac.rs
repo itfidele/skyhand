@@ -258,8 +258,11 @@ pub(crate) fn dispatch(
                 .arg("-a")
                 .arg(name)
                 .status()?;
-            ensure!(status.success(), "Could not open application");
-            Ok(())
+            if status.success() {
+                Ok(())
+            } else {
+                bail!(crate::Missing)
+            }
         }
         Action::WebSearch { query } => {
             check()?;

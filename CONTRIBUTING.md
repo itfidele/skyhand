@@ -59,6 +59,7 @@ or files in Downloads. Use disposable windows and data for live checks.
 | [core](crates/core) | Task state, safety policy, schedules and SQLite storage |
 | [perception](crates/perception), [actuation](crates/actuation), [overlay](crates/overlay) | Native desktop observation, input and visual guidance |
 | [brains](crates/brains), [inference](crates/inference) | Built-in commands, model integrations and local speech |
+| [skills](crates/skills) | Skills and MCP servers from other assistants, and installing new ones |
 | [daemon](crates/daemon) | Background execution, approvals and local IPC |
 | [session](crates/session) | Task execution, session states, modes and the emergency stop |
 | [cli](crates/cli), [mcp](crates/mcp) | Commands and the MCP protocol |

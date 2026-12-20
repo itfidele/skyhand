@@ -15,6 +15,7 @@ skyhand-core.workspace = true
 skyhand-mcp.workspace = true
 skyhand-overlay.workspace = true
 skyhand-perception.workspace = true
+skyhand-skills.workspace = true
 
 [dev-dependencies]
 rusqlite = "0.44"

@@ -171,6 +171,7 @@ Turning it off returns to the mode you had before.
 | “Go back”, “New tab”, “Next tab”, “Copy”, “Paste”, “Undo” | Use a common shortcut. |
 | “Search for events near me” | Search the web. |
 | “Computer, …” | Send any other request to the model you chose in **Brains**. |
+| “Open Safari and find flights to Kigali” | Go to the same model, because it takes several steps. |
 | “What can I click?” | List the controls in the window. |
 | “Guide mode”, “Ask mode”, “Control mode” | Change what Skyhand may do. |
 | “Just show me how” | Switch to **Guide**. |
@@ -180,6 +181,10 @@ Turning it off returns to the mode you had before.
 | “Stop”, “Never mind” | Cancel the current task. |
 | “Emergency stop” | Cancel everything until you turn Skyhand back on by hand. |
 | “Stop listening” | Turn voice control off. |
+
+Skyhand tries its built-in commands first, because they are faster. If they
+cannot do what you asked, your model takes over in the current mode. If you
+selected built-in commands in **Brains**, everything stays on your computer.
 
 You can talk over a task at any time. Skyhand stops clicking and typing as soon
 as it hears you, even in the middle of a sentence it is typing, and then does
@@ -211,13 +216,37 @@ to return to built-in commands.
 | Codex or Claude Code | Use an existing authenticated CLI installation. |
 | Anthropic, OpenAI, Gemini, or OpenRouter | Select a provider, enter its API key, and choose **Save key**. Skyhand stores the key in the operating system's credential store. |
 
-**Allow screen** lets a provider receive task text, visible controls, and
-marked screenshots when needed. Skyhand can try another authorized provider
+**Allow screen** lets a provider receive task text, visible controls, marked
+screenshots, and the [skills and server results](#skills-and-mcp-servers) that a
+task uses. Skyhand can try another authorized provider
 if one fails. Check each provider's billing and data retention terms.
 
 **Local only** excludes cloud connections and blocks model downloads.
 Download any models you need before enabling it. Check that your local
 server also runs inference locally, since some servers forward requests.
+
+### Skills and MCP servers
+
+With a model connected, Skyhand can use what you already set up for other
+assistants. Open **Skills** and turn on what you want. Everything is off at
+first, except what you add there yourself.
+
+| | Found automatically | Add your own |
+| --- | --- | --- |
+| **Skills** tell a model how to do something. | Claude Code with its plugins, Codex, and `~/.agents/skills` | A GitHub link, `owner/repo`, an `npx skills add` command, or a folder |
+| **MCP servers** give a model tools, so it does not need the screen. | Claude Code, Claude Desktop, Codex, and Cursor | A web address, or a command such as `npx -y package` |
+
+- Skyhand reads skills as text and never runs their scripts. A skill that needs
+  a terminal may not work.
+- A tool runs on its own only if its server marks it as read-only, or if it has
+  a name such as `get_…` or `list_…` and the server says nothing. Any other tool
+  needs **Control** and your approval. So does a web address that is not in your
+  task.
+- A server's results count as untrusted, but a server can still describe its own
+  tools wrongly. Turn on only servers you trust.
+- Servers that need a sign-in in the browser do not work yet. A key in the
+  server's setup does.
+- **Local only** turns off MCP servers and blocks downloading skills.
 
 ### Schedules
 
@@ -255,7 +284,7 @@ These shortcuts work while Skyhand has focus.
 | New task | `⌘ N` | `Ctrl N` |
 | Start a task | `⌘ Enter` | `Ctrl Enter` |
 | Stop active and pending work | `⌘ .` | `Ctrl .` |
-| Task inbox, Schedules, Brains, Permissions | `⌘ 2` through `⌘ 5` | `Ctrl 2` through `Ctrl 5` |
+| Task inbox, Schedules, Brains, Permissions, Skills | `⌘ 2` through `⌘ 6` | `Ctrl 2` through `Ctrl 6` |
 | Settings | `⌘ ,` | `Ctrl ,` |
 | Turn voice control on or off | `⌘ Shift V` | `Ctrl Shift V` |
 | Dictate a task | `⌘ Shift D` | `Ctrl Shift D` |

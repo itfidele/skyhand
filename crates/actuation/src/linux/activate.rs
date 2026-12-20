@@ -54,7 +54,7 @@ pub(super) fn activate(name: &str, check: Gate) -> Result<()> {
         .iter()
         .map(|app| Path::new("/usr/bin").join(app))
         .find(|path| path.is_file())
-        .context("Open this app first to permit switching")?;
+        .context(crate::Missing)?;
     start(program, &[], check)
 }
 

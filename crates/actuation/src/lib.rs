@@ -45,6 +45,17 @@ impl std::fmt::Display for Partial {
     }
 }
 
+/// No app has this name, so nothing was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Missing;
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(
+            "Could not open an app with that name. Check the name, or open it yourself first.",
+        )
+    }
+}
+
 /// Type one character at a time. `send` verifies the field and then the gate.
 /// If the user spoke in between, nothing was sent, so it does both again.
 fn each<T>(

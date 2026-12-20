@@ -18,6 +18,7 @@ skyhand-perception.workspace = true
 skyhand-actuation.workspace = true
 skyhand-overlay.workspace = true
 skyhand-session.workspace = true
+skyhand-skills.workspace = true
 unicode-segmentation = "1"
 async-channel = "2.5"
 skyhand-inference = {path="../inference"}

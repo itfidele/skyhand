@@ -72,6 +72,7 @@ fn an_emergency_stop_survives_a_killed_agent() {
         mode: Mode::Guide,
         commands: true,
         spoken: false,
+        fallback: None,
     };
     let first = start(&dir);
     assert!(!ask(&dir, Request::Status).locked);

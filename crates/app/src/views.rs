@@ -11,6 +11,7 @@ pub fn icon(name: &str) -> Option<&'static str> {
         "brain" => {
             r#"<rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/>"#
         }
+        "skill" => r#"<path d="M12 6q-3-2.5-9-2v14q6-.5 9 2 3-2.5 9-2V4q-6-.5-9 2zv14"/>"#,
         "settings" => {
             r#"<path d="M3 7h4m6 0h8M3 17h8m6 0h4"/><circle cx="10" cy="7" r="3"/><circle cx="14" cy="17" r="3"/>"#
         }
@@ -42,6 +43,11 @@ pub(super) fn approval_detail(request: &skyhand_core::safety::Approval) -> Strin
         Action::Key { key } => format!("Press {key}"),
         Action::TypeText { text } => format!("Type {text:?}"),
         Action::WebSearch { .. } => return request.target.clone(),
+        Action::UseTool {
+            server,
+            tool,
+            input,
+        } => return format!("Use {tool} in {server} with {input}"),
         other => format!("{other:?}"),
     };
     let target = &request.target;
@@ -140,12 +146,13 @@ fn run(cx: &mut Context<Panel>, cmd: Cmd) -> impl Fn(&ClickEvent, &mut Window, &
     cx.listener(move |s, _: &ClickEvent, w, cx| s.command(cmd.clone(), w, cx))
 }
 
-const PAGES: [(Page, &str, &str); 6] = [
+const PAGES: [(Page, &str, &str); 7] = [
     (Page::Tasks, "new", "New task"),
     (Page::Inbox, "inbox", "Task inbox"),
     (Page::Schedules, "clock", "Schedules"),
     (Page::Brains, "brain", "Brains"),
     (Page::Permissions, "shield", "Permissions"),
+    (Page::Skills, "skill", "Skills"),
     (Page::Settings, "settings", "Settings"),
 ];
 
@@ -289,9 +296,10 @@ impl Panel {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
-            .when(matches!(self.page, Page::Brains | Page::Permissions), |d| {
-                d.child(t.button("refresh", refresh).on_click(run(cx, Cmd::Refresh)))
-            })
+            .when(
+                matches!(self.page, Page::Brains | Page::Permissions | Page::Skills),
+                |d| d.child(t.button("refresh", refresh).on_click(run(cx, Cmd::Refresh))),
+            )
             .when(self.page == Page::Tasks, |d| {
                 d.child(
                     t.tool("pill", "Show floating bar", "float", false)
@@ -619,9 +627,137 @@ impl Panel {
             ],
         ))
         .child(
-            t.small("Allow screen shares your task, visible controls and marked screenshots with that provider.")
+            t.small("Allow screen shares your task, visible controls, marked screenshots, and the skills and MCP results that a task uses with that provider.")
                 .mt(px(-12.)),
         )
+    }
+
+    fn skills(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let p = &self.prefs;
+        let add = |field: &Entity<Field>, cx: &App| {
+            t.frame(field.focus_handle(cx).is_focused(window))
+                .child(field.clone())
+        };
+        let mut servers: Vec<AnyElement> = vec![];
+        for (i, server) in self.scan.servers.iter().enumerate() {
+            let hint = format!("{}  ·  From {}", server.summary(), server.source);
+            let id = server.id();
+            servers.push(
+                t.setting(server.name.clone(), hint)
+                    .when(server.own(), |d| {
+                        d.child(
+                            t.button(("remove-server", i), "Remove")
+                                .on_click(run(cx, Cmd::RemoveServer(id.clone()))),
+                        )
+                    })
+                    .child(
+                        t.switch(("server", i), server.name.clone(), p.servers.contains(&id))
+                            .on_click(run(cx, Cmd::Server(id))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        servers.push(
+            line()
+                .child(add(&self.server, cx))
+                .child(
+                    t.button("add-server", "Add server")
+                        .on_click(run(cx, Cmd::AddServer)),
+                )
+                .into_any_element(),
+        );
+        let all = &self.scan.skills;
+        let on = skyhand_skills::enabled(all, &p.skills).len();
+        let every = on > 0 && on == all.len();
+        let found = match all.len() {
+            0 if self.checking => "Looking for skills…".into(),
+            0 => "No skills on this computer yet".into(),
+            n => format!("{on} of {n} turned on"),
+        };
+        let mut ui = col()
+            .when(self.using_commands(), |d| {
+                d.child(
+                    t.group(
+                        "",
+                        [t.setting(
+                            "Skills need a model",
+                            "Built-in commands run one step and cannot use skills or servers.",
+                        )
+                        .child(
+                            t.button("choose", "Choose a model")
+                                .on_click(run(cx, Cmd::Visit(Page::Brains))),
+                        )],
+                    ),
+                )
+            })
+            .child(t.group(
+                "Skills",
+                [
+                    t.setting("Use all skills", found).child(
+                        t.switch("every", "Use all skills", every)
+                            .on_click(run(cx, Cmd::Skills(!every))),
+                    ),
+                    line()
+                        .child(add(&self.skill, cx))
+                        .child(
+                            t.button("add-skill", "Add skill")
+                                .on_click(run(cx, Cmd::AddSkill)),
+                        )
+                        .child(
+                            t.button("folder", "Choose folder…")
+                                .on_click(run(cx, Cmd::SkillFolder)),
+                        ),
+                ],
+            ))
+            .child(
+                t.small("A skill tells the model how to do something. Add only skills you trust. Skyhand reads them and never runs their scripts, so a skill that needs a terminal may not work.")
+                    .mt(px(-12.))
+                    .mb(px(18.)),
+            )
+            .child(t.group("MCP servers", servers))
+            .child(
+                t.small(if p.local_only {
+                    "Local only is on in Brains, so Skyhand does not use MCP servers."
+                } else {
+                    "Tools that only look something up run on their own. Others wait for your approval. Servers that need a sign-in do not work yet."
+                })
+                .mt(px(-12.))
+                .mb(px(18.)),
+            );
+        // Each assistant's skills in a box of their own.
+        let mut i = 0usize;
+        for group in all.chunk_by(|a, b| a.source == b.source) {
+            let rows: Vec<_> = group
+                .iter()
+                .map(|skill| {
+                    i += 1;
+                    let id = skill.id();
+                    let hint = match skill.description.char_indices().nth(140) {
+                        Some((end, _)) => format!("{}…", skill.description[..end].trim_end()),
+                        None => skill.description.clone(),
+                    };
+                    t.setting(skill.name.clone(), hint)
+                        .when(skill.own(), |d| {
+                            d.child(
+                                t.button(("remove-skill", i), "Remove")
+                                    .on_click(run(cx, Cmd::RemoveSkill(id.clone()))),
+                            )
+                        })
+                        .child(
+                            t.switch(("skill", i), skill.name.clone(), p.skills.contains(&id))
+                                .on_click(run(cx, Cmd::Skill(id))),
+                        )
+                })
+                .collect();
+            ui = ui.child(t.group(
+                match group[0].source {
+                    PRODUCT => "Added in Skyhand",
+                    other => other,
+                },
+                rows,
+            ));
+        }
+        ui
     }
 
     fn tasks(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -1205,6 +1341,7 @@ impl Render for Panel {
             Page::Brains => self.brains(t, window, cx),
             Page::Tasks => self.tasks(t, window, cx),
             Page::Settings => self.settings(t, window, cx),
+            Page::Skills => self.skills(t, window, cx),
             Page::Schedules => self.schedules(t, window, cx),
             Page::Inbox => self.inbox(t, window, cx),
         };
@@ -1473,6 +1610,15 @@ mod tests {
         assert_eq!(
             approval_detail(&request),
             r#"Type "Confirm order" · Store · Checkout · Field Notes"#
+        );
+        request.action = Action::UseTool {
+            server: "shop".into(),
+            tool: "cancel_order".into(),
+            input: serde_json::json!({"id": 7}),
+        };
+        assert_eq!(
+            approval_detail(&request),
+            r#"Use cancel_order in shop with {"id":7}"#
         );
     }
 }
