@@ -2,35 +2,70 @@
 
 These changes are in the source tree. Run `cargo build --locked --workspace` and launch the new `target/debug/skyhand-app` with its matching agent. A busy older agent can finish its current work before Skyhand replaces it. The app keeps existing settings and task data. Live sharing, paid model acceleration and physical pointer animation start off.
 
+## Use the floating bar
+
+Open the app or press **Ctrl Shift Space** while Skyhand is running. Bring the window you want to work with forward before submitting a request. Standard tasks start without a countdown. Drag the Skyhand logo to move the bar.
+
+| On the bar | What to do |
+| --- | --- |
+| Text field | Type a request and press **Enter** or choose **Send**. |
+| Draw frame | Drag around an item in the active window to limit a task to that area. |
+| Microphone | Start or stop voice control. The mic can keep listening while you type. |
+| More | Open Activity, Connections, Extensions, Settings or Permissions. Choose **End session** here to finish. |
+| Stop | Cancel active and pending work, including queued scheduled runs. |
+
+The bar chooses how to help from your words. `Explain this document` asks for a read-only answer. `Where is the export button?` requests a highlight. `Open Safari` or `Make the background blue` requests desktop control. The first control request in a session prompts for **Allow control**. Review the request before allowing it. Follow any operating-system permission prompts, or check **More → Permissions**.
+
+Built-in commands handle simple instructions locally. Explanations and multi-step work can require a model. Fresh installs use automatic selection among local models and remote connections you have authorized. Check **More → Connections** to choose a provider, limit Skyhand to built-in commands or review access. See [model setup](../README.md#connect-a-model).
+
 ## Try a disposable task
 
-Open [the practice editor](guide-practice.html) from your local checkout in an otherwise empty browser window. It has three toggle buttons, a blank note and a simulated Send button. The page makes no network requests. Reloading it resets the counters. Use a blank browser profile if testing remote models. Those providers can receive information from the browser window as described below.
+Open [the practice editor](guide-practice.html) from your local checkout in an otherwise empty browser window. It has three toggle buttons, a blank note and a simulated Send button. The page makes no network requests. Reloading resets the counters. Use a blank browser profile if testing remote models. Those providers can receive information from the browser window as described below.
 
-1. In **Brains**, select **Use commands**. Choose **Guide**, enter `Circle Grid then box Outline then draw an arrow to Preview`, and start. Bring the practice window forward within three seconds. The first mark should appear with a step number. You can also try `Underline Grid`.
-2. Say `Make the background navy and the text white`, `Next step`, `Previous step` or `Clear annotations` with voice control on. You can enter those commands in **New task** too. Return to the selected window to see the drawing. Check that the counters remain at zero. A click through a mark goes to the underlying app.
-3. Try dictation in **New task**. Review the words, cancel or edit, and check that nothing runs before submission. With **Control** selected, try `Focus Practice note`, then `Type blue` as separate commands. Check that the note contains one copy.
-4. To test approval, use `Click Send` on the practice page. Verify the window and target in **Task inbox**. Try **Deny**, then repeat and choose **Approve once**. The page counts a click and displays a simulation message. It has no recipient or send mechanism. A changed target requires a new review.
-5. With an authorized model selected, try `Type blue into Practice note and turn on Grid`. While it works, say `No, use green instead` and type `Also turn on Outline` in **Follow up**. Check the task ID, history and mode. Move the mouse during a step, then continue after checking the page. Slow models, an approval and manual takeover are useful points to repeat this check. Submitted input cannot be undone by stopping.
-6. Use **Exit** on the floating bar or press Escape twice. Check that the mic and guide disappear. Use emergency stop on disposable work to verify that reopening Skyhand still requires **Turn back on**.
+1. Enter `Circle Grid then box Outline then draw an arrow to Preview`. The first mark should appear with a step number. You can also try `Underline Grid`.
+2. Try `Next step`, `Previous step` and `Clear annotations`. With a tutorial visible, try `Make the background navy and the text white` to change the caption colors. Check that the counters stay at zero. Clicking through a mark still reaches the underlying app.
+3. Try **Draw frame** around the whole Grid button. Enter `What is this?`. For a separate test, frame Grid again and try `Click this`. Allow control only if the selected window and intended click are correct.
+4. With no frame selected, enter `Focus Practice note`, then `Type blue` as separate requests. Check that the note contains one copy.
+5. Enter `Click Send` and review the target on screen. Choose **Deny**, then repeat and choose **Approve once**. Only the approved click should increment the page counter. The page has no recipient or send mechanism. A changed target requires a new review.
+6. With a model connected, try `Turn on Outline and add blue to Practice note`. While it works, ask `What have you done so far?`. Check the answer before choosing **Continue**. Try a correction such as `Wait, keep the original text` while a model task runs. Check the task history in **More → Activity**.
+7. Move the mouse during an interactive action. Check that the task stays paused until you continue. Choose **More → End session** or press Escape twice. Check that voice, Live and guides stop. Use emergency stop only on disposable work. Reopening Skyhand should still require **Turn back on**.
 
-These steps are a manual test plan. Automated checks use synthetic speech, simulated controls, in-memory transports and isolated agents. They do not drive your desktop.
+These are manual checks. The automated examples use synthetic speech, simulated controls, in-memory transports and isolated agents.
 
-## Work in one session
+## Draw a frame
+
+Keep the entire target window on the primary display. End Live sharing before selecting a frame. When you draw during interactive work, Skyhand first pauses it. Select **Draw frame**, drag inside the window and release. Press Escape once to cancel. Include the complete control. A tight frame can resolve `Explain this` or `Click this` without naming it. If several controls match, draw a smaller frame or type the exact label. Without a frame the local parser also requires a unique target for `Click this`.
+
+- Skyhand checks the complete window locally for protected content. The picker itself does not request a screenshot. When a framed task needs pixels, the capture path masks the area outside the selection before passing an image to the model. A frame cannot make a blocked window eligible.
+- A framed task can answer questions, highlight or click verified controls fully inside the rectangle. It cannot type, press keys, scroll, open apps, search the web or use external tools. Text recognized from pixels alone cannot be clicked. A click inside a frame can still affect the rest of the app.
+- Keep the selected document, window position, size and display unchanged. If verification fails, select a new frame. A follow-up can narrow an existing frame. The task stores the selection and window identity for rechecks. The selection does not constrain separate scheduled work or a Live sharing session.
+
+## Speak, type and follow up
+
+Choose **More → Settings → Voice input** to install local English recognition. Choose **Microphone** on the bar to start listening. Try `Find Grid`. For a custom request say “Computer” first, for example “Computer, explain this document”. The mic can hear other people and your speakers. Turn it off when you are done. A partial phrase may show a temporary local match. The final command resolves its target again. Uncertain recognition can pause or stop work.
+
+Typing during a model task pauses it and binds your draft to that task and revision. If the task changes before you send the draft, review it in **Activity**. A correction keeps the completed steps and permissions, replaces the pending plan and invalidates its approval. A side question is read-only. The original task stays paused after the answer until you choose **Continue**. If Skyhand asks a clarifying question, type or say your reply. You can also draw a frame and choose **Use frame as answer**, or include the frame with your typed reply. A reply or a spoken “yes” cannot approve a sensitive action. Review the exact action on screen and choose **Approve once** or **Deny**.
+
+Model tasks support follow-ups while running and for ten minutes after pausing, requesting approval or completing. You can follow up while the answer remains on the bar. Choose older conversations explicitly in **Activity**. A question about a finished task does not restart it. Built-in commands require a complete replacement command. Unattended tasks and named rules cannot receive follow-ups.
+
+Type `Do this every Monday` to draft a recurrence for the last goal, or include a goal and time, such as `Every Monday at 9 AM open Calendar`. Review the goal and local time before confirming. Omitting the time uses 8 AM. A temporary frame cannot be scheduled. Schedules run as unattended Control tasks. Open **More → Settings → Manage schedules** to review or remove saved rules.
+
+## Pause or stop
 
 | Control | Behavior |
 | --- | --- |
-| Dock, tray or app | Bring Skyhand forward. Start a task or enable voice control. |
-| Ctrl Shift Space | Open Skyhand or exit interactive work when a session is active. In Settings choose Ctrl Shift H, Ctrl Shift J or Off instead. |
-| Double Escape | Two separate unmodified presses within 500 ms exit an active session. The Off setting disables the configurable chord. Double Escape remains available while the listener works. |
-| Exit | End interactive tasks, pending approvals for those tasks, guides, voice and Live. Scheduled work remains available. |
-| Stop all | Stop active and pending work including queued scheduled runs. Future schedules remain configured. The bar button also closes the mic. A spoken Stop leaves local voice control listening. |
-| Emergency stop | Stop and lock new work across restarts until an explicit unlock. See [platform shortcuts](../README.md#stop-or-take-over). |
+| Mouse or keyboard takeover | Pauses an interactive control task until **Continue**. Inspect the app first. A step already sent to the operating system cannot be undone by stopping. |
+| Ctrl Shift Space | Opens Skyhand or ends interactive work when a session is active. In Settings choose Ctrl Shift H, Ctrl Shift J or Off instead. |
+| Double Escape | Two separate unmodified presses within 500 ms end an active session. The Off setting disables the configurable chord. Double Escape remains available while the listener works. |
+| More → End session | Ends interactive tasks, their pending approvals, guides, voice and Live. Scheduled work stays separate. |
+| Stop | Stops active and pending work. Future schedules remain configured. The bar button closes the mic. A spoken Stop leaves local voice control listening. |
+| Emergency stop | Stops work and locks Skyhand across restarts until you choose **Turn back on**. See [platform shortcuts](../README.md#stop-or-take-over). |
 
 Global shortcuts require the app to be running and permission to observe keys. The listener is passive. Your foreground app can also handle the keys. On macOS, check Input Monitoring. X11 support requires a local session. Use the on-screen buttons if shortcuts conflict.
 
-**Ask** reads and answers. **Guide** can point or draw. **Control** can perform permitted actions. Starting voice control or dictation preserves the chosen mode. A completed voice command can change mode explicitly. Local speech uses Whisper. For partial commands such as `Find Grid`, Skyhand may check accessible control names locally and display a temporary match. It discards that preview when the words change. Final actions resolve targets independently. An uncertain recognition can pause or stop work.
+## Magic Mouse and tutorials
 
-**Follow up** pauses work for a correction. It binds the draft to a task and revision. If it goes stale, review the latest task in the inbox before applying it. Corrections preserve completed steps and mode, retire the previous plan and invalidate old approvals. Active model tasks are eligible. For paused, approval or completed model tasks, the follow-up window is ten minutes. Select a completed task in the inbox explicitly. Built-in actions require a complete new command. Unattended tasks and named rules are excluded.
+When Skyhand points to a control or clicks it, its **Magic Mouse** pointer moves over the target and fades. This visual overlay lets clicks pass through to the underlying app. The system pointer can stay in place. See [performance and cost](#performance-and-cost) for the separate macOS pointer movement option. A mark shows the intended target. Check the app itself to confirm what changed.
 
 A tutorial supports 1–12 visible accessibility controls, with one caption and shape per step. Models can also supply bounded paths relative to a control. OCR-only targets cannot anchor a persistent guide. Try moving the whole practice window on one display. The overlay can follow when the display, window, control and relative geometry are all verified. It hides on lost focus, an ambiguous target, a resize or an unverified move. X11 movement tracking requires RandR 1.5 monitor data.
 
@@ -38,12 +73,12 @@ Steps expire after ten minutes without a guide update. The shared control file h
 
 ## Live guidance and privacy
 
-Use **Settings → Gemini Live** if you want continuous remote guidance. The app requires an unlocked connected agent, a saved Gemini key, Gemini pinned in **Brains**, Local only off, and a positive API budget. The service must accept the [Gemini Live WebSocket setup](https://aistudio.google.com/docs/live-api/get-started-websocket). Each connection requires **Start Live**. Your sharing switches persist between launches.
+Use **More → Settings → Gemini Live** if you want continuous remote guidance. The app requires an unlocked connected agent, a saved Gemini key, Gemini pinned in **Connections**, Local only off, and a positive API budget. The service must accept the [Gemini Live WebSocket setup](https://aistudio.google.com/docs/live-api/get-started-websocket). Each connection requires **Start Live**. Your sharing switches persist between launches.
 
 - **Share screen** also needs **Allow screen** for Gemini, Accessibility and screen capture permission. Choose the window by bringing it forward during the three-second countdown. Skyhand sends at most one verified, marked image per second. It pauses images when it cannot identify the foreground window, including when Skyhand is in front. Switching to a different identified window ends a single-window session.
 - **Include other windows** on macOS 14.2+ includes eligible visible regular windows on the main display at selection time. It excludes unverified windows and does not add newly opened windows. Losing a selected window, a failed recheck or a focus change during capture can end the session. Check all visible windows first.
-- **Share voice audio** enables a separate stream while **Voice control** is on. Install local speech first. Audio includes ambient sound and silence. Dictation never feeds this stream. Ask a question with `Ask Live …` by voice or in **New task**. Ordinary local voice commands still work, including desktop input in Control. Choose Ask or Guide for a read-only session.
-- The bar and main window show sharing state and estimated cost. Use **End Live**, `Stop Live` or **Exit** to disconnect. Hiding or closing the indicator window ends sharing when the OS reports it hidden. Some window managers still report covered windows as visible. Revoking access, changing the provider or budget, emergency lock, transport loss or a ten-minute timeout also ends sharing. Reconnect manually. A request already transmitted can still be processed or billed.
+- **Share voice audio** enables a separate stream while **Voice control** is on. Install local speech first. Audio includes ambient sound and silence. Dictation never feeds this stream. Say or type `Ask Live …` in the bar for a question about the shared content. Ordinary local voice commands still work, including desktop input if you allow control.
+- Check the sharing indicator and estimated cost. Use **End Live**, `Stop Live` or **More → End session** to disconnect. Hiding or closing the indicator window ends sharing when the OS reports it hidden. Some window managers still report covered windows as visible. Revoking access, changing the provider or budget, emergency lock, transport loss or a ten-minute timeout also ends sharing. Reconnect manually. A request already transmitted can still be processed or billed.
 - Live supplies checked captions and has no desktop tools. Screen and voice data can continue during a normal task. The task uses its own approval and observation loop. The Live connection never switches providers. Standard model tasks can use other providers you have authorized.
 
 | Destination | Data |
@@ -61,7 +96,7 @@ Keep private material out of selected windows. Protected-app checks, pre- and po
 - **Standard** checks for changes at 90 ms intervals. **Fast** checks at 35 ms and can reuse HTTP connections within a model task. Both require two matching changed observations to finish the wait early and use the same 1.5 second wait limit. More frequent checks can increase CPU use.
 - **Cursor speed** controls the visible pointer animation. On macOS, **Move the system pointer** also paces a verified mouse fallback when native accessibility press is unsupported. Keyboard input, native presses and other platforms do not simulate this motion. **Pause before input** adds 0, 250 or 750 ms before each desktop action. Stop or takeover interrupts the delay.
 - **OpenAI Fast mode** is a separate paid choice. Skyhand requests it for interactive GPT-5.4 mini tasks with direct OpenAI pinned. The estimate accounts for cached input and the returned tier when available. See [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode) and [OpenAI pricing](https://developers.openai.com/api/docs/pricing).
-- **Task inbox** shows active time, time to first useful step, available phase timings, provider, tokens and estimated charges. Approval time and focus countdown are distinct from active work. Model-host durations can include tool processing, so the categories need not add up to active time. Unknown charges are labeled accordingly.
+- **Activity** shows active time, time to first useful step, available phase timings, provider, tokens and estimated charges. Waiting for approval is separate from active work. Model-host durations can include tool processing, so the categories need not add up to active time. Unknown charges are labeled accordingly.
 - The Live meter shows session duration, frame count, microphone seconds, reported tokens and estimated cost. It counts input between server reports and includes billed audio output even though Skyhand only displays captions. Each ordinary task and Live connection uses its own estimate against the configured budget. A delayed usage report or response can cross the limit. Use provider controls for account-wide limits.
 
 ## Reproducible checks
@@ -78,7 +113,7 @@ cargo run --offline --locked -p skyhand-session --example latency
 python3 scripts/test-release.py
 ```
 
-The Vision check is macOS-specific. Local IPC tests need socket access. The baseline at `4e94e0a` passed 166 regular workspace tests. The updated checkout passed 221 regular tests, including the isolated agent and installer checks. The separately run synthetic Vision test passed in both versions. Formatting, strict Clippy, the workspace debug build, the app check without default features and both release-script tests passed. Windows checks covered selected cross-compiled modules. The Linux checks used isolated harnesses on macOS. Neither constitutes a full native platform test.
+The Vision check is macOS-specific. Local IPC tests need socket access. For the earlier polling benchmark, the baseline at `4e94e0a` passed 166 regular workspace tests. The benchmark revision passed 221 regular tests, including the isolated agent and installer checks. The separately run synthetic Vision test passed in both versions. Formatting, strict Clippy, the workspace debug build, the app check without default features and both release-script tests passed. Windows checks covered selected cross-compiled modules. The Linux checks used isolated harnesses on macOS. Neither constitutes a full native platform test.
 
 The benchmark ran in a debug build on an Apple M1 Max, macOS 27.2.1, arm64. It alternated Standard and Fast across 24 matched pairs. Each task waited for a simulated control to appear, resolved it using real command and policy code, hit-tested the coordinates in memory and waited for a verified change. Six target positions and render delays of 8, 28, 54, 76, 105 and 140 ms exercised both polling profiles.
 
@@ -91,13 +126,14 @@ The benchmark ran in a debug build on an Apple M1 Max, macOS 27.2.1, arm64. It a
 
 Both profiles verified 24/24 tasks with zero wrong or missed clicks. Twelve policy cases repeated 100 times produced 1,200 expected decisions, including 400 expected approval requests, zero unexpected approvals and zero incorrect allows. The in-process stop test rejected 100/100 late workers, with median 0.0059 ms and p95 0.0079 ms from interruption to rejection. No remote provider or API spend was involved.
 
-These are synthetic polling and control-loop measurements. Standalone built-in commands skip the two model-task waits. The harness excludes real applications, OS input delivery, physical microphone and cursor latency, model calls, network and startup countdown. It cannot establish end-to-end real desktop performance or speed relative to another product. No configured OSWorld 2.1 environment was present.
+These are synthetic polling and control-loop measurements. Standalone built-in commands skip the two model-task waits. The harness excludes real applications, OS input delivery, physical microphone and cursor latency, model calls, network and startup time. It cannot establish end-to-end real desktop performance or speed relative to another product. No configured OSWorld 2.1 environment was present.
 
 ## Source map
 
 | Area | Main files |
 | --- | --- |
 | Sessions, shortcuts and live controls | [App](../crates/app/src/main.rs), [views](../crates/app/src/views.rs), [experience](../crates/app/src/experience.rs), [shortcuts](../crates/app/src/shortcuts.rs), [daemon](../crates/daemon/src/lib.rs) |
+| Request interpretation | [Routing](../crates/brains/src/commands/routing.rs), [schedule drafts](../crates/brains/src/commands/schedule.rs), [frame picker](../crates/app/src/selection.rs), [selection checks](../crates/core/src/region.rs) |
 | Safety, capture and permissions | [Response filtering](../crates/core/src/response.rs), [policy](../crates/core/src/safety.rs), [settings](../crates/core/src/store.rs), [perception](../crates/perception/src/lib.rs), [desktop selection](../crates/perception/src/macos/desktop.rs) |
 | Tutorials and input | [Commands](../crates/brains/src/commands.rs), [annotations](../crates/core/src/annotation.rs), [overlay](../crates/overlay/src/tutorial.rs), [mouse movement](../crates/actuation/src/mac.rs), [MCP](../crates/mcp/src/lib.rs) |
 | Speech and live transport | [Voice](../crates/inference/src/voice.rs), [Gemini Live](../crates/brains/src/live.rs), [transport tests](../crates/brains/src/live/tests.rs) |

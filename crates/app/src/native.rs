@@ -474,7 +474,7 @@ std::cfg_select! {
             pub fn about() {}
             pub fn finish_menus() {}
             pub fn approve_notification(_: i64, _: i64, _: &str) -> anyhow::Result<()> {
-                anyhow::bail!("Open the task inbox to review approvals")
+                anyhow::bail!("Open Activity to review approvals")
             }
             pub fn install() -> anyhow::Result<Tray> {
                 anyhow::bail!("Tray unsupported")

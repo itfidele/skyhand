@@ -1,7 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod bar;
+mod chat;
 mod experience;
 mod field;
 mod native;
+mod selection;
 mod shortcuts;
 mod ui;
 mod views;
@@ -11,7 +14,7 @@ use gpui::{
     Action, AnyWindowHandle, App, AssetSource, Bounds, ClickEvent, Context, Div, Entity,
     FocusHandle, Focusable, FontWeight, Global, KeyBinding, KeyDownEvent, Menu, MenuItem,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, OsAction, PathPromptOptions, Pixels,
-    Role, ScrollHandle, SharedString, SystemMenuType, TitlebarOptions, WeakEntity, Window,
+    Role, ScrollHandle, SharedString, SystemMenuType, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowKind,
     WindowOptions, actions, div, point, prelude::*, px, size,
 };
@@ -65,7 +68,7 @@ actions!(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Start,
+    More,
     Permissions,
     Brains,
     Skills,
@@ -152,9 +155,38 @@ struct Ear {
 const RECENT: Duration = Duration::from_secs(600);
 
 /// Requests for the agent, in the order in which the user made them.
-type Outbox = mpsc::Sender<(Request, async_channel::Sender<Result<Status>>)>;
+type Outbox = mpsc::Sender<(
+    Request,
+    Arc<AtomicBool>,
+    async_channel::Sender<Result<Status>>,
+)>;
+/// A stop can arrive while the previous app is regaining focus. Invalidate
+/// requests still in transit before letting the daemon begin any new work.
+fn dispatch(req: Request, cancelled: &AtomicBool) -> Result<Status> {
+    let focus = matches!(
+        req,
+        Request::Start { .. }
+            | Request::Review { approve: true, .. }
+            | Request::Resume(_)
+            | Request::Framed { .. }
+            | Request::Question { .. }
+            | Request::Interrupt { .. }
+            | Request::Replace {
+                command: Some(_),
+                ..
+            }
+    );
+    if focus {
+        anyhow::ensure!(!cancelled.load(Ordering::SeqCst), "Cancelled");
+        skyhand_perception::prepare(true)?;
+        anyhow::ensure!(!cancelled.load(Ordering::SeqCst), "Cancelled");
+    }
+    request(req)
+}
 
 struct Panel {
+    chat: chat::Chat,
+    schedule_goal: Entity<Field>,
     experience: experience::Experience,
     page: Page,
     mode: Mode,
@@ -164,8 +196,6 @@ struct Panel {
     /// Bind utterances before transcription, including overlapping phrases.
     utterances: std::collections::VecDeque<(Option<Target>, Instant)>,
     speech_ms: u64,
-    /// The mode of a task in its countdown, which can still change.
-    starting: Option<Arc<Mutex<Mode>>>,
     /// What the session is doing, reported by the agent.
     phase: Phase,
     /// An emergency stop is on.
@@ -183,17 +213,18 @@ struct Panel {
     /// The last voice command or its result, for the floating bar.
     heard: String,
     outbox: Outbox,
+    cancelled: Arc<AtomicBool>,
     #[cfg(test)]
     sent: std::cell::RefCell<Vec<String>>,
     busy: bool,
-    cancelled: Arc<AtomicBool>,
+
     /// Ignore command replies from before Stop, Exit or the emergency lock.
     epoch: u64,
     checking: bool,
     scan_id: u64,
     tray: Option<native::Tray>,
     main: AnyWindowHandle,
-    pill: bool,
+
     api: String,
     cron: Entity<Field>,
     /// Where to get a skill, and an MCP server.
@@ -220,8 +251,7 @@ enum Cmd {
     Visit(Page),
     Permission(usize),
     Refresh,
-    Finish,
-    Choose(Mode),
+    Chat(chat::Event),
     Submit,
     Compose(Target),
     ReviewDraft,
@@ -233,7 +263,6 @@ enum Cmd {
     Mic,
     Control,
     Voice,
-    Resume,
     Microphone(String),
     Sensitivity(f32),
     Download,
@@ -248,7 +277,7 @@ enum Cmd {
     Example(&'static str),
     Compact,
     Review(Target, bool),
-    Open,
+
     Login,
     Schedule,
     Remove(i64),
@@ -268,20 +297,23 @@ enum Cmd {
 }
 impl Panel {
     fn init(main: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
-        let (outbox, requests) = mpsc::channel::<(Request, async_channel::Sender<_>)>();
+        let (outbox, requests) =
+            mpsc::channel::<(Request, Arc<AtomicBool>, async_channel::Sender<_>)>();
         let mut panel = Self {
+            chat: Default::default(),
+            schedule_goal: cx.new(|cx| Field::new("What should run automatically?", false, cx)),
             experience: Default::default(),
             main,
-            page: Page::Start,
+            page: Page::Tasks,
             mode: Mode::default(),
             follow: cx.new(|cx| Field::new("What should change?", false, cx)),
             editing: None,
             utterances: Default::default(),
             speech_ms: 0,
-            starting: None,
+
             phase: Phase::default(),
             locked: false,
-            task: cx.new(|cx| Field::new("What would you like help with?", false, cx)),
+            task: cx.new(Field::prompt),
             key: cx.new(|cx| Field::new("Paste an API key", true, cx)),
             filter: cx.new(|cx| Field::new("Apps to block, separated by commas", false, cx)),
             prefs: Settings::default(),
@@ -299,15 +331,16 @@ impl Panel {
             control: None,
             heard: String::new(),
             outbox,
+            cancelled: Default::default(),
             #[cfg(test)]
             sent: Default::default(),
             busy: false,
-            cancelled: Default::default(),
+
             epoch: 0,
             checking: true,
             scan_id: 0,
             tray: None,
-            pill: false,
+
             api: "openai".into(),
             cron: cx.new(|cx| Field::new("0 8 * * 1-5", false, cx)),
             skill: cx.new(|cx| Field::new("GitHub link or owner/repo", false, cx)),
@@ -324,14 +357,17 @@ impl Panel {
             scrolls: Default::default(),
             grab: None,
         };
+        cx.observe(&panel.task, |s, _, cx| s.draft_changed(cx))
+            .detach();
         if cx.is_test() {
+            panel.status.clear();
             panel.checking = false;
             return panel;
         }
         panel.begin_experience(cx);
         std::thread::spawn(move || {
-            for (req, reply) in requests {
-                let _ = reply.try_send(request(req));
+            for (req, cancelled, reply) in requests {
+                let _ = reply.try_send(dispatch(req, &cancelled));
             }
         });
         std::thread::spawn(voice::prepare);
@@ -350,16 +386,21 @@ impl Panel {
             cx,
             || {
                 let db = Store::open()?;
-                Ok((db.settings()?, db.list()?))
+                let mut prefs = db.settings()?;
+                // Respect every saved pin, including an explicit local-only commands choice.
+                if !db.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM settings WHERE id=1)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    prefs.pinned.clear();
+                    db.save_settings(&prefs)?;
+                }
+                Ok((prefs, db.list()?))
             },
             |s, (prefs, jobs), cx| {
                 s.filter
                     .update(cx, |f, cx| f.set(prefs.policy.deny.join(", "), cx));
-                s.page = if prefs.setup {
-                    Page::Tasks
-                } else {
-                    Page::Permissions
-                };
                 s.prefs = prefs;
                 s.refresh_experience();
                 s.jobs = jobs;
@@ -501,23 +542,17 @@ impl Panel {
             && self.editing.is_none()
         {
             self.tracking = None;
-            self.page = Page::Inbox;
+            self.chat.thread = Some(result.id);
             self.choice = Some(result.id);
-            self.status.clear();
             if self.control.is_some() {
-                // Stay out of the way. The floating bar shows the result, and
-                // the next command may already be on its way.
                 self.heard = match (&result.task.held, result.state.as_str()) {
                     (Some(held), "approval") => views::approval_prompt(held),
                     _ => views::summary(&result.task).to_owned(),
                 };
-            // Leave the marker and its target visible. Clicking the floating
-            // bar opens the inbox when the user is ready to return.
-            } else if result.state != "done" || result.task.mode != Mode::Guide {
-                self.open(cx);
             }
         }
         self.jobs = status.jobs;
+        self.continue_frame(cx);
         self.schedules = status.schedules;
         // Keep the open task in place when newer ones arrive, so that nothing
         // moves under the pointer on its way to a button.
@@ -547,14 +582,31 @@ impl Panel {
         }
         let (tx, reply) = async_channel::bounded(1);
         let epoch = self.epoch;
-        let _ = self.outbox.send((req, tx));
-        let reply = async move { reply.recv().await? };
-        self.after(reply, cx, move |s, status, cx| {
+        let starting = matches!(req, Request::Start { .. });
+        let _ = self.outbox.send((req, self.cancelled.clone(), tx));
+        let reply = async move {
+            Ok(reply
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Agent disconnected"))))
+        };
+        self.after(reply, cx, move |s, result, cx| {
             if s.epoch != epoch {
                 return;
             }
-            done(s, &status);
-            s.sync(status, cx);
+            if starting {
+                s.pending = false;
+            }
+            match result {
+                Ok(status) => {
+                    done(s, &status);
+                    s.sync(status, cx);
+                }
+                Err(e) => {
+                    s.status = e.to_string();
+                    s.chat.frame_pending = None;
+                }
+            }
         });
     }
     fn work<T: Send + Sync + 'static>(
@@ -592,11 +644,15 @@ impl Panel {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.checking = true;
-        let prefs = self.prefs.clone();
+        let mut prefs = self.prefs.clone();
         self.scan_id += 1;
         let id = self.scan_id;
         // Optional providers are discovered when the user opens Brains.
         let discover = self.page == Page::Brains || prefs.pinned != COMMANDS;
+        // Automatic discovery on launch must not touch credentials without consent.
+        if self.page != Page::Brains && prefs.pinned.is_empty() && prefs.consent.is_empty() {
+            prefs.local_only = true;
+        }
         let skills = self.page == Page::Skills;
         self.work(
             cx,
@@ -604,6 +660,10 @@ impl Panel {
             move |s, scan, _| {
                 if s.scan_id == id {
                     s.scan = scan;
+                    if matches!(s.chat.prompt,Some(chat::Prompt::Access(i)) if s.scan.access[i]) {
+                        s.chat.prompt = None;
+                        s.status = "Access granted. Try your request again.".into();
+                    }
                     s.checking = false;
                 }
             },
@@ -621,22 +681,10 @@ impl Panel {
     /// Whether a model is set up and may see the screen.
     fn ready(&self) -> bool {
         !self.using_commands()
-            && self
-                .scan
-                .brains
-                .first()
-                .is_some_and(|b| b.local || self.prefs.consent.contains(&b.id))
-    }
-    fn provider_label(&self) -> String {
-        if self.using_commands() {
-            "Built-in commands".into()
-        } else {
-            self.scan
-                .brains
-                .first()
-                .map(Choice::label)
-                .unwrap_or_else(|| "Model unavailable".into())
-        }
+            && self.scan.brains.iter().any(|b| {
+                (self.prefs.pinned.is_empty() || self.prefs.pinned == b.id)
+                    && (b.local || (!self.prefs.local_only && self.prefs.consent.contains(&b.id)))
+            })
     }
     fn persist(&mut self, cx: &mut Context<Self>) {
         self.refresh_experience();
@@ -663,17 +711,29 @@ impl Panel {
         );
     }
     fn open(&mut self, cx: &mut Context<Self>) {
-        self.pill = false;
+        if self.status == "Session ended" {
+            self.status.clear();
+        }
         let main = self.main;
+        let focus = (self.page == Page::Tasks).then(|| self.task.focus_handle(cx));
         cx.defer(move |cx| {
             cx.activate(true);
-            let _ = main.update(cx, |_, window, _| window.activate_window());
+            let _ = main.update(cx, |_, window, cx| {
+                window.activate_window();
+                if let Some(handle) = focus {
+                    window.focus(&handle, cx);
+                }
+            });
         });
         cx.notify()
     }
     /// The indicator lives on the bar during a task and otherwise on the
     /// main window. Losing that window ends sharing, even during setup.
     fn indicator_hidden(&mut self, cx: &mut Context<Self>) {
+        if !self.chat.selecting && self.mic.is_some() {
+            self.end_listening(cx);
+            self.status = "Microphone off.".into();
+        }
         if self.live_status().is_some() {
             self.stop_live();
             self.status = "Live sharing ended because its indicator was hidden.".into();
@@ -681,86 +741,23 @@ impl Panel {
         }
     }
     fn compact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pill {
-            return;
-        }
-        self.pill = true;
-        let owner = cx.weak_entity();
-        let mut bounds = Bounds::centered(
-            None,
-            size(
-                px(if cfg!(target_os = "macos") {
-                    740.
-                } else {
-                    800.
-                }),
-                px(78.),
-            ),
-            cx,
-        );
-        bounds.origin.y = px(58.);
-        let options = WindowOptions {
-            kind: WindowKind::Floating,
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            focus: false,
-            titlebar: None,
-            window_background: WindowBackgroundAppearance::Transparent,
-            // The bar draws its own frame. Linux would add a title bar otherwise.
-            window_decorations: Some(WindowDecorations::Client),
-            is_resizable: false,
-            app_owns_titlebar_drag: true,
-            ..Default::default()
-        };
-        let opened = cx.open_window(options, move |bar, cx| {
-            let visibility = owner.clone();
-            bar.observe_window_visibility(move |state, _, cx| {
-                if !state.is_visible() {
-                    let _ = visibility.update(cx, |s, cx| {
-                        if s.pill {
-                            s.indicator_hidden(cx);
-                        }
-                    });
-                }
-            })
-            .detach();
-            let close = owner.clone();
-            bar.on_window_should_close(cx, move |_, cx| {
-                let _ = close.update(cx, |s, cx| {
-                    if s.pill {
-                        s.indicator_hidden(cx);
-                        s.pill = false;
-                        cx.notify();
-                    }
-                });
-                true
-            });
-            cx.new(|cx| {
-                if let Some(entity) = owner.upgrade() {
-                    cx.observe(&entity, |_, _, cx| cx.notify()).detach();
-                }
-                views::Pill(owner)
-            })
-        });
-        cx.spawn(async move |this, cx| {
-            if opened.await.is_err() {
-                let _ = this.update(cx, |s, cx| {
-                    if s.pill {
-                        s.indicator_hidden(cx);
-                        s.open(cx);
-                        s.status = "Could not show the floating bar. Live sharing is off.".into();
-                    }
-                });
-            }
-        })
-        .detach();
-        window.minimize_window();
+        self.page = Page::Tasks;
+        window.focus(&self.task.focus_handle(cx), cx);
+        cx.notify();
     }
-    fn cancel_local(&mut self, cx: &mut Context<Self>) {
+    fn cancel_requests(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.cancelled.store(true, Ordering::SeqCst);
-        self.tracking = None;
+        self.cancelled = Default::default();
         self.pending = false;
-        self.starting = None;
+    }
+    fn cancel_local(&mut self, cx: &mut Context<Self>) {
+        self.cancel_requests();
+        self.cancel_selection(cx);
+        self.chat = Default::default();
+        self.mode = Mode::default();
+        self.task.update(cx, |f, cx| f.set(String::new(), cx));
+        self.tracking = None;
         self.busy = false;
         self.heard.clear();
         self.end_experience();
@@ -777,7 +774,8 @@ impl Panel {
     fn exit_session(&mut self, cx: &mut Context<Self>) {
         self.send(Request::Exit, cx);
         self.cancel_local(cx);
-        self.pill = false;
+
+        self.page = Page::Tasks;
         self.status = "Session ended".into();
         cx.notify()
     }
@@ -797,10 +795,11 @@ impl Panel {
     /// Change what Skyhand may do, including a task that already runs.
     fn switch(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
-        if let Some(starting) = &self.starting {
-            *starting.lock().unwrap() = mode;
-        }
-        if self.busy || self.tracking.is_some() {
+        self.chat.limit = Some(mode);
+        self.chat.prompt = None;
+        if (self.busy || self.tracking.is_some())
+            && (mode != Mode::Control || self.chat.allow_control)
+        {
             self.send(Request::Switch(mode), cx);
         }
     }
@@ -814,28 +813,21 @@ impl Panel {
             self.status = EMERGENCY.into();
             return;
         }
-        let missing = if !self.scan.speech {
-            Some((Page::Settings, "Download the speech model first."))
-        } else if !self.scan.access[1] || (self.mode == Mode::Control && !self.scan.access[2]) {
-            Some((
-                Page::Permissions,
-                "Allow Accessibility and, for Control, Input Monitoring.",
-            ))
-        } else {
-            None
-        };
-        if let Some((page, reason)) = missing {
-            self.page = page;
-            self.status = reason.into();
-            if self.pill {
-                self.open(cx);
-            }
+        if !self.scan.speech {
+            self.chat.prompt = Some(chat::Prompt::Speech);
+            self.status = "Enable on-device speech recognition.".into();
             return;
         }
+        if cfg!(target_os = "macos") && !self.scan.access[3] {
+            self.need_access(3);
+            return;
+        }
+        self.chat.prompt = None;
         self.heard.clear();
         self.listen(cx);
         self.send(Request::Listening(true), cx);
         self.compact(window, cx);
+        self.return_focus(cx);
     }
     /// Open the microphone for voice control. If it is open already, start
     /// again with the current settings.
@@ -1003,16 +995,37 @@ impl Panel {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         let recent = (now.saturating_sub(RECENT)).as_millis() as i64;
-        let waits =
-            |r: &&Record| matches!(r.state.as_str(), "approval" | "paused") && r.updated > recent;
-        self.jobs.iter().find(|r| r.state == "running").or_else(|| {
-            let mut waiting = self.jobs.iter().filter(waits);
-            let first = waiting.next()?;
-            waiting.next().is_none().then_some(first)
-        })
+        let waits = |r: &&Record| {
+            !r.task.unattended
+                && (matches!(r.state.as_str(), "approval" | "paused") && r.updated > recent
+                    || r.state == "question" && can_follow(r))
+        };
+        self.jobs
+            .iter()
+            .find(|r| !r.task.unattended && r.state == "running")
+            .or_else(|| {
+                self.jobs
+                    .iter()
+                    .filter(waits)
+                    .find(|r| Some(r.id) == self.chat.thread)
+            })
+            .or_else(|| {
+                let mut waiting = self.jobs.iter().filter(waits);
+                let first = waiting.next()?;
+                waiting.next().is_none().then_some(first)
+            })
     }
     fn voice_target(&self) -> Option<Target> {
-        self.editing.or_else(|| self.subject().map(Target::from))
+        self.editing.or_else(|| {
+            self.current()
+                .filter(|r| {
+                    matches!(
+                        r.state.as_str(),
+                        "running" | "question" | "approval" | "paused"
+                    ) || can_follow(r)
+                })
+                .map(Target::from)
+        })
     }
     fn follow_record(&self, target: Target) -> Option<&Record> {
         self.jobs
@@ -1027,116 +1040,11 @@ impl Panel {
             .pop_front()
             .unwrap_or_else(|| (self.voice_target(), Instant::now()));
         self.speech_ms = start.elapsed().as_millis() as u64;
-        let meaning = match spoken(text) {
-            clear if words.sure => clear,
-            // To stop is safe even if nobody asked for it.
-            safe @ (Spoken::Stop | Spoken::Halt | Spoken::Wait) => safe,
-            _ => Spoken::Unknown,
-        };
-        if !matches!(
-            meaning,
-            Spoken::Stop | Spoken::Halt | Spoken::Sleep | Spoken::Wait
-        ) {
-            if self.locked {
-                return;
-            }
-            if words.sure && self.overlay_command(text, true, cx) {
-                return;
-            }
-            if target != self.voice_target()
-                || target.is_some_and(|t| !self.jobs.iter().any(|r| Target::from(r) == t))
-            {
-                self.heard = "Task changed. Review it in the inbox and repeat your request.".into();
-                if self.jobs.iter().any(|r| r.state == "running") {
-                    self.send(Request::Pause, cx);
-                }
-                return;
-            }
-        }
-        match meaning {
-            Spoken::Stop => {
-                self.epoch = self.epoch.wrapping_add(1);
-                self.end_experience();
-                self.dismiss_follow_up(cx);
-                self.tracking = None;
-                self.pending = false;
-                self.starting = None;
-                self.cancelled.store(true, Ordering::SeqCst);
-                self.heard = "Stopped".into();
-                self.send(Request::Stop, cx);
-            }
-            Spoken::Halt => {
-                self.locked = true;
-                self.send(Request::Halt, cx);
-                self.cancel_local(cx);
-            }
-            Spoken::Wait if self.subject().is_some() => {
-                self.heard = "Say “Continue”, “Stop”, or what to change".into();
-                self.send(Request::Pause, cx);
-            }
-            Spoken::Wait => self.heard = "Nothing is running".into(),
-            Spoken::Continue => self.resume(cx),
-            Spoken::Correct(text) => self.correct(target, text, cx),
-            Spoken::Switch(mode) => {
-                self.switch(mode, cx);
-                self.heard = format!("{} mode", mode.name());
-            }
-            Spoken::Sleep => {
-                self.end_listening(cx);
-                self.heard.clear();
-            }
-            Spoken::Show => {
-                self.show_inbox();
-                self.open(cx);
-            }
-            // While a model works, every request is about its task.
-            Spoken::Run(goal, _) | Spoken::Ask(goal)
-                if target.is_some_and(|t| self.follow_record(t).is_some()) =>
-            {
-                self.correct(target, goal, cx)
-            }
-            Spoken::Run(goal, mode) => self.command_by_voice(goal, mode, cx),
-            Spoken::Ask(goal) => {
-                if self.ready() {
-                    self.say(goal, self.mode, false, cx)
-                } else {
-                    self.heard = format!("Choose a model in Brains for “{goal}”");
-                }
-            }
-            // It may have been meant for the task. Wait until that is clear.
-            Spoken::Unknown if self.subject().is_some_and(|r| r.state == "running") => {
-                self.heard = "Say “Continue”, “Stop”, or what to change".into();
-                self.send(Request::Pause, cx);
-            }
-            Spoken::Unknown if !words.sure => {
-                self.heard = format!("Not sure I heard “{text}”. Say it again.")
-            }
-            Spoken::Unknown if self.ready() => {
-                let brain = self.provider_label();
-                self.heard = format!("To ask {brain}, start with “Computer”. Heard “{text}”")
-            }
-            Spoken::Unknown => self.heard = format!("Not a command: “{text}”"),
-        }
-    }
-    /// Run a built-in command, unless it does more than the mode allows.
-    fn command_by_voice(&mut self, goal: String, mode: Mode, cx: &mut Context<Self>) {
-        if mode > self.mode {
-            self.heard = format!(
-                "Say “{} mode” first. This is {} mode.",
-                mode.name(),
-                self.mode.name()
-            );
+        if !words.sure && !matches!(spoken(text), Spoken::Stop | Spoken::Halt | Spoken::Wait) {
+            self.uncertain(text, cx);
             return;
         }
-        if self.phase == Phase::Paused {
-            if let Some(target) = self.subject().map(Target::from) {
-                self.replace_command(target, Some((goal, mode)), cx);
-            } else {
-                self.heard = "Choose a paused task in the inbox.".into();
-            }
-            return;
-        }
-        self.say(goal, mode, true, cx)
+        self.message(text, true, target, cx);
     }
     /// Go on with a task that waits for the user.
     fn resume(&mut self, cx: &mut Context<Self>) {
@@ -1146,6 +1054,7 @@ impl Panel {
                 .held
                 .as_ref()
                 .map_or_else(String::new, views::approval_prompt),
+            Some(r) if r.state == "question" => r.task.question.clone().unwrap_or_default(),
             Some(r) => {
                 let (id, goal) = (r.id, r.task.goal.clone());
                 self.ask(Request::Resume(r.into()), cx, move |s, _| {
@@ -1156,39 +1065,16 @@ impl Panel {
             None => "Nothing to continue".into(),
         };
     }
-    /// Change what the current task does.
-    fn correct(&mut self, target: Option<Target>, text: String, cx: &mut Context<Self>) {
-        if let Some(target) = target
-            && self.follow_record(target).is_some()
-        {
-            if self.editing.is_some() && !self.follow.read(cx).value().is_empty() {
-                self.status = "Finish or discard your draft before speaking a correction.".into();
-                return;
-            }
-            self.follow_up(target, text, cx);
-            return;
-        }
-        if target.is_some()
-            && !self
-                .subject()
-                .is_some_and(|r| r.task.active == COMMANDS || r.task.brain == COMMANDS)
-        {
-            self.heard = "Choose a task in the inbox.".into();
-            return;
-        }
-        if let Some(target) = target {
-            self.replace_command(target, replacement(&text), cx);
-        } else {
-            self.heard = format!("Not a command: “{}”", text.trim());
-        }
-    }
     fn replace_command(
         &mut self,
         target: Target,
         command: Option<(String, Mode)>,
         cx: &mut Context<Self>,
     ) {
-        let command = command.filter(|(_, mode)| *mode <= self.mode);
+        let command = command.filter(|(_, mode)| {
+            self.chat.limit.is_none_or(|limit| *mode <= limit)
+                && (*mode != Mode::Control || self.chat.allow_control)
+        });
         self.heard = match &command {
             Some((goal, _)) => goal.clone(),
             None => "Say the whole command in the selected mode, such as “Click Search”.".into(),
@@ -1211,141 +1097,8 @@ impl Panel {
         }
     }
     fn follow_up(&mut self, target: Target, text: String, cx: &mut Context<Self>) {
-        if self.locked || self.follow_record(target).is_none() {
-            self.status = "Task changed. Review it in the inbox before trying again.".into();
-            return;
-        }
-        if text.trim().is_empty() || text.len() > 2048 {
-            self.status = "Enter a follow-up of up to 2048 bytes.".into();
-            return;
-        }
-        self.experience.preview = None;
-        self.heard = text.clone();
-        self.dismiss_follow_up(cx);
-        self.ask(Request::Interrupt { target, text }, cx, move |s, _| {
-            s.tracking = Some(target.id)
-        });
-    }
-    /// Run a voice command now, in the app that is already in front.
-    fn say(&mut self, goal: String, mode: Mode, commands: bool, cx: &mut Context<Self>) {
-        if !self.online {
-            self.heard = "Background agent is connecting. Try again shortly.".into();
-            return;
-        }
-        self.heard = goal.clone();
-        let submit = Request::Submit {
-            goal,
-            mode,
-            commands,
-            spoken: true,
-            speech_ms: self.speech_ms,
-            focus_ms: 0,
-            // Built-in commands are faster, but they cannot do everything.
-            fallback: (commands && self.ready()).then_some(self.mode),
-        };
-        self.ask(submit, cx, |s, res| s.tracking = res.submitted);
-    }
-    fn launch(&mut self, job: Job, id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        if self.locked {
-            self.status = EMERGENCY.into();
-            return;
-        }
-        if job.goal.trim().is_empty() {
-            self.status = "Enter a task first.".into();
-            return;
-        }
-        if !self.scan.access[1] || (job.mode == Mode::Control && !self.scan.access[2]) {
-            self.page = Page::Permissions;
-            self.status = "Allow Accessibility and, for Control, Input Monitoring.".into();
-            return;
-        }
-        let commands = job.brain == COMMANDS || self.using_commands();
-        match self.scan.brains.first() {
-            _ if commands => {}
-            None => {
-                self.page = Page::Brains;
-                self.status = "Select Built-in commands or choose an available model.".into();
-                return;
-            }
-            Some(b) if !b.local && !self.prefs.consent.contains(&b.id) => {
-                self.page = Page::Brains;
-                self.status = format!("Review screen access for {} before you start.", b.label());
-                return;
-            }
-            _ => {}
-        }
-        if !self.online {
-            self.status = "Background agent is connecting. Try again shortly.".into();
-            return;
-        }
-        let updated = self
-            .jobs
-            .iter()
-            .find(|j| Some(j.id) == id)
-            .map_or(0, |j| j.updated);
-        self.pending = true;
-        self.busy = true;
-        self.cancelled = Default::default();
-        let cancelled = self.cancelled.clone();
-        let mode = Arc::new(Mutex::new(job.mode));
-        self.starting = Some(mode.clone());
-        self.status = "Starting…".into();
-        self.compact(window, cx);
-        // Send on the same ordered queue as Stop. A delayed start cannot
-        // overtake cancellation, and its reply cannot reopen a closed bar.
-        let started = Instant::now();
-        let outbox = self.outbox.clone();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
-            if cancelled.load(Ordering::SeqCst) {
-                return;
-            }
-            let req = match id {
-                Some(id) => Request::Review {
-                    id,
-                    approve: true,
-                    updated,
-                },
-                None => Request::Submit {
-                    goal: job.goal,
-                    mode: *mode.lock().unwrap(),
-                    commands,
-                    spoken: false,
-                    speech_ms: 0,
-                    focus_ms: started.elapsed().as_millis() as u64,
-                    fallback: None,
-                },
-            };
-            let (tx, rx) = async_channel::bounded(1);
-            let _ = outbox.send((req, tx));
-            let result = rx
-                .recv()
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Agent disconnected")));
-            if cancelled.load(Ordering::SeqCst) {
-                return;
-            }
-            let _ = this.update(cx, |s, cx| {
-                s.pending = false;
-                s.busy = false;
-                s.starting = None;
-                match result {
-                    Ok(res) => {
-                        s.tracking = id.or(res.submitted);
-                        s.status.clear();
-                        s.sync(res, cx);
-                    }
-                    Err(e) => {
-                        s.status = e.to_string();
-                        s.open(cx);
-                    }
-                }
-            });
-        })
-        .detach();
+        let side = skyhand_brains::commands::side_question(&text);
+        self.reply(target, text, side, cx);
     }
     /// Add skills from a folder or from GitHub, and turn them on.
     fn install(&mut self, source: String, cx: &mut Context<Self>) {
@@ -1372,33 +1125,33 @@ impl Panel {
         cx.notify();
     }
     fn command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
-        self.status.clear();
+        if !matches!(cmd, Cmd::Refresh) {
+            self.status.clear();
+        }
         match cmd {
             Cmd::Visit(page) => {
                 if page == Page::Inbox {
                     self.show_inbox()
                 }
                 self.page = page;
+                if page == Page::Tasks
+                    && matches!(self.chat.prompt, Some(chat::Prompt::Connect))
+                    && self.ready()
+                {
+                    self.chat.prompt = None;
+                }
                 let target = match page {
                     Page::Tasks => self.task.focus_handle(cx),
                     Page::Inbox => self.list.clone(),
                     _ => self.focus.clone(),
                 };
-                // Someone moving through the sidebar with Tab keeps their place.
-                let mine = [
-                    self.task.focus_handle(cx),
-                    self.key.focus_handle(cx),
-                    self.filter.focus_handle(cx),
-                    self.cron.focus_handle(cx),
-                    self.skill.focus_handle(cx),
-                    self.server.focus_handle(cx),
-                    self.list.clone(),
-                    self.focus.clone(),
-                ];
-                if window.focused(cx).is_none_or(|f| mine.contains(&f)) {
-                    window.focus(&target, cx);
-                }
-                if matches!(page, Page::Brains | Page::Settings | Page::Skills) && !cx.is_test() {
+                self.scrolls[0].set_offset(Default::default());
+                window.focus(&target, cx);
+                if matches!(
+                    page,
+                    Page::Brains | Page::Settings | Page::Skills | Page::Permissions
+                ) && !cx.is_test()
+                {
                     self.refresh(cx);
                 }
             }
@@ -1408,46 +1161,17 @@ impl Panel {
                 |s, _, _| s.status = "Check again after changing permissions.".into(),
             ),
             Cmd::Refresh => self.refresh(cx),
-            Cmd::Choose(mode) => self.switch(mode, cx),
+            Cmd::Chat(event) => self.chat_event(event, window, cx),
             // An old unlocked status poll must never undo a newer emergency.
             Cmd::Unlock => self.ask(Request::Unlock, cx, |s, reply| s.locked = reply.locked),
             Cmd::Example(t) => {
-                self.task.update(cx, |f, cx| f.set(t.into(), cx));
-                window.focus(&self.task.focus_handle(cx), cx);
+                self.schedule_goal.update(cx, |f, cx| f.set(t.into(), cx));
+                window.focus(&self.schedule_goal.focus_handle(cx), cx);
             }
-            Cmd::Finish => {
-                self.prefs.setup = true;
-                self.persist(cx);
-                self.page = Page::Tasks;
-            }
-            Cmd::Submit => {
-                if self.locked {
-                    self.status = EMERGENCY.into();
-                } else if self.control.is_none() && self.mic.is_some() {
-                    self.status = "Finish dictating and review your draft first.".into();
-                } else if self.editing.is_some() {
-                    self.status =
-                        "Finish or discard the follow-up before starting a new task.".into();
-                } else {
-                    let goal = self.task.read(cx).value();
-                    if self.overlay_command(&goal, false, cx) {
-                        return;
-                    }
-                    self.launch(
-                        Job {
-                            goal,
-                            mode: self.mode,
-                            ..Default::default()
-                        },
-                        None,
-                        window,
-                        cx,
-                    );
-                }
-            }
+            Cmd::Submit => self.submit_bar(cx),
             Cmd::Compose(target) => {
                 if self.locked || self.follow_record(target).is_none() {
-                    self.status = "Task changed. Review the current task in the inbox.".into();
+                    self.status = "This request changed. Review it in Activity.".into();
                 } else if self.editing.is_some_and(|old| old.id != target.id) {
                     self.status = "Finish or discard the current follow-up first.".into();
                 } else {
@@ -1489,9 +1213,15 @@ impl Panel {
                     self.status = "Paused. Choose Continue when ready.".into();
                 }
             }
-            Cmd::Exit => self.exit_session(cx),
+            Cmd::Exit => {
+                self.exit_session(cx);
+                self.page = Page::Tasks;
+                if !cx.is_test() {
+                    window.minimize_window();
+                }
+            }
             Cmd::Stop => self.stop(cx),
-            Cmd::Resume => self.resume(cx),
+
             Cmd::Control => self.toggle_control(window, cx),
             Cmd::Mic if self.control.is_some() => self.toggle_control(window, cx),
             Cmd::Mic if self.locked => self.status = EMERGENCY.into(),
@@ -1500,8 +1230,8 @@ impl Panel {
                     stop.store(true, Ordering::SeqCst);
                     self.status = "Transcribing…".into();
                 } else if !self.scan.speech {
-                    self.page = Page::Settings;
-                    self.status = "Install the local voice model first.".into();
+                    self.chat.prompt = Some(chat::Prompt::Speech);
+                    self.status = "Enable on-device speech recognition.".into();
                 } else {
                     let (stop, heard) = self.record(cx, |stop, options, hear| {
                         voice::dictate(stop, options, hear)
@@ -1534,6 +1264,7 @@ impl Panel {
                 }
             }
             Cmd::Download if !self.prefs.local_only => {
+                self.chat.prompt = None;
                 self.status = "Downloading the speech model…".into();
                 self.work(cx, voice::download, |s, _, cx| {
                     s.status = "Speech recognition is ready.".into();
@@ -1615,26 +1346,36 @@ impl Panel {
                 self.status = "Blocked apps saved.".into();
             }
             Cmd::Compact => self.compact(window, cx),
-            Cmd::Open => self.open(cx),
-            Cmd::Review(target, true) => {
-                if self.editing.is_some() {
-                    self.status = "Finish or discard the follow-up before approving.".into();
-                } else if let Some(r) = self.jobs.iter().find(|j| Target::from(*j) == target) {
-                    self.launch(r.task.clone(), Some(target.id), window, cx)
+            Cmd::Review(target, approve) => {
+                if approve && (self.editing.is_some() || !self.task.read(cx).value().is_empty()) {
+                    self.status = "Send or clear your reply first.".into();
+                } else if !self.locked
+                    && self
+                        .jobs
+                        .iter()
+                        .any(|j| Target::from(j) == target && j.state == "approval")
+                {
+                    self.ask(
+                        Request::Review {
+                            id: target.id,
+                            updated: target.updated,
+                            approve,
+                        },
+                        cx,
+                        move |s, _| {
+                            s.chat.thread = Some(target.id);
+                            s.tracking = approve.then_some(target.id);
+                        },
+                    );
+                    if approve {
+                        self.compact(window, cx);
+                    }
                 } else {
                     self.status = "The requested action changed. Review it again.".into();
                 }
             }
-            Cmd::Review(target, false) => self.send(
-                Request::Review {
-                    id: target.id,
-                    approve: false,
-                    updated: target.updated,
-                },
-                cx,
-            ),
             Cmd::Schedule => {
-                let goal = self.task.read(cx).value();
+                let goal = self.schedule_goal.read(cx).value();
                 let mut rule = self.cron.read(cx).value();
                 if rule.trim().is_empty() {
                     rule = "0 8 * * 1-5".into();
@@ -1863,9 +1604,7 @@ fn commands(cx: &mut App) {
     on::<Dictate>(cx, |s, w, cx| s.command(Cmd::Mic, w, cx));
     on::<VoiceControl>(cx, |s, w, cx| s.command(Cmd::Control, w, cx));
     on::<Minimize>(cx, |s, w, cx| {
-        if !s.pill {
-            s.indicator_hidden(cx);
-        }
+        s.indicator_hidden(cx);
         w.minimize_window();
     });
     on::<Zoom>(cx, |_, w, _| w.zoom_window());
@@ -1913,7 +1652,7 @@ fn commands(cx: &mut App) {
             MenuItem::action("Quit Skyhand", Quit),
         ]),
         Menu::new("File").items([
-            MenuItem::action("New Task", NewTask),
+            MenuItem::action("Show Skyhand", NewTask),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
         ]),
@@ -1926,20 +1665,13 @@ fn commands(cx: &mut App) {
             MenuItem::os_action("Paste", field::Insert, OsAction::Paste),
             MenuItem::os_action("Select All", field::All, OsAction::SelectAll),
         ]),
-        Menu::new("Task").items([
-            MenuItem::action("Start", StartTask),
+        Menu::new("Skyhand Controls").items([
+            MenuItem::action("Send", StartTask),
             MenuItem::action("Stop", StopTask),
             MenuItem::separator(),
             MenuItem::action("Voice Control", VoiceControl),
             MenuItem::action("Dictate", Dictate),
             MenuItem::action("Show Floating Bar", FloatingBar),
-        ]),
-        Menu::new("View").items([
-            MenuItem::action("Task Inbox", ShowInbox),
-            MenuItem::action("Schedules", ShowSchedules),
-            MenuItem::action("Brains", ShowBrains),
-            MenuItem::action("Permissions", ShowPermissions),
-            MenuItem::action("Skills", ShowSkills),
         ]),
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
@@ -1951,25 +1683,17 @@ fn commands(cx: &mut App) {
 }
 
 fn window_options(cx: &App) -> WindowOptions {
-    let mac = cfg!(target_os = "macos");
-    let bounds = Bounds::centered(None, size(px(860.), px(600.)), cx);
+    let mut bounds = Bounds::centered(None, size(px(bar::WIDTH), px(bar::HEIGHT)), cx);
+    bounds.origin.y = px(60.);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(720.), px(480.))),
         app_id: Some(skyhand_core::APP_ID.into()),
-        // On the Mac the toolbar shares the title bar. Windows and Linux keep
-        // the title bar that the system draws, with its own buttons.
-        titlebar: Some(TitlebarOptions {
-            title: Some(PRODUCT.into()),
-            appears_transparent: mac,
-            traffic_light_position: mac.then(|| point(px(19.), px(19.))),
-        }),
-        app_owns_titlebar_drag: mac,
-        window_background: if mac {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Opaque
-        },
+        kind: WindowKind::Floating,
+        titlebar: None,
+        window_background: WindowBackgroundAppearance::Transparent,
+        window_decorations: Some(WindowDecorations::Client),
+        is_resizable: false,
+        app_owns_titlebar_drag: true,
         ..Default::default()
     }
 }
@@ -1994,7 +1718,7 @@ fn put_away(tray: bool, window: &mut Window, cx: &mut App) -> bool {
 fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
     let panel = cx.new(|cx| {
         cx.observe_window_visibility(window, |s: &mut Panel, visibility, _, cx| {
-            if !s.pill && !visibility.is_visible() {
+            if !visibility.is_visible() {
                 s.indicator_hidden(cx);
             }
         })
@@ -2004,7 +1728,11 @@ fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
         cx.observe_window_activation(window, |s: &mut Panel, w, cx| {
             ui::Theme::sync(w, cx);
             // The user may be back from the system's privacy settings.
-            if s.page == Page::Permissions && w.is_window_active() && !cx.is_test() {
+            if (s.page == Page::Permissions
+                || matches!(s.chat.prompt, Some(chat::Prompt::Access(_))))
+                && w.is_window_active()
+                && !cx.is_test()
+            {
                 s.refresh(cx);
             }
         })
@@ -2074,23 +1802,39 @@ mod tests {
         });
     }
     #[gpui::test]
-    fn first_run_offers_tasks_without_a_provider(cx: &mut TestAppContext) {
+    fn first_run_is_a_single_bar_without_a_provider(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
-        p.update(cx, |p, cx| {
-            p.page = Page::Permissions;
-            assert_eq!(p.prefs.pinned, COMMANDS);
-            assert!(p.using_commands());
-            assert_eq!(p.mode, Mode::Ask);
-            cx.notify();
-        });
+        cx.simulate_resize(size(px(bar::WIDTH), px(bar::HEIGHT)));
         cx.run_until_parked();
-        assert!(cx.debug_bounds("Continue").is_some());
+        p.update(cx, |p, _| {
+            assert!(p.page == Page::Tasks && p.using_commands());
+            assert_eq!(p.chat.limit, None);
+        });
+        for name in ["Microphone", "Draw frame", "More"] {
+            let bounds = cx.debug_bounds(name).unwrap();
+            assert!(
+                bounds.left() >= px(0.)
+                    && bounds.right() <= px(bar::WIDTH)
+                    && bounds.bottom() <= px(bar::HEIGHT)
+            );
+        }
+        for hidden in [
+            "Activity",
+            "Schedules",
+            "Settings",
+            "Brains",
+            "Connections",
+            "Guide",
+            "Control",
+            "Send",
+        ] {
+            assert!(cx.debug_bounds(hidden).is_none());
+        }
     }
     #[gpui::test]
     fn pointing_leaves_the_target_visible(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update(cx, |p, cx| {
-            p.pill = true;
             p.tracking = Some(7);
             p.sync(
                 Status {
@@ -2107,7 +1851,7 @@ mod tests {
                 },
                 cx,
             );
-            assert!(p.pill && p.page == Page::Inbox);
+            assert!(p.page == Page::Tasks && p.chat.thread == Some(7));
             assert!(p.tracking.is_none() && !p.busy);
         });
     }
@@ -2120,6 +1864,8 @@ mod tests {
             words: None,
         });
         p.mode = Mode::Control;
+        p.chat.allow_control = true;
+        p.scan.access = [true; 5];
     }
     fn sure(text: &str) -> Words {
         Words {
@@ -2243,7 +1989,7 @@ mod tests {
             assert!(p.heard.contains("whole command"), "{}", p.heard);
             // The next command waits its turn, but not behind a pause.
             let sent = say(p, "Scroll down.", cx);
-            assert!(sent[1].starts_with("Submit"), "{sent:?}");
+            assert!(sent[1].starts_with("Start"), "{sent:?}");
             p.phase = Phase::Paused;
             let sent = say(p, "Scroll down.", cx);
             assert!(
@@ -2262,8 +2008,8 @@ mod tests {
         p.update(cx, |p, cx| {
             listening(p);
             p.online = true;
-            let two = "Open Google Chrome and open Google.";
-            assert!(say(p, two, cx)[1].ends_with("fallback: None }"));
+            let two = "Open Google Chrome.";
+            assert!(say(p, two, cx)[1].contains("fallback: None"));
             p.prefs.pinned = "codex".into();
             p.scan.brains = vec![Choice {
                 id: "codex".into(),
@@ -2271,15 +2017,15 @@ mod tests {
                 local: false,
             }];
             // It may not see the screen yet.
-            assert!(say(p, two, cx)[1].ends_with("fallback: None }"));
+            assert!(say(p, two, cx)[1].contains("fallback: None"));
             p.prefs.consent = vec!["codex".into()];
             let sent = say(p, two, cx);
             assert!(sent[1].contains("commands: true"), "{sent:?}");
-            assert!(sent[1].ends_with("fallback: Some(Control) }"), "{sent:?}");
+            assert!(sent[1].contains("fallback: Some(Control)"), "{sent:?}");
             // A model gets no more than the user allows at the moment.
             p.mode = Mode::Guide;
             let sent = say(p, "Find Save.", cx);
-            assert!(sent[1].ends_with("fallback: Some(Guide) }"), "{sent:?}");
+            assert!(sent[1].contains("fallback: Some(Guide)"), "{sent:?}");
             assert!(say(p, "Computer, plan my week.", cx)[1].contains("commands: false"));
             assert_eq!(say(p, "Lovely weather.", cx), ["Hold", "Release"]);
             assert!(p.heard.contains("start with “Computer”"), "{}", p.heard);
@@ -2300,7 +2046,8 @@ mod tests {
             p.scan.servers = servers::parse("Claude", &setup);
         });
         cx.simulate_resize(size(px(900.), px(1400.)));
-        click(cx, "Skills");
+        click(cx, "More");
+        click(cx, "Extensions");
         p.update(cx, |p, _| {
             assert!(p.page == Page::Skills);
             assert!(p.prefs.skills.is_empty() && p.prefs.servers.is_empty());
@@ -2322,13 +2069,13 @@ mod tests {
     }
     #[gpui::test]
     fn a_paused_task_offers_to_continue(cx: &mut TestAppContext) {
-        let (p, _) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
-        p.update(cx, |p, _| {
-            p.pill = true;
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
             p.phase = Phase::Paused;
             p.jobs = vec![record(7, "running", Job::default())];
+            cx.notify();
         });
-        let (_, cx) = cx.add_window_view(|_, _| views::Pill(p.downgrade()));
+
         click(cx, "Continue");
         p.update(cx, |p, cx| {
             assert!(p.sent.borrow()[0].starts_with("Resume(Target { id: 7,"));
@@ -2337,7 +2084,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("Continue").is_none());
-        click(cx, "Guide");
+        assert!(cx.debug_bounds("Pause").is_some());
     }
     #[gpui::test]
     fn microphone_settings_apply_at_once(cx: &mut TestAppContext) {
@@ -2387,7 +2134,7 @@ mod tests {
             assert!(first.load(Ordering::SeqCst));
             p.mic = Some(Default::default());
             p.accept_draft(&first, None, phrase("Late words"), cx);
-            assert_eq!(p.task.read(cx).value(), "Draft only");
+            assert_eq!(p.task.read(cx).value(), "");
             assert_eq!(*p.sent.borrow(), ["Stop", "Listening(false)"]);
         });
     }
@@ -2395,7 +2142,6 @@ mod tests {
     fn enabling_voice_preserves_mode_and_lock_stops_recording(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update_in(cx, |p, w, cx| {
-            p.pill = true;
             p.mode = Mode::Guide;
             p.busy = true;
             p.scan.speech = true;
@@ -2452,9 +2198,8 @@ mod tests {
     }
     #[gpui::test]
     fn floating_follow_up_keeps_voice_task_and_never_approves(cx: &mut TestAppContext) {
-        let (p, _) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update(cx, |p, cx| {
-            p.pill = true;
             listening(p);
             p.jobs = vec![record(
                 7,
@@ -2470,28 +2215,28 @@ mod tests {
             p.jobs[0].state = "approval".into();
             p.sent.borrow_mut().clear();
         });
-        let (_, cx) = cx.add_window_view(|_, cx| {
-            cx.observe(&p, |_, _, cx| cx.notify()).detach();
-            views::Pill(p.downgrade())
+        p.update_in(cx, |p, w, cx| {
+            w.focus(&p.task.focus_handle(cx), cx);
+            cx.notify();
         });
-        cx.simulate_resize(size(px(850.), px(80.)));
-        click(cx, "Follow up");
+        cx.simulate_resize(size(px(620.), px(340.)));
         cx.simulate_input("Change the title to Monday");
         cx.simulate_keystrokes("enter");
         p.update(cx, |p, _| {
             let sent = p.sent.borrow();
             let target = Target::from(&p.jobs[0]);
-            assert_eq!(sent.len(), 2, "{sent:?}");
-            assert_eq!(sent[0], format!("Compose({target:?})"));
+            assert_eq!(sent.len(), 1, "{sent:?}");
             assert_eq!(
-                sent[1],
+                sent[0],
                 format!("Interrupt {{ target: {target:?}, text: \"Change the title to Monday\" }}")
             );
             assert!(p.editing.is_none() && p.mic.is_some());
         });
-        click(cx, "Exit");
+        click(cx, "More");
+        cx.simulate_resize(size(px(620.), px(400.)));
+        click(cx, "End session");
         p.update(cx, |p, _| {
-            assert!(!p.pill && p.mic.is_none() && p.control.is_none());
+            assert!(p.mic.is_none() && p.control.is_none());
             assert!(p.sent.borrow().iter().any(|s| s == "Exit"));
         });
     }
@@ -2554,7 +2299,6 @@ mod tests {
             ..Default::default()
         };
         p.update(cx, |p, cx| {
-            p.pill = true;
             listening(p);
             p.tracking = Some(7);
             let task = Job {
@@ -2564,7 +2308,7 @@ mod tests {
             };
             // The same result without voice control would open the window.
             p.sync(record("done", task), cx);
-            assert!(p.pill && p.tracking.is_none());
+            assert!(p.page == Page::Tasks && p.tracking.is_none());
             assert_eq!(p.heard, "Open Safari");
             // Other conversation is shown but never becomes a task.
             say(p, "Thank you.", cx);
@@ -2574,7 +2318,7 @@ mod tests {
             assert!(p.heard.starts_with("Choose a model"), "{}", p.heard);
             assert!(p.tracking.is_none() && p.control.is_some());
             assert_eq!(say(p, "Stop listening.", cx), ["Hold", "Listening(false)"]);
-            assert!(p.control.is_none() && p.mic.is_none() && p.pill);
+            assert!(p.control.is_none() && p.mic.is_none() && p.page == Page::Tasks);
             // Ending voice input preserves the chosen mode.
             assert_eq!(p.mode, Mode::Control);
         });
@@ -2626,13 +2370,13 @@ mod tests {
         });
     }
     #[gpui::test]
-    fn a_mode_chosen_during_the_countdown_counts(cx: &mut TestAppContext) {
+    fn a_mode_change_invalidates_pending_authority(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update(cx, |p, cx| {
-            let starting = Arc::new(Mutex::new(Mode::Control));
-            p.starting = Some(starting.clone());
+            p.chat.prompt = Some(chat::Prompt::Control("Click Save".into(), false));
             p.switch(Mode::Ask, cx);
-            assert_eq!(*starting.lock().unwrap(), Mode::Ask);
+            assert!(p.chat.prompt.is_none());
+            assert_eq!(p.chat.limit, Some(Mode::Ask));
         });
     }
     #[gpui::test]
@@ -2640,27 +2384,44 @@ mod tests {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update_in(cx, |p, w, cx| {
             p.command(Cmd::Control, w, cx);
-            assert!(p.page == Page::Settings && p.control.is_none());
+            assert!(
+                p.page == Page::Tasks
+                    && p.control.is_none()
+                    && matches!(p.chat.prompt, Some(chat::Prompt::Speech))
+            );
             p.scan.speech = true;
             p.command(Cmd::Control, w, cx);
-            assert!(p.page == Page::Permissions && p.mic.is_none());
-            assert!(p.status.contains("Accessibility"));
+            if cfg!(target_os = "macos") {
+                assert!(p.page == Page::Tasks && p.mic.is_none());
+                assert!(p.status.contains("Microphone"));
+            } else {
+                assert!(p.mic.is_some());
+            }
         });
     }
     #[gpui::test]
-    fn pill_mode_switch(cx: &mut TestAppContext) {
-        let (p, _) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
-        p.update(cx, |p, _| p.pill = true);
-        let (_, cx) = cx.add_window_view(|_, _| views::Pill(p.downgrade()));
+    fn mode_limits_are_optional_and_can_be_reset(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         for mode in [Mode::Control, Mode::Guide, Mode::Ask] {
-            click(cx, mode.name());
-            p.update(cx, |p, _| assert_eq!(p.mode, mode));
+            p.update(cx, |p, cx| {
+                p.obey(&sure(&format!("{} mode", mode.name())), cx);
+                assert_eq!(p.chat.limit, Some(mode));
+                cx.notify();
+            });
+            let label = match mode {
+                Mode::Control => "Control mode",
+                Mode::Guide => "Guide mode",
+                Mode::Ask => "Ask mode",
+            };
+            click(cx, label);
+            p.update(cx, |p, _| assert!(p.chat.limit.is_none()));
         }
     }
     #[gpui::test]
     fn brain_picker(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
-        click(cx, "Brains");
+        click(cx, "More");
+        click(cx, "Connections");
         p.update(cx, |p, _| assert!(p.page == Page::Brains));
         assert!(cx.debug_bounds("Detect again").is_some());
     }
@@ -2683,7 +2444,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         p.update(cx, |p, cx| {
             assert_eq!(p.task.read(cx).value(), "Find Save");
-            assert!(p.page == Page::Permissions && !p.status.is_empty());
+            assert!(p.page == Page::Tasks && !p.status.is_empty());
         });
     }
     #[gpui::test]
@@ -2703,7 +2464,8 @@ mod tests {
         p.update(cx, |p, cx| {
             p.sync(status(vec![record(2, "done"), record(1, "approval")]), cx)
         });
-        click(cx, "Task inbox");
+        click(cx, "More");
+        click(cx, "Activity");
         p.update(cx, |p, cx| {
             assert_eq!(p.choice, Some(1));
             let jobs = vec![
@@ -2718,7 +2480,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         p.update(cx, |p, _| {
             assert_eq!(p.status, "untouched");
-            assert!(p.page == Page::Inbox && !p.pill && !p.busy);
+            assert!(p.page == Page::Inbox && !p.busy);
         });
         cx.simulate_keystrokes("up");
         p.update(cx, |p, _| assert_eq!(p.choice, Some(2)));
@@ -2726,8 +2488,9 @@ mod tests {
     #[gpui::test]
     fn inbox(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
-        click(cx, "Task inbox");
-        click(cx, "Start a task");
+        click(cx, "More");
+        click(cx, "Activity");
+        click(cx, "Ask Skyhand");
         p.update(cx, |p, _| assert!(p.page == Page::Tasks));
     }
     #[gpui::test]
@@ -2755,5 +2518,331 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("Approve once").is_none());
+    }
+    fn accessible(p: &mut Panel) {
+        p.online = true;
+        p.scan.access = [true; 5];
+        p.prefs.pinned.clear();
+        p.scan.brains = vec![Choice {
+            id: "local".into(),
+            model: "test".into(),
+            local: true,
+        }];
+    }
+    fn sample_region() -> skyhand_core::Region {
+        skyhand_core::Region::window(&skyhand_core::Observation {
+            width: 1280,
+            height: 720,
+            window: 5,
+            frame: Some(skyhand_core::WindowFrame {
+                x: 10,
+                y: 10,
+                w: 900,
+                h: 550,
+                display: 1,
+            }),
+            ..Default::default()
+        })
+        .unwrap()
+        .select(30, 30, 110, 50)
+        .unwrap()
+    }
+    #[gpui::test]
+    fn frame_and_control_consent_are_bound_to_the_draft(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update_in(cx, |p, w, cx| {
+            accessible(p);
+            p.chat.region = Some(sample_region());
+            w.focus(&p.task.focus_handle(cx), cx);
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(bar::WIDTH), px(360.)));
+        cx.simulate_input("Click this");
+        cx.simulate_keystrokes("enter");
+        p.update(cx, |p, _| {
+            assert!(p.sent.borrow().is_empty());
+            assert!(matches!(
+                p.chat.prompt,
+                Some(chat::Prompt::Control(_, false))
+            ));
+        });
+        click(cx, "Allow control");
+        p.update(cx, |p, cx| {
+            assert!(p.chat.allow_control && p.chat.region.is_none());
+            assert!(p.task.read(cx).value().is_empty());
+            let sent = p.sent.borrow();
+            assert_eq!(sent.len(), 1);
+            for fragment in [
+                "Start {",
+                "mode: Control",
+                "commands: true",
+                "fallback: None",
+                "region: Some(Region",
+                "width: 110",
+            ] {
+                assert!(sent[0].contains(fragment), "{sent:?}");
+            }
+        });
+        cx.simulate_input("Find Save");
+        click(cx, "Send");
+        p.update(cx, |p, cx| {
+            let last = p.sent.borrow().last().unwrap().clone();
+            assert!(
+                last.contains("mode: Guide")
+                    && last.contains("region: None")
+                    && last.contains("fallback: Some(Guide)")
+            );
+            p.exit_session(cx);
+            assert!(!p.chat.allow_control);
+        });
+    }
+    #[gpui::test]
+    fn changed_request_cannot_take_old_consent(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update_in(cx, |p, w, cx| {
+            accessible(p);
+            p.task.update(cx, |f, cx| f.set("Click Grid".into(), cx));
+            p.submit_bar(cx);
+            let prompt = p.chat.prompt.clone().unwrap();
+            p.task.update(cx, |f, cx| f.set("Click Preview".into(), cx));
+            p.chat_event(chat::Event::Confirm(prompt), w, cx);
+            assert!(!p.chat.allow_control && p.sent.borrow().is_empty());
+        });
+    }
+    #[gpui::test]
+    fn automatic_only_uses_permitted_models_and_limits_local_fallback(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            accessible(p);
+            p.scan.brains.insert(
+                0,
+                Choice {
+                    id: "cloud".into(),
+                    model: "unknown".into(),
+                    local: false,
+                },
+            );
+            assert!(p.ready());
+            p.scan.brains.pop();
+            assert!(!p.ready());
+            assert!(!p.message("Explain my spreadsheet", false, None, cx));
+            assert!(matches!(p.chat.prompt, Some(chat::Prompt::Connect)));
+            assert!(p.sent.borrow().is_empty());
+            p.prefs.consent.push("cloud".into());
+            assert!(p.ready());
+            p.prefs.local_only = true;
+            assert!(!p.ready());
+            p.prefs.pinned = COMMANDS.into();
+            p.prefs.local_only = false;
+            assert!(!p.ready());
+            assert!(p.message("What can I click?", false, None, cx));
+            assert!(
+                p.sent.borrow()[0].contains("mode: Ask")
+                    && p.sent.borrow()[0].contains("fallback: None")
+            );
+        });
+    }
+    #[gpui::test]
+    fn typed_questions_hold_current_revision_before_answering(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update_in(cx, |p, w, cx| {
+            p.jobs = vec![record(
+                57,
+                "running",
+                Job {
+                    goal: "Update the note".into(),
+                    mode: Mode::Control,
+                    ..Default::default()
+                },
+            )];
+            p.busy = true;
+            w.focus(&p.task.focus_handle(cx), cx);
+            cx.notify();
+        });
+        cx.simulate_input("What have");
+        cx.simulate_input(" you done?");
+        p.update(cx, |p, _| {
+            assert_eq!(
+                *p.sent.borrow(),
+                [format!("Compose({:?})", Target::from(&p.jobs[0]))]
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        p.update(cx, |p, cx| {
+            assert_eq!(p.sent.borrow().len(), 2);
+            assert!(p.sent.borrow()[1].starts_with("Question { target: Target { id: 57,"));
+            p.jobs[0].state = "paused".into();
+            p.jobs[0].task.answer = Some("I opened your note.".into());
+            p.jobs[0].updated += 1;
+            p.busy = false;
+            cx.notify();
+        });
+        click(cx, "Continue");
+        p.update(cx, |p, _| {
+            assert_eq!(
+                p.sent.borrow()[2],
+                format!("Resume({:?})", Target::from(&p.jobs[0]))
+            )
+        });
+    }
+    #[gpui::test]
+    fn replying_to_a_clarification_supports_frames_and_follow_up_questions(
+        cx: &mut TestAppContext,
+    ) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            p.jobs = vec![record(
+                8,
+                "question",
+                Job {
+                    question: Some("Which option?".into()),
+                    mode: Mode::Control,
+                    ..Default::default()
+                },
+            )];
+            listening(p);
+            let sent = say(p, "Computer, what do these options mean", cx);
+            assert!(
+                sent[1].starts_with("Question { target: Target { id: 8,"),
+                "{sent:?}"
+            );
+            p.sent.borrow_mut().clear();
+            p.chat.region = Some(sample_region());
+            p.task
+                .update(cx, |f, cx| f.set("The one in this frame".into(), cx));
+            p.submit_bar(cx);
+            let sent = p.sent.borrow();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0].starts_with("Framed { target: Target { id: 8")
+                    && sent[0].contains("side: false")
+            );
+            assert!(p.chat.region.is_none());
+        });
+    }
+    #[gpui::test]
+    fn stale_inline_reply_stays_a_draft_and_never_approves(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update_in(cx, |p, w, cx| {
+            p.jobs = vec![record(5, "approval", Job::default())];
+            let old = Target::from(&p.jobs[0]);
+            p.task
+                .update(cx, |f, cx| f.set("Use the second button".into(), cx));
+            p.draft_changed(cx);
+            p.jobs[0].updated += 1;
+            p.submit_bar(cx);
+            assert!(!p.task.read(cx).value().is_empty() && p.status.contains("changed"));
+            p.clear_draft(cx);
+            p.command(Cmd::Review(old, true), w, cx);
+            assert!(p.sent.borrow().is_empty());
+            p.task.update(cx, |f, cx| f.set("Continue".into(), cx));
+            p.submit_bar(cx);
+            assert!(p.sent.borrow().is_empty());
+        });
+    }
+    #[gpui::test]
+    fn vague_request_keeps_the_original_goal_and_waits_for_a_choice(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update_in(cx, |p, w, cx| {
+            accessible(p);
+            w.focus(&p.task.focus_handle(cx), cx);
+        });
+        cx.simulate_input("Help me redesign this website");
+        cx.simulate_keystrokes("enter");
+        p.update(cx, |p, cx| {
+            assert!(p.sent.borrow().is_empty());
+            assert!(p.task.read(cx).value().is_empty());
+            assert_eq!(
+                p.chat.clarification.as_deref(),
+                Some("Help me redesign this website")
+            );
+        });
+        cx.simulate_input("Both, make the layout simpler");
+        cx.simulate_keystrokes("enter");
+        click(cx, "Allow control");
+        p.update(cx, |p, _| {
+            let sent = p.sent.borrow();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0].contains("Help me redesign this website")
+                    && sent[0].contains("make the layout simpler")
+                    && sent[0].contains("mode: Control")
+            );
+        });
+    }
+    #[gpui::test]
+    fn a_recurring_request_waits_for_a_click_and_never_runs_immediately(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update_in(cx, |p, w, cx| {
+            accessible(p);
+            w.focus(&p.task.focus_handle(cx), cx);
+        });
+        cx.simulate_input("Open Calculator every Monday at 9 AM");
+        cx.simulate_keystrokes("enter");
+        p.update(cx, |p, _| {
+            assert!(p.sent.borrow().is_empty() && p.page == Page::Tasks);
+            assert_eq!(chat::recurrence("0 9 * * 1"), "Mondays at 09:00");
+        });
+        click(cx, "Add schedule");
+        p.update(cx, |p, _| {
+            assert_eq!(
+                *p.sent.borrow(),
+                [r#"Schedule("Open Calculator", "0 9 * * 1")"#]
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn use_frame_answers_only_the_exact_pending_question(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            p.jobs = vec![record(
+                16,
+                "question",
+                Job {
+                    question: Some("Which button?".into()),
+                    ..Default::default()
+                },
+            )];
+            p.chat.target = Some(Target::from(&p.jobs[0]));
+            p.chat.region = Some(sample_region());
+            cx.notify();
+        });
+        click(cx, "Use frame as answer");
+        p.update(cx, |p, cx| {
+            assert!(p.chat.target.is_none() && p.chat.region.is_none());
+            assert_eq!(p.sent.borrow().len(), 1);
+            let first = p.sent.borrow()[0].clone();
+            assert!(
+                first.starts_with("Framed { target: Target { id: 16,")
+                    && first.contains("side: false")
+            );
+            p.jobs[0].state = "approval".into();
+            p.jobs[0].task.question = None;
+            p.jobs[0].updated += 1;
+            p.chat.region = Some(sample_region());
+            p.chat.target = Some(Target::from(&p.jobs[0]));
+            p.sent.borrow_mut().clear();
+            p.task.update(cx, |f, cx| f.set("Yes".into(), cx));
+            p.submit_bar(cx);
+            assert!(p.sent.borrow().is_empty() && p.status.contains("on screen"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Use frame as answer").is_none());
+    }
+    #[gpui::test]
+    fn stopping_cancels_a_request_before_it_can_take_focus(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            let flag = p.cancelled.clone();
+            p.stop(cx);
+            assert!(flag.load(Ordering::SeqCst));
+            assert!(!p.cancelled.load(Ordering::SeqCst));
+            let error = dispatch(Request::Resume(Target { id: 8, updated: 4 }), &flag)
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "Cancelled");
+        });
     }
 }

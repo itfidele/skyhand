@@ -82,7 +82,13 @@ impl Panel {
 
     fn shortcut(&mut self, event: shortcuts::Event, cx: &mut Context<Self>) {
         use shortcuts::Event::*;
-        let active = self.pill
+        let active = self.chat.thread.is_some()
+            || self.chat.selecting
+            || self.chat.region.is_some()
+            || self.chat.prompt.is_some()
+            || self.chat.clarification.is_some()
+            || self.chat.allow_control
+            || !self.task.read(cx).value().is_empty()
             || self.experience.toggled
             || self.mic.is_some()
             || self.tracking.is_some()
@@ -93,7 +99,13 @@ impl Panel {
                 !r.task.unattended
                     && matches!(
                         r.state.as_str(),
-                        "running" | "paused" | "approval" | "approved" | "queued" | "restart"
+                        "running"
+                            | "question"
+                            | "paused"
+                            | "approval"
+                            | "approved"
+                            | "queued"
+                            | "restart"
                     )
             })
             || self.experience.enabled
@@ -112,7 +124,7 @@ impl Panel {
             }
             Toggle => {
                 self.experience.toggled = true;
-                if self.prefs.setup && !self.locked {
+                if !self.locked {
                     self.page = Page::Tasks;
                     let main = self.main;
                     let focus = self.task.focus_handle(cx);
@@ -302,9 +314,8 @@ impl Panel {
         };
         Some(format!("Live · {target}{mic} · ${:.3}", status.estimated))
     }
-    pub(super) fn live_caption(&self, t: Theme) -> Div {
-        let caption = self
-            .experience
+    pub(super) fn live_text(&self) -> String {
+        self.experience
             .preview
             .clone()
             .or_else(|| {
@@ -315,12 +326,7 @@ impl Panel {
                     .as_ref()
                     .map(|s| s.status().caption)
             })
-            .unwrap_or_default();
-        if caption.is_empty() {
-            div()
-        } else {
-            t.small(caption).truncate()
-        }
+            .unwrap_or_default()
     }
     pub(super) fn live_answer(&self, t: Theme) -> Div {
         let Some(session) = self
@@ -347,7 +353,7 @@ impl Panel {
         let grant = Grant::new(&self.prefs)?;
         anyhow::ensure!(
             self.scan.brains.iter().any(|b| b.id == "gemini"),
-            "Save your Gemini API key in Brains"
+            "Save your Gemini API key in Connections"
         );
         anyhow::ensure!(
             !grant.screen || self.scan.access[0] && self.scan.access[1],
@@ -499,7 +505,7 @@ impl Panel {
         } else if !self.experience.last_live.is_empty() {
             self.experience.last_live.clone()
         } else {
-            "Pin Gemini in Brains. A separate live session uses your API budget. Paid usage may apply.".to_string()
+            "Pin Gemini in Connections. A separate live session uses your API budget. Paid usage may apply.".to_string()
         };
         let keys = t.segments("toggle", cx, shortcut, |s: &mut Panel, i, _, cx| {
             s.prefs.shortcut = i as u8;
@@ -763,11 +769,11 @@ mod tests {
             let generation = pending(p);
             let mic = Arc::new(AtomicBool::new(false));
             p.mic = Some(mic.clone());
-            p.pill = true;
+            p.chat.thread = Some(7);
             p.shortcut(shortcuts::Event::Exit, cx);
             assert!(!generation.load(Ordering::Acquire));
             assert!(mic.load(Ordering::Acquire));
-            assert!(!p.pill && p.live_status().is_none() && p.mic.is_none());
+            assert!(p.chat.thread.is_none() && p.live_status().is_none() && p.mic.is_none());
             assert_eq!(*p.sent.borrow(), ["Exit", "Listening(false)"]);
         });
     }

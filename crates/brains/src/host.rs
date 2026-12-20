@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TOOLS: [&str; 16] = [
+const TOOLS: [&str; 17] = [
     "ui_tree",
     "screenshot",
     "find_element",
@@ -26,6 +26,7 @@ const TOOLS: [&str; 16] = [
     "open_app",
     "web_search",
     "wait_for_change",
+    "clarify",
     "task_status",
     "use_skill",
     "list_tools",

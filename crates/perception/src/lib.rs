@@ -1,4 +1,6 @@
 //! Text first. Pixel observations contain only explicitly selected windows.
+mod region;
+pub use region::observe_region;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -6,7 +8,7 @@ mod macos;
 #[cfg(windows)]
 mod win;
 #[cfg(target_os = "linux")]
-pub use linux::{front_frame, front_window, frontmost, observe, permissions};
+pub use linux::{front_frame, front_window, frontmost, observe, permissions, prepare};
 #[cfg(target_os = "macos")]
 pub use macos::{
     Desktop, ax_attr, ax_bounds, ax_label, ax_secure, ax_text, ax_window, background, front_frame,
@@ -14,14 +16,13 @@ pub use macos::{
 };
 #[cfg(windows)]
 pub use win::{
-    Automation, front_frame, front_window, frontmost, observe, permissions, uia_label, uia_role,
-    uia_safe,
+    Automation, front_frame, front_window, frontmost, observe, permissions, prepare, uia_label,
+    uia_role, uia_safe,
 };
 
-/// Minimizing Skyhand already activates the next window on these systems.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn prepare(_: bool) -> Result<bool> {
-    Ok(true)
+    anyhow::bail!("Unsupported desktop platform")
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -198,6 +199,7 @@ pub fn mark_png(
         .elements
         .iter()
         .filter(|e| !e.secure && !matches!(e.role.as_str(), "AXWindow" | "AXGroup"))
+        .filter(|e| obs.region.is_none_or(|region| region.contains(e)))
     {
         let (cx, cy) = el.center();
         if cx < 0 || cy < 0 || cx as u32 >= obs.width || cy as u32 >= obs.height {
@@ -247,6 +249,11 @@ pub fn mark_png(
                 }
             }
         }
+    }
+    // Clip both pixels and number badges before anything is encoded.
+    if let Some(region) = obs.region {
+        region.verify(obs)?;
+        region::mask(&region, rgba, width, height)?;
     }
     let mut png = Vec::new();
     let mut enc = png::Encoder::new(&mut png, width as u32, height as u32);

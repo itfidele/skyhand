@@ -199,7 +199,33 @@ impl Display {
         anyhow::bail!("Another window covers this control")
     }
 
-    pub fn active(&self) -> Result<WindowInfo> {
+    pub(super) fn behind(&self) -> Result<(Window, u32)> {
+        let kind = self.atom(b"_NET_WM_WINDOW_TYPE")?;
+        let normal = self.atom(b"_NET_WM_WINDOW_TYPE_NORMAL")?;
+        let dialog = self.atom(b"_NET_WM_WINDOW_TYPE_DIALOG")?;
+        for xid in self.windows()?.into_iter().rev() {
+            if self.conn.get_window_attributes(xid)?.reply()?.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let property = self
+                .conn
+                .get_property(false, xid, kind, AtomEnum::ATOM, 0, 1)?
+                .reply()?;
+            if let Some(value) = property.value32().and_then(|mut values| values.next())
+                && value != normal
+                && value != dialog
+            {
+                continue;
+            }
+            let (pid, app) = self.process(xid)?;
+            if pid != std::process::id() && !app.to_lowercase().starts_with("skyhand") {
+                return Ok((xid, pid));
+            }
+        }
+        anyhow::bail!("Open the target window first")
+    }
+
+    pub(super) fn focused_client(&self) -> Result<Window> {
         let conn = &self.conn;
         let screen = &conn.setup().roots[self.screen];
         let property = conn
@@ -231,7 +257,13 @@ impl Display {
             focus == xid,
             "Focus changed or another window has keyboard input"
         );
+        Ok(xid)
+    }
 
+    pub fn active(&self) -> Result<WindowInfo> {
+        let conn = &self.conn;
+        let screen = &conn.setup().roots[self.screen];
+        let xid = self.focused_client()?;
         let (pid, app) = self.process(xid)?;
         ensure!(
             pid != std::process::id() && !app.to_lowercase().starts_with("skyhand"),

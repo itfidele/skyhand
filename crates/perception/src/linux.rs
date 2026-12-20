@@ -72,6 +72,29 @@ pub fn front_window() -> Result<u64> {
     Ok(crate::window_key(window.pid, window.xid))
 }
 
+pub fn prepare(switch: bool) -> Result<bool> {
+    let display = Display::new()?;
+    let current = display.focused_client()?;
+    if display.process(current)?.0 != std::process::id() {
+        return display.active().map(|_| true);
+    }
+    ensure!(switch, "Return to the target window");
+    let (xid, pid) = display.behind()?;
+    ensure!(display.focused_client()? == current, "Focus changed");
+    display.focus(xid)?;
+    for _ in 0..40 {
+        if let Ok(client) = display.focused_client()
+            && client != current
+        {
+            let active = display.active()?;
+            ensure!((active.xid, active.pid) == (xid, pid), "Focus changed");
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    anyhow::bail!("Return to the target window")
+}
+
 pub fn front_frame() -> Result<(u64, Option<WindowFrame>)> {
     let display = Display::new()?;
     let window = display.active()?;
@@ -232,7 +255,7 @@ struct Snapshot {
 
 impl Snapshot {
     async fn refresh(expected: &Observation) -> Result<Self> {
-        let snapshot = Self::read(&Policy::default(), false).await?;
+        let snapshot = Self::read(&Policy::default(), false, None).await?;
         ensure!(
             same_tree(&snapshot.obs, expected),
             "Target changed. Refresh the observation."
@@ -240,7 +263,11 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    async fn read(policy: &Policy, pixels: bool) -> Result<Self> {
+    async fn read(
+        policy: &Policy,
+        pixels: bool,
+        region: Option<skyhand_core::Region>,
+    ) -> Result<Self> {
         let display = Display::new()?;
         let window = display.active()?;
         ensure!(
@@ -249,6 +276,7 @@ impl Snapshot {
         );
         let mut obs = Observation {
             window: crate::window_key(window.pid, window.xid),
+            region,
             frame: Some(display.frame(&window)),
             app: window.app.clone(),
             title: window.title.clone(),
@@ -299,6 +327,9 @@ impl Snapshot {
             "No visible AT-SPI controls in the active window"
         );
         ensure!(window == display.active()?, "Foreground window changed");
+        if let Some(r) = region {
+            r.verify(&obs)?;
+        }
         let mut rgba = if pixels {
             crate::allow_capture(&obs)?;
             display.capture(&window)?
@@ -337,7 +368,15 @@ fn same_tree(current: &Observation, expected: &Observation) -> bool {
 }
 
 pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
-    let obs = run(Snapshot::read(policy, pixels))?.obs;
+    observe_selected(pixels, policy, None)
+}
+
+pub(super) fn observe_selected(
+    pixels: bool,
+    policy: &Policy,
+    region: Option<skyhand_core::Region>,
+) -> Result<Observation> {
+    let obs = run(Snapshot::read(policy, pixels, region))?.obs;
     if pixels {
         // Finish the first AT-SPI runtime before starting a fresh inspection.
         crate::recheck_capture(&obs, policy)?;

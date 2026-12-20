@@ -44,7 +44,7 @@ impl Grant {
         );
         ensure!(
             !p.live_screen || p.consent.iter().any(|s| s == "gemini"),
-            "Allow Gemini to see the screen in Brains first"
+            "Allow Gemini to see the screen in Connections first"
         );
         ensure!(
             p.spend.is_finite() && p.spend >= 0.01,
@@ -253,8 +253,8 @@ impl Worker {
                 "Live access changed"
             );
         }
-        let key =
-            api_key("gemini").map_err(|_| anyhow::anyhow!("Save a Gemini API key in Brains"))?;
+        let key = api_key("gemini")
+            .map_err(|_| anyhow::anyhow!("Save a Gemini API key in Connections"))?;
         ensure!(
             !key.is_empty()
                 && key

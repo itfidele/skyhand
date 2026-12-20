@@ -5,8 +5,8 @@ use objc2::{
     rc::{Retained, autoreleasepool},
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent, NSPanel,
-    NSScreen, NSWindowCollectionBehavior as Behavior, NSWindowSharingType, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSPanel, NSScreen,
+    NSWindowCollectionBehavior as Behavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_graphics::CGMutablePath;
 use objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
@@ -71,57 +71,79 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
             "target outside primary display"
         );
 
-        let lime = NSColor::colorWithSRGBRed_green_blue_alpha(0.78, 1., 0.27, 1.).CGColor();
-        let navy = NSColor::colorWithSRGBRed_green_blue_alpha(0.025, 0.064, 0.145, 0.98).CGColor();
-
+        let color = |rgb: [u8; 3]| {
+            let [r, g, b] = rgb.map(|v| f64::from(v) / 255.);
+            NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.).CGColor()
+        };
+        let mint = color(super::MINT);
+        let navy = color(super::INK);
+        let white = NSColor::whiteColor().CGColor();
         let pulse = CALayer::new();
         pulse.setFrame(frame(x - 11., y - 11., 22., 22.));
-        pulse.setBorderColor(Some(&lime));
-        pulse.setBorderWidth(3.);
+        pulse.setBorderColor(Some(&mint));
+        pulse.setBorderWidth(2.5);
         pulse.setCornerRadius(11.);
         pulse.setOpacity(0.);
         root.addSublayer(&pulse);
 
-        let tip = CAShapeLayer::new();
-        let path = CGMutablePath::new();
-        // SAFETY: null is Core Graphics' identity transform. The path is owned here.
-        unsafe {
-            CGMutablePath::move_to_point(Some(&path), std::ptr::null(), 0., 0.);
-            for (dx, dy) in [
-                (4., -23.),
-                (9., -17.),
-                (14., -26.),
-                (19., -23.),
-                (14., -14.),
-                (22., -13.),
-            ] {
-                CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), dx, dy);
+        let tip = CALayer::new();
+        let polygon = |points: &[(i32, i32)], sparkle: bool| {
+            let shape = CAShapeLayer::new();
+            let path = CGMutablePath::new();
+            for (index, &(dx, dy)) in points.iter().enumerate() {
+                let (dx, dy) = (f64::from(dx), -f64::from(dy));
+                // SAFETY: null is the identity transform and the path is owned here.
+                unsafe {
+                    if index == 0 {
+                        CGMutablePath::move_to_point(Some(&path), std::ptr::null(), dx, dy);
+                    } else {
+                        CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), dx, dy);
+                    }
+                }
             }
+            CGMutablePath::close_subpath(Some(&path));
+            shape.setPath(Some(&path));
+            shape.setFillColor(Some(if sparkle { &mint } else { &navy }));
+            shape.setStrokeColor(Some(if sparkle { &navy } else { &white }));
+            shape.setLineWidth(if sparkle { 1. } else { 2. });
+            tip.addSublayer(&shape);
+        };
+        polygon(&super::ARROW, false);
+        for (x, y, r) in super::STARS {
+            polygon(&super::star(x, y, r), true);
         }
-        CGMutablePath::close_subpath(Some(&path));
-        tip.setPath(Some(&path));
-        tip.setFillColor(Some(&lime));
-        tip.setStrokeColor(Some(&navy));
-        tip.setLineWidth(1.6);
-        tip.setPosition(NSEvent::mouseLocation());
+        let (sx, sy) = mark.origin(w as i32, h as i32);
+        tip.setPosition(NSPoint::new(f64::from(sx), h - f64::from(sy)));
         root.addSublayer(&tip);
 
         let label = CALayer::new();
-        let width = (mark.caption.chars().count() as f64 * 8. + 32.).clamp(60., (w - 16.).max(60.));
+        let (width, height, size) = if mark.click {
+            (76., 26., 12.)
+        } else {
+            (
+                (mark.caption.chars().count() as f64 * 8. + 32.).clamp(60., (w - 16.).max(60.)),
+                34.,
+                14.,
+            )
+        };
         let left = (x - width / 2.).clamp(8., (w - width - 8.).max(8.));
         label.setFrame(frame(
             left,
             if y + 73. > h { y - 80. } else { y + 30. },
             width,
-            34.,
+            height,
         ));
-        label.setCornerRadius(17.);
+        label.setCornerRadius(height / 2.);
         label.setBackgroundColor(Some(&navy));
         label.setOpacity(0.);
+        if mark.click {
+            label.setBorderWidth(1.);
+            label.setBorderColor(Some(&mint));
+        }
         let text = CATextLayer::new();
-        text.setFrame(frame(12., 6., width - 24., 20.));
+        text.setFrame(frame(8., (height - size - 6.) / 2., width - 16., size + 6.));
         text.setContentsScale(display.backingScaleFactor());
-        text.setFontSize(14.);
+        text.setFontSize(size);
         text.setForegroundColor(Some(&NSColor::whiteColor().CGColor()));
         text.setAlignmentMode(&NSString::from_str("center"));
         text.setTruncationMode(&NSString::from_str("end"));
@@ -129,28 +151,33 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         unsafe { text.setString(Some(&NSString::from_str(&mark.caption))) };
         label.addSublayer(&text);
         root.addSublayer(&label);
+        mark.verify_position()?;
         panel.orderFrontRegardless();
         CATransaction::flush();
 
         animate(mark.duration(), || tip.setPosition(NSPoint::new(x, y)));
         animate(0.09, || {
             pulse.setOpacity(1.);
-            label.setOpacity(1.);
+            if !mark.caption.is_empty() {
+                label.setOpacity(1.);
+            }
         });
         arrived()?;
-        for _ in 0..3 {
-            animate(0.48, || {
+        let cycles = if mark.click { 1 } else { 3 };
+        let period = mark.dwell() / f64::from(cycles);
+        for _ in 0..cycles {
+            animate(period * 0.6, || {
                 pulse.setFrame(frame(x - 25., y - 25., 50., 50.));
                 pulse.setCornerRadius(25.);
                 pulse.setOpacity(0.18);
             });
-            animate(0.32, || {
+            animate(period * 0.4, || {
                 pulse.setFrame(frame(x - 11., y - 11., 22., 22.));
                 pulse.setCornerRadius(11.);
                 pulse.setOpacity(1.);
             });
         }
-        animate(0.2, || {
+        animate(super::FADE, || {
             tip.setOpacity(0.);
             pulse.setOpacity(0.);
             label.setOpacity(0.);

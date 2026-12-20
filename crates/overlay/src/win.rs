@@ -29,6 +29,8 @@ struct Surface {
     lime: HBRUSH,
     navy: HBRUSH,
     edge: HPEN,
+    fine: HPEN,
+    click: bool,
     ring: HPEN,
     font: HFONT,
     size: SIZE,
@@ -49,6 +51,7 @@ impl Drop for Surface {
                 self.lime,
                 self.navy,
                 self.edge,
+                self.fine,
                 self.ring,
                 self.font,
             ] {
@@ -64,7 +67,7 @@ impl Drop for Surface {
 }
 
 impl Surface {
-    fn new(large: bool) -> Result<Self> {
+    fn new(large: bool, click: bool) -> Result<Self> {
         // SAFETY: this dedicated thread has no prior windows. STATIC is a
         // system class. The hidden top-level popup has no owner or input.
         unsafe {
@@ -109,19 +112,28 @@ impl Surface {
                 ReleaseDC(null_mut(), screen);
                 (dc, bitmap)
             };
+            let color = |[r, g, b]: [u8; 3]| u32::from_le_bytes([r, g, b, 0]);
+            let ink = if large { NAVY } else { color(super::INK) };
+            let accent = if large { LIME } else { color(super::MINT) };
             let surface = Self {
+                click,
                 window,
                 dc,
                 bitmap,
                 size,
                 scale,
                 clear: CreateSolidBrush(CLEAR),
-                lime: CreateSolidBrush(LIME),
-                navy: CreateSolidBrush(NAVY),
-                edge: CreatePen(PS_SOLID, px(if large { 6 } else { 2 }), NAVY),
-                ring: CreatePen(PS_SOLID, px(3), LIME),
+                lime: CreateSolidBrush(accent),
+                navy: CreateSolidBrush(ink),
+                edge: CreatePen(
+                    PS_SOLID,
+                    px(if large { 6 } else { 2 }),
+                    if large { NAVY } else { 0xffffff },
+                ),
+                fine: CreatePen(PS_SOLID, px(1), ink),
+                ring: CreatePen(PS_SOLID, px(3), accent),
                 font: CreateFontW(
-                    -px(15),
+                    -px(if click { 13 } else { 15 }),
                     0,
                     0,
                     0,
@@ -145,6 +157,7 @@ impl Surface {
                     surface.lime,
                     surface.navy,
                     surface.edge,
+                    surface.fine,
                     surface.ring,
                     surface.font
                 ]
@@ -196,7 +209,8 @@ impl Surface {
                 SelectObject(dc, self.ring);
                 SelectObject(dc, GetStockObject(NULL_BRUSH));
                 Ellipse(dc, x - r, y - r, x + r, y + r);
-                let cw = (px(38) + px(8) * caption.len() as i32)
+                let ch = px(if self.click { 27 } else { 36 });
+                let cw = (px(if self.click { 24 } else { 38 }) + px(8) * caption.len() as i32)
                     .min(self.size.cx - px(20))
                     .min(width - px(10));
                 let l = (target.x - cw / 2).clamp(0, width - cw) - left;
@@ -204,16 +218,16 @@ impl Surface {
                 let b = if target.y < px(86) {
                     y + px(40)
                 } else {
-                    y - px(78)
+                    y - px(40) - ch
                 };
                 SelectObject(dc, self.edge);
                 SelectObject(dc, self.navy);
-                RoundRect(dc, l, b, l + cw, b + px(36), px(34), px(34));
+                RoundRect(dc, l, b, l + cw, b + ch, ch, ch);
                 let mut rect = RECT {
                     left: l + px(11),
                     top: b,
                     right: l + cw - px(11),
-                    bottom: b + px(36),
+                    bottom: b + ch,
                 };
                 DrawTextW(
                     dc,
@@ -223,25 +237,26 @@ impl Surface {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
-            SelectObject(dc, self.edge);
-            SelectObject(dc, self.lime);
-            let arrow = [
-                (0, 0),
-                (4, 23),
-                (9, 17),
-                (14, 26),
-                (19, 23),
-                (14, 14),
-                (22, 13),
-            ]
-            .map(|(dx, dy)| POINT {
+            let point = |(dx, dy)| POINT {
                 x: x + px(dx),
                 y: y + px(dy),
-            });
+            };
+            SelectObject(dc, self.edge);
+            SelectObject(dc, self.navy);
+            let arrow = super::ARROW.map(point);
             ensure!(
                 Polygon(dc, arrow.as_ptr(), arrow.len() as i32) != 0,
-                "Cannot draw ghost"
+                "Cannot draw pointer"
             );
+            SelectObject(dc, self.fine);
+            SelectObject(dc, self.lime);
+            for (dx, dy, r) in super::STARS {
+                let star = super::star(dx, dy, r).map(point);
+                ensure!(
+                    Polygon(dc, star.as_ptr(), star.len() as i32) != 0,
+                    "Cannot draw sparkle"
+                );
+            }
             let dst = POINT { x: left, y: top };
             ensure!(
                 UpdateLayeredWindow(
@@ -263,14 +278,10 @@ impl Surface {
 }
 
 pub(crate) fn present(mark: Mark) -> Result<()> {
-    let surface = Surface::new(false)?;
-    let mut cursor = POINT::default();
+    let surface = Surface::new(false, mark.click)?;
     // SAFETY: metrics are queried in the same pixel coordinate system as the
-    // window. GetCursorPos writes into the provided stack slot.
-    let (width, height) = unsafe {
-        ensure!(GetCursorPos(&mut cursor) != 0, "Cannot locate the cursor");
-        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
-    };
+    // window. No OS cursor is requested.
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     ensure!(
         width >= 320
             && height >= 240
@@ -280,6 +291,8 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
     );
     let mut caption: Vec<u16> = mark.caption.encode_utf16().collect();
     caption.truncate(220);
+    let origin = mark.origin(width, height);
+    mark.verify_position()?;
     let start = Instant::now();
     let mut visible = false;
     let mut acknowledged = false;
@@ -294,13 +307,34 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
             }
         }
         let elapsed = start.elapsed().as_secs_f64();
+        let fade = (elapsed - mark.duration() - mark.dwell()) / super::FADE;
+        if acknowledged && fade > 0. {
+            if fade >= 1. {
+                return Ok(());
+            }
+            // SAFETY: setting alpha on our layered popup is the last step.
+            // Never call UpdateLayeredWindow again after setting attributes.
+            unsafe {
+                ensure!(
+                    SetLayeredWindowAttributes(
+                        surface.window,
+                        CLEAR,
+                        ((1. - fade) * 255.) as u8,
+                        LWA_ALPHA | LWA_COLORKEY
+                    ) != 0,
+                    "Cannot fade pointer"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(12));
+            continue;
+        }
         let t = (elapsed / mark.duration()).min(1.);
         let ease = t * t * (3. - 2. * t);
         let interpolate =
             |a: i32, b: i32| (a as f64 * (1. - ease) + b as f64 * ease).round() as i32;
         let point = POINT {
-            x: interpolate(cursor.x, mark.x),
-            y: interpolate(cursor.y, mark.y),
+            x: interpolate(origin.0, mark.x),
+            y: interpolate(origin.1, mark.y),
         };
         surface.paint(
             point,
@@ -319,15 +353,12 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
             arrived()?;
             acknowledged = true;
         }
-        if elapsed > mark.duration() + 2.6 {
-            return Ok(());
-        }
         std::thread::sleep(Duration::from_millis(12));
     }
 }
 
 pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
-    let surface = Surface::new(true)?;
+    let surface = Surface::new(true, false)?;
     let scene = drawing.layout(surface.size.cx, surface.size.cy, surface.scale)?;
     let dest = POINT::default();
     let dc = surface.dc;

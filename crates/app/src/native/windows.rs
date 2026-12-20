@@ -244,7 +244,7 @@ pub fn approve_notification(id: i64, updated: i64, detail: &str) -> Result<()> {
     info.uFlags = NIF_INFO;
     info.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
     info.szInfoTitle = wide(&format!("{PRODUCT} · Approval required"));
-    info.szInfo = wide(&format!("Review task {id} in your inbox. {detail}"));
+    info.szInfo = wide(&format!("Review request {id} in Activity. {detail}"));
     // SAFETY: the shell copies this worker's data. The handle is only an ID.
     ensure!(
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &info) } != 0,

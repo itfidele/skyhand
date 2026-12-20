@@ -185,6 +185,9 @@ impl Store {
             !t.goal.trim().is_empty() && t.goal.len() <= 8192,
             "Enter a task"
         );
+        if let Some(region) = &t.region {
+            region.validate()?;
+        }
         self.conn.execute(
             "INSERT INTO tasks(data,state,updated) VALUES(?,'queued',CAST(unixepoch('subsec')*1000 AS INTEGER))",
             [serde_json::to_string(t)?],
@@ -216,7 +219,7 @@ impl Store {
         })
     }
     pub fn list(&self) -> Result<Vec<Record>> {
-        let mut stmt=self.conn.prepare("SELECT id FROM tasks ORDER BY state IN ('approval','running','paused','queued','approved','restart') DESC,id DESC LIMIT 100")?;
+        let mut stmt=self.conn.prepare("SELECT id FROM tasks ORDER BY state IN ('question','approval','running','paused','queued','approved','restart') DESC,id DESC LIMIT 100")?;
         stmt.query_map([], |r| r.get(0))?
             .map(|id| self.get(id?))
             .collect()

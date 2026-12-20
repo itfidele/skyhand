@@ -86,6 +86,7 @@ pub struct Field {
     focus: FocusHandle,
     text: String,
     placeholder: String,
+    size: f32,
     secret: bool,
     // Internal indices are byte offsets. Native text services use UTF-16.
     anchor: usize,
@@ -124,11 +125,17 @@ fn single_line(text: &str) -> String {
 }
 
 impl Field {
+    pub fn prompt(cx: &mut Context<Self>) -> Self {
+        let mut field = Self::new("What would you like me to do?", false, cx);
+        field.size = 16.;
+        field
+    }
     pub fn new(placeholder: &str, secret: bool, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             text: String::new(),
             placeholder: placeholder.into(),
+            size: M.text,
             secret,
             anchor: 0,
             caret: 0,
@@ -467,7 +474,7 @@ impl Field {
         };
         let line = w
             .text_system()
-            .shape_line(text.into(), px(M.text), &[run], None);
+            .shape_line(text.into(), px(self.size), &[run], None);
         let caret = line.x_for_index(self.shown_index(self.caret));
         let width = (b.size.width - px(2.)).max(px(0.));
         self.scroll = self

@@ -75,6 +75,11 @@ pub fn definitions() -> Value {
             vec![],
         ),
         (
+            "clarify",
+            "Pause and ask one short question about a missing detail. Never request secrets or approval.",
+            vec![("question", "string")],
+        ),
+        (
             "run_task",
             "Run a new task in the current mode.",
             vec![("task", "string")],
@@ -264,9 +269,19 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            17
+            18
         );
         req["method"] = json!("tools/call");
+        req["params"] = json!({"name":"clarify","arguments":{"question":"Which report?"}});
+        assert_eq!(
+            rpc(&mut Stub, req.clone()).unwrap()["result"]["content"][0]["text"],
+            "ok"
+        );
+        req["params"]["arguments"]["approve"] = json!(true);
+        assert_eq!(
+            rpc(&mut Stub, req.clone()).unwrap()["error"]["code"],
+            -32602
+        );
         req["params"] = json!({"name":"click","arguments":{"id":1,"approved":true}});
         assert_eq!(
             rpc(&mut Stub, req.clone()).unwrap()["error"]["code"],

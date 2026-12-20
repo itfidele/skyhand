@@ -24,15 +24,7 @@ const WHITE: Rgb = [0xff; 3];
 const WIDTH: i32 = 520;
 const HEIGHT: i32 = 194;
 const PILL: i32 = 36;
-const ARROW: [(f64, f64); 7] = [
-    (0., 0.),
-    (4., 23.),
-    (9., 17.),
-    (14., 26.),
-    (19., 23.),
-    (14., 14.),
-    (22., 13.),
-];
+const ARROW: [(i32, i32); 7] = super::ARROW;
 
 fn blend(under: Rgb, over: Rgb, alpha: u8) -> Rgb {
     let a = u16::from(alpha);
@@ -47,6 +39,7 @@ fn arrow(x: f64, y: f64) -> f64 {
     let mut nearest = f64::MAX;
     for (i, &(ax, ay)) in ARROW.iter().enumerate() {
         let (bx, by) = ARROW[(i + 1) % ARROW.len()];
+        let (ax, ay, bx, by) = (f64::from(ax), f64::from(ay), f64::from(bx), f64::from(by));
         if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax {
             inside = !inside;
         }
@@ -65,7 +58,7 @@ struct Caption {
 }
 
 impl Caption {
-    fn render(text: &str, scale: f64, limit: i32) -> Self {
+    fn render(text: &str, scale: f64, limit: i32, click: bool) -> Self {
         let mut caption = Self {
             width: 0,
             height: 0,
@@ -76,7 +69,7 @@ impl Caption {
         if text.is_empty() || fonts.db().faces().next().is_none() || limit < 1 {
             return caption;
         }
-        let size = (15. * scale) as f32;
+        let size = (if click { 13. } else { 15. } * scale) as f32;
         let mut buffer = Buffer::new(&mut fonts, Metrics::new(size, size * 1.3));
         buffer.set_wrap(Wrap::None);
         buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
@@ -123,9 +116,25 @@ struct Frame {
     /// BGRX rows, and a mask with one bit per pixel and 32-bit aligned rows.
     pixels: Vec<u8>,
     mask: Vec<u8>,
+    opacity: f64,
 }
 
 impl Frame {
+    /// A plain X11 server has a one-bit window shape and cannot blend alpha.
+    /// Dissolve that shape in ordered steps when there is no compositor.
+    fn dissolve(&mut self, opacity: f64) {
+        let row = (self.size.0 as usize).div_ceil(32) * 4;
+        let threshold = (opacity * 16.).round() as u8;
+        let order = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+        for (index, byte) in self.mask.iter_mut().enumerate() {
+            let pattern = order[index / row % 4];
+            for bit in 0..8 {
+                if pattern[bit % 4] >= threshold {
+                    *byte &= !(1 << bit);
+                }
+            }
+        }
+    }
     fn tutorial(scene: super::drawing::Scene, scale: f64, width: i32, height: i32) -> Result<Self> {
         let px = |v: i32| (f64::from(v) * scale).round() as i32;
         let [l, t, w, h] = scene.label;
@@ -147,6 +156,7 @@ impl Frame {
             size: (width, height),
             pixels: vec![0; (width * height * 4) as usize],
             mask: vec![0; row * height as usize],
+            opacity: 1.,
         };
         let mut paint = |x: i32, y: i32, [r, g, b]: Rgb| {
             let (x, y) = (x - left, y - top);
@@ -176,7 +186,7 @@ impl Frame {
         let lines: Vec<_> = scene
             .lines
             .iter()
-            .map(|s| Caption::render(s, scale, w - px(16)))
+            .map(|s| Caption::render(s, scale, w - px(16), false))
             .collect();
         let radius = px(12);
         for y in 0..h {
@@ -202,6 +212,7 @@ impl Frame {
         scale: f64,
         caption: &Caption,
         pulse: Option<f64>,
+        click: bool,
     ) -> Self {
         let px = |v: i32| (f64::from(v) * scale).round() as i32;
         let (w, h) = (px(WIDTH), px(HEIGHT));
@@ -212,18 +223,19 @@ impl Frame {
             centered
         };
         let (cx, cy) = (target.0 - left, h / 2);
+        let pill_height = px(if click { 27 } else { PILL });
         let pill = pulse.filter(|_| caption.width > 0).map(|_| {
             let width = (caption.width + px(28)).min(w);
             let x = (cx - width / 2).clamp(0, w - width);
             let y = if target.1 < px(86) {
                 cy + px(40)
             } else {
-                cy - px(78)
+                cy - px(40) - pill_height
             };
             (x, y, width)
         });
         let radius = pulse.map(|t| (18. + 7. * (t * 7.5).sin()) * scale);
-        let half = f64::from(px(PILL)) / 2.;
+        let half = f64::from(pill_height) / 2.;
         let row = (w as usize).div_ceil(32) * 4;
         let mut pixels = vec![0; (w * h * 4) as usize];
         let mut mask = vec![0; row * h as usize];
@@ -232,7 +244,7 @@ impl Frame {
                 let mut color = None;
                 let (dx, dy) = (f64::from(x - cx), f64::from(y - cy));
                 if radius.is_some_and(|r| (dx.hypot(dy) - r).abs() <= 1.5 * scale) {
-                    color = Some(LIME);
+                    color = Some(super::MINT);
                 }
                 if let Some((left, top, width)) = pill {
                     // Distance to the segment between the two rounded ends.
@@ -241,14 +253,26 @@ impl Frame {
                     if (fx - fx.clamp(half, end)).hypot(fy - half) <= half {
                         let text = caption.at(
                             x - left - (width - caption.width) / 2,
-                            y - top - (px(PILL) - caption.height) / 2,
+                            y - top - (pill_height - caption.height) / 2,
                         );
-                        color = Some(blend(NAVY, WHITE, text));
+                        color = Some(blend(super::INK, WHITE, text));
                     }
                 }
-                let edge = arrow(dx / scale, dy / scale);
-                if edge <= 1. {
-                    color = Some(if edge > -1. { NAVY } else { LIME });
+                let (u, v) = (dx / scale, dy / scale);
+                if (-1.0..=25.).contains(&u) && (-1.0..=29.).contains(&v) {
+                    let edge = arrow(u, v);
+                    if edge <= 1. {
+                        color = Some(if edge > -1. { WHITE } else { super::INK });
+                    }
+                }
+                if (15.0..=37.).contains(&u) && (-10.0..=11.).contains(&v) {
+                    for (sx, sy, r) in super::STARS {
+                        let (dx, dy) = ((u - f64::from(sx)).abs(), (v - f64::from(sy)).abs());
+                        let edge = dx.max(dy) + 2. * dx.min(dy) - f64::from(r);
+                        if edge <= 1.5 {
+                            color = Some(if edge > 0. { super::INK } else { super::MINT });
+                        }
+                    }
                 }
                 if let Some([r, g, b]) = color {
                     let i = ((y * w + x) * 4) as usize;
@@ -262,6 +286,7 @@ impl Frame {
             size: (w, h),
             pixels,
             mask,
+            opacity: 1.,
         }
     }
 }
@@ -292,16 +317,21 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
     );
     let scale = scale(&conn);
     let limit = (((WIDTH - 60) as f64) * scale) as i32;
-    let caption = Caption::render(&mark.caption, scale, limit.min(width - 60));
+    let caption = Caption::render(&mark.caption, scale, limit.min(width - 60), mark.click);
 
     let blank = Caption {
         width: 0,
         height: 0,
         alpha: Vec::new(),
     };
-    let start = conn.query_pointer(screen.root)?.reply()?;
-    let start = (i32::from(start.root_x), i32::from(start.root_y));
-    let first = Frame::draw(start, width, scale, &blank, None);
+    let start = mark.origin(width, height);
+    let first = Frame::draw(start, width, scale, &blank, None, mark.click);
+    let wm = conn
+        .intern_atom(false, format!("_NET_WM_CM_S{index}").as_bytes())?
+        .reply()?
+        .atom;
+    let compositor = conn.get_selection_owner(wm)?.reply()?.owner != 0;
+    mark.verify_position()?;
     display(&conn, screen, &first, |show| {
         let began = Instant::now();
         let mut acknowledged = false;
@@ -313,13 +343,22 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
                 |a: i32, b: i32| (f64::from(a) * (1. - ease) + f64::from(b) * ease).round() as i32;
             let point = (between(start.0, mark.x), between(start.1, mark.y));
             let pulse = (t >= 1.).then_some(elapsed - mark.duration());
-            show(&Frame::draw(point, width, scale, &caption, pulse))?;
+            let mut frame = Frame::draw(point, width, scale, &caption, pulse, mark.click);
+            let fade = (elapsed - mark.duration() - mark.dwell()) / super::FADE;
+            if acknowledged && fade >= 1. {
+                return Ok(());
+            }
+            if fade > 0. && acknowledged {
+                if compositor {
+                    frame.opacity = 1. - fade;
+                } else {
+                    frame.dissolve(1. - fade);
+                }
+            }
+            show(&frame)?;
             if t >= 1. && !acknowledged {
                 arrived()?;
                 acknowledged = true;
-            }
-            if elapsed > mark.duration() + 2.6 {
-                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(12));
         }
@@ -409,7 +448,20 @@ fn display(
     )?
     .check()?;
 
+    let opacity = conn
+        .intern_atom(false, b"_NET_WM_WINDOW_OPACITY")?
+        .reply()?
+        .atom;
     let show = |frame: &Frame| -> Result<()> {
+        if frame.opacity < 1. {
+            conn.change_property32(
+                PropMode::REPLACE,
+                window,
+                opacity,
+                AtomEnum::CARDINAL,
+                &[(frame.opacity * f64::from(u32::MAX)) as u32],
+            )?;
+        }
         // A request holds 256 KiB without BIG-REQUESTS. Send a few rows at a time.
         let stride = frame.size.0 as usize * 4;
         let rows = (200 * 1024 / stride).max(1);
@@ -476,6 +528,33 @@ mod tests {
         assert!(arrow(6., 8.) < -1.);
         assert!(arrow(-5., -5.) > 5.);
     }
+    #[test]
+    fn independent_pointer_has_white_edges_mint_stars_and_a_fallback_fade() {
+        let blank = Caption {
+            width: 0,
+            height: 0,
+            alpha: Vec::new(),
+        };
+        let mut frame = Frame::draw((480, 350), 1024, 1., &blank, None, true);
+        let color = |x: i32, y: i32| {
+            let index =
+                ((350 - frame.origin.1 + y) * frame.size.0 + 480 - frame.origin.0 + x) as usize * 4;
+            [
+                frame.pixels[index + 2],
+                frame.pixels[index + 1],
+                frame.pixels[index],
+            ]
+        };
+        assert_eq!(color(0, 0), WHITE);
+        assert_eq!(color(6, 8), super::super::INK);
+        assert_eq!(color(23, -2), super::super::MINT);
+        let coverage = |f: &Frame| f.mask.iter().map(|b| b.count_ones()).sum::<u32>();
+        let full = coverage(&frame);
+        frame.dissolve(0.5);
+        assert!((1..full).contains(&coverage(&frame)));
+        frame.dissolve(0.);
+        assert_eq!(coverage(&frame), 0);
+    }
 
     #[test]
     fn caption_stays_on_screen_and_only_marks_are_opaque() {
@@ -485,7 +564,7 @@ mod tests {
             alpha: vec![255; 4000],
         };
         for x in [0, 640, 1279] {
-            let frame = Frame::draw((x, 400), 1280, 1., &caption, Some(0.));
+            let frame = Frame::draw((x, 400), 1280, 1., &caption, Some(0.), false);
             assert!(frame.origin.0 >= 0 && frame.origin.0 + frame.size.0 <= 1280);
             let opaque: u32 = frame.mask.iter().map(|b| b.count_ones()).sum();
             assert!((8_000..12_000).contains(&opaque), "{opaque}");

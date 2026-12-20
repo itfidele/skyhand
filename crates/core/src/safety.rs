@@ -198,6 +198,7 @@ impl Policy {
             action,
             Action::Point { .. }
                 | Action::Annotate { .. }
+                | Action::Clarify { .. }
                 | Action::Done { .. }
                 | Action::Screenshot {}
                 | Action::WaitForChange {}

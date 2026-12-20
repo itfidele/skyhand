@@ -131,6 +131,7 @@ pub fn control(command: Command) -> Result<()> {
 struct Tour {
     window: u64,
     frame: Option<WindowFrame>,
+    region: Option<skyhand_core::Region>,
     app: String,
     title: String,
     partial: bool,
@@ -166,6 +167,7 @@ impl Tour {
         let tour = Self {
             window: obs.window,
             frame: obs.frame,
+            region: obs.region,
             app: obs.app.clone(),
             title: obs.title.clone(),
             partial: obs.partial,
@@ -219,6 +221,10 @@ impl Tour {
     fn target<'a>(&self, obs: &'a Observation, index: usize) -> Option<&'a Element> {
         let (el, _) = self.steps.get(index)?;
         if obs.window != self.window
+            || obs.region != self.region
+            || self
+                .region
+                .is_some_and(|r| obs.frame != Some(r.frame) || !r.contains(el))
             || obs.secure
             || obs.app != self.app
             || obs.title != self.title
@@ -285,16 +291,17 @@ impl Tour {
                     break;
                 }
                 last_frame = position.and_then(|(_, frame)| frame);
-                let target =
-                    skyhand_perception::observe(false, &policy)
-                        .ok()
-                        .and_then(|mut obs| {
-                            if obs.frame != last_frame {
-                                return None;
-                            }
-                            obs.sanitize();
-                            self.target(&obs, current.index).cloned()
-                        });
+                let read = match self.region {
+                    Some(region) => skyhand_perception::observe_region(false, &policy, &region),
+                    None => skyhand_perception::observe(false, &policy),
+                };
+                let target = read.ok().and_then(|mut obs| {
+                    if obs.frame != last_frame {
+                        return None;
+                    }
+                    obs.sanitize();
+                    self.target(&obs, current.index).cloned()
+                });
                 checked = Some(Instant::now());
                 if target.is_none() || !focused() {
                     pipe = None;
@@ -654,6 +661,22 @@ mod tests {
         assert!(tour.target(&obs, 0).is_some());
         move_by(&mut obs, 40, 50);
         assert!(tour.target(&obs, 0).is_none());
+    }
+
+    #[test]
+    fn selected_frame_guides_cannot_move_outside_the_original_scope() {
+        let (mut obs, step) = fixture();
+        let window = skyhand_core::Region::window(&obs).unwrap();
+        obs.region = Some(window.select(45, 120, 55, 35).unwrap());
+        let tour = Tour::new(&obs, vec![step.clone()]).unwrap();
+        assert!(tour.target(&obs, 0).is_some());
+        let mut moved = obs.clone();
+        move_by(&mut moved, 100, 0);
+        assert!(tour.target(&moved, 0).is_none());
+        obs.region = None;
+        assert!(tour.target(&obs, 0).is_none());
+        obs.region = Some(window.select(100, 120, 55, 35).unwrap());
+        assert!(Tour::new(&obs, vec![step]).is_err());
     }
 
     #[test]

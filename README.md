@@ -18,28 +18,22 @@
   <a href="https://skyhand.nexttek.io">Website</a> ·
   <a href="#installation">Install</a> ·
   <a href="#first-task">First task</a> ·
-  <a href="#screenshots">Screenshots</a> ·
+  <a href="docs/interactive-sessions.md">Sessions</a> ·
   <a href="#build-from-source">Build from source</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-Type `Find Search` and Skyhand points to the search control in your active
-window. Switch from **Ask** to **Control** and enter `Click Search` to have
-Skyhand click it for you.
+Type `Where is the export button?` in the floating bar to highlight it.
+Type `Click Export` to ask Skyhand to click it. The first time a request needs
+desktop control in a session, Skyhand asks you to allow it.
 
-**Built-in commands work offline.** You can start
-without an account, API key, or model download. Add on-device dictation to
-speak your commands, or connect a local or cloud model for multi-step tasks.
+**Built-in commands work offline.** Start without an account, API key or model
+download. Add on-device dictation to speak your commands, or connect a local
+or cloud model for multi-step tasks.
 
-The current source also includes [interactive sessions](docs/interactive-sessions.md).
-Switch between speech and typing, walk through a numbered tutorial or try
-optional live guidance. Build from source to try changes awaiting release.
-
-<p align="center">
-  <a href="assets/screenshots/new-task.png">
-    <img src="assets/screenshots/new-task.png" width="780" alt="Skyhand on macOS with Find Search entered in New task.">
-  </a>
-</p>
+These instructions describe the current source. If your release has a
+different interface, [build from source](#build-from-source) to try the
+floating bar and [interactive sessions](docs/interactive-sessions.md).
 
 ## Installation
 
@@ -78,101 +72,99 @@ before opening the installer.
 
 ## First task
 
-Skyhand starts in **Ask**, which only reads the window and answers. **Guide**
-highlights where to look. **Control** clicks and types for you. You can change
-the mode at any time, also while a task runs.
+1. Open an app with a visible control named **Search**, or open the
+   [practice editor](docs/guide-practice.html) from a local checkout. Choose a
+   window without private information and keep it in front.
+2. Launch Skyhand. Drag the Skyhand logo to move the bar out of the way.
+   Type `Find Search` or, in the practice editor, `Find Grid`. Press **Enter**
+   or choose **Send**. Standard tasks start without a countdown.
+3. Follow the permission prompt if Skyhand needs access to the window.
+   Skyhand highlights the control without clicking. If the name differs,
+   use the exact label in your app.
+4. To try input in the practice editor, type `Click Grid`. Review **Allow
+   control** and any operating-system prompt. The Grid button should toggle
+   once. Open **More → Activity** to check the result.
 
-1. Open an app with a visible control named **Search**. Choose a window
-   without sensitive information.
-2. Launch Skyhand. In **Permissions**, enable **Accessibility**. Click
-   **Check again**, then **Continue** to open **New task**.
-3. Select **Guide** and choose `Find Search` from **Examples**.
-   If your control has a different name, edit the command to match.
-4. Click **Start**. Skyhand continues in the app behind its window. To use a
-   different app, switch to it within **three seconds**. Skyhand highlights the
-   control. Select **Open task inbox** on the floating
-   bar to review the result.
+Watch for **Magic Mouse**, Skyhand’s temporary pointer. It marks the target
+of a highlight or click, then fades. Your clicks pass through to the app.
+The system pointer has its own movement setting.
+
+Skyhand infers the kind of help you want from your words. Questions such as
+`Explain this document` are read-only. `Teach me Photoshop` asks for a
+walkthrough. `Make the background blue` requests a change. These examples
+can require a [model](#connect-a-model). If a request is unclear, answer
+the question in the bar. You can also select **Draw frame** and drag around a
+single control in the active window before asking `What is this?` or
+`Click this`. [Frame limits and examples](docs/interactive-sessions.md#draw-a-frame).
 
 ### Built-in commands
 
 Skyhand uses the names that apps expose to accessibility tools. If a button
 and a field share a name, try `Find Search button` or `Find Search field`.
-If more than one control still matches, Skyhand stops.
+The local parser requires a unique match.
 
-| Mode | Try this | Result |
-| --- | --- | --- |
-| Ask | `What can I click?` | List the controls in the window. |
-| Ask | `Where is Search?` | Say where a control is on the screen. |
-| Guide | `Find Save` or `Point to Settings` | Highlight a control without clicking. |
-| Guide | `Circle Search then box Settings then draw an arrow to Save` | Show a numbered tutorial using three visible controls. |
-| Control | `Click Search` | Click a matching control. |
-| Control | `Focus Name` | Focus an editable field named Name. |
-| Control | `Type quarterly report` | Enter plain text in the focused field. |
-| Control | `Scroll down` or `Scroll up one page` | Scroll the active window. |
-| Control | `Open Calculator` | Launch a supported app if installed. |
-| Control | `Search for events near me` | Open a Google search in your default browser. |
+| Try this | Result |
+| --- | --- |
+| `What can I click?` | List named controls in the window. |
+| `Where is Search?` or `Point to Settings` | Highlight a control. |
+| `Circle Search then box Settings then draw an arrow to Save` | Show a numbered tutorial over visible controls. |
+| `Click Search` | Click a matching control. |
+| `Focus Name` | Focus an editable field named Name. |
+| `Type quarterly report` | Enter plain text in the focused field. |
+| `Scroll down` or `Scroll up one page` | Scroll the active window. |
+| `Open Calculator` | Launch a supported app if installed. |
+| `Search for events near me` | Open a Google search in your default browser. |
 
 `Open` and `Search for` work without another app open. A search needs an
-internet connection and sends its words to Google. Other questions in **Ask**
-need a [model](#connect-a-model).
+internet connection and sends its words to Google.
 
 > [!IMPORTANT]
-> **Control** requires **Input Monitoring**. Try it in a disposable document
-> first. Skyhand clicks ordinary buttons and links, and presses Enter, without
-> asking. It waits for approval before it sends, deletes, pays, installs or
-> shares something, gives an app more access, or uses a control that it cannot
-> read. Check the app, window, and proposed action in **Task inbox** before
-> choosing **Approve once** or **Deny**. Supervise each task. Skyhand judges
-> controls by their names, so these checks can miss risky actions, above all in
-> languages other than English.
+> After you allow control, Skyhand can click ordinary buttons and links or
+> press keys without asking again. Try it in a disposable document first.
+> Review the app, window and proposed action before choosing **Approve once**
+> or **Deny**. Sending, deleting, paying, installing, sharing or granting access
+> can trigger this separate approval. Labels can be misleading and checks
+> can miss sensitive actions, especially in languages other than English.
+> Supervise each task. Use **More → Permissions** to review system access.
 
 ### Stop or take over
 
-With Skyhand running, **Ctrl Shift Space** opens a session. Press it again,
-press **Escape twice** within half a second, or choose **Exit** to
-end interactive work and close the microphone, live sharing and guides.
-Scheduled work stays separate. Change the shortcut in **Settings → Interactive
-sessions**. Global shortcuts need a working keyboard listener and also reach
-the foreground app.
+- Move the mouse or press a key to pause interactive desktop input. Check
+  the window and choose **Continue** when ready. Typing in the bar while
+  a model works pauses the task and ties the draft to it. Ask a side question
+  to get a read-only answer, then choose **Continue** to resume the task.
+- Choose **More → End session** to end interactive work, guides, voice and
+  Live. Scheduled work stays separate. With Skyhand running, **Ctrl Shift
+  Space** opens a session or ends the active one. Pressing **Escape twice**
+  within half a second also ends it. Change the shortcut in **More → Settings**.
+  The listener requires permission to observe keys. The foreground app can
+  also handle these shortcuts.
+- Use **Stop** on the bar to cancel active and pending work, including queued
+  scheduled runs and pending approvals. Stop cannot undo input already sent
+  to the operating system. Remove a rule under **More → Settings → Manage schedules**
+  to prevent future runs.
 
-Moving the mouse or pressing a key pauses Control. A paused task can resume
-when you go idle. **Stop all** on the floating bar or in the tray
-cancel active and pending work, including tasks awaiting approval. Stop does not
-wait for a slow model. It cannot undo an action already sent to the operating
-system. To prevent future runs, remove the rule in **Schedules**.
-
-The **emergency stop** goes further. It cancels everything and refuses new work,
-also after a restart, until you choose **Turn back on** in Skyhand. Say
-“Emergency stop” or use the shortcut for your system. The shortcut works once
-any task has run since Skyhand's background agent started. On macOS, it also
-needs Input Monitoring.
+The **emergency stop** also refuses new work across restarts until you choose
+**Turn back on**. Say “Emergency stop” with voice control on or use your
+platform shortcut. The shortcut works once a task has run since the background
+agent started. On macOS it also needs Input Monitoring.
 
 | macOS | Windows | Linux |
 | --- | --- | --- |
 | <kbd>Option</kbd> + <kbd>Esc</kbd> | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Esc</kbd> | <kbd>Alt</kbd> + <kbd>Esc</kbd> |
 
-## Screenshots
-
-Select a screenshot to see the full macOS window with example data.
-
-| Permissions | Task inbox | Schedules |
-| :---: | :---: | :---: |
-| [![Accessibility and Input Monitoring enabled](assets/screenshots/permissions.png)](assets/screenshots/permissions.png) | [![A request to click Send in Mail awaits approval](assets/screenshots/inbox.png)](assets/screenshots/inbox.png) | [![A draft weekday schedule for sorting PDFs from Downloads](assets/screenshots/schedules.png)](assets/screenshots/schedules.png) |
-| Choose what Skyhand can access. | Review a proposed action. | Set up a recurring task. |
-
 ## Optional features
 
 ### Voice input
 
-Skyhand recognizes English on your computer with Whisper. In **Settings**,
-find **Voice input** and choose **Download model** (about 61 MB). You can also
-choose a microphone there, and how easily it picks up your voice.
+Skyhand recognizes English locally with Whisper. In **More → Settings**,
+find **Voice input** and choose **Download model** (about 61 MB). You can
+also choose a microphone and adjust sensitivity there.
 
-**Voice control** runs each command as you say it, in the app you are using.
-Turn it on in **New task** or with the microphone on the floating bar. It uses
-**Accessibility** and **Microphone** access. **Control** also needs **Input
-Monitoring**. Turning voice control on or off keeps your chosen mode. Select
-**Control** explicitly for commands that change the desktop.
+Choose **Microphone** on the bar to start voice control. It keeps listening
+between commands and while you type. Use the same button to turn it off.
+Allow Microphone access when prompted. Desktop control still needs your
+permission. For a custom request, say “Computer” first.
 
 | Say | Result |
 | --- | --- |
@@ -182,11 +174,8 @@ Monitoring**. Turning voice control on or off keeps your chosen mode. Select
 | “Type hello”, “Press Escape” | Enter text or press a key. |
 | “Go back”, “New tab”, “Next tab”, “Copy”, “Paste”, “Undo” | Use a common shortcut. |
 | “Search for events near me” | Search the web. |
-| “Computer, …” | Send any other request to the model you chose in **Brains**. |
-| “Open Safari and find flights to Kigali” | Go to the same model, because it takes several steps. |
+| “Computer, explain this document” | Ask a question using an available model. |
 | “What can I click?” | List the controls in the window. |
-| “Guide mode”, “Ask mode”, “Control mode” | Change what Skyhand may do. |
-| “Just show me how” | Switch to **Guide**. |
 | “Next step”, “Previous step”, “Clear annotations” | Navigate or dismiss a tutorial. |
 | “Make the background navy and the text white” | Restyle tutorial captions. |
 | “Wait”, “Continue” | Pause the current task, or go on with it. |
@@ -196,35 +185,23 @@ Monitoring**. Turning voice control on or off keeps your chosen mode. Select
 | “Emergency stop” | Cancel everything until you turn Skyhand back on by hand. |
 | “Stop listening” | Turn voice control off. |
 
-Skyhand tries its built-in commands first, because they are faster. If they
-cannot do what you asked, your model takes over in the current mode. If you
-selected built-in commands in **Brains**, everything stays on your computer.
+Speaking during a task can pause input. If recognition is uncertain, check
+the draft and task state before continuing. A correction to a model task
+keeps completed steps and invalidates the old approval. Give a complete
+replacement command for a single-step built-in task.
 
-You can talk over a task at any time. Skyhand stops clicking and typing as soon
-as it hears you, even in the middle of a sentence it is typing, and then does
-what you said. If it cannot tell what you meant, it stays paused until you say
-“Continue” or choose **Continue** on the bar. After 10 minutes it cancels the
-task.
-
-Naming a control is enough to click it, unless it looks sensitive. Skyhand still
-waits for you to approve actions such as **Send** or **Delete** on the screen, and
-Enter where it would send a message or submit a form. Voice control hears any
-voice in the room, including sound from your speakers. Turn it off when you are
-not using it.
-
-To dictate a task for review, click the microphone in **New task**. Dictation
-fills an editable draft. Submit it when ready. To change a model task, choose
-**Follow up** on the bar or in **Task inbox**. A correction keeps completed
-steps and permissions. A built-in action needs a complete replacement command.
+**Only approve actions on screen.** Voice control hears any voice in the room,
+including sound from your speakers. Turn it off when you are finished.
 For spoken results, follow the [Kokoro setup guide](TTS.md). Results of voice
 commands are never read aloud.
 
 ### Connect a model
 
-For a request such as `Where do I turn on dark mode?`, connect a vision model
-and try **Guide** first. Open **Brains**, set up a connection below, choose
-**Detect again**, and select **Pin** beside the model. Choose **Use commands**
-to return to built-in commands.
+Open **More → Connections**. On a fresh install, automatic selection can use
+available local models and remote connections you have allowed. Existing
+pins and permissions carry over. Use **Detect again** after changing a
+connection. **Pin** selects a specific model and **Use commands** limits
+requests to the single-step parser.
 
 | Connection | Setup |
 | --- | --- |
@@ -243,7 +220,7 @@ Download any models you need before enabling it. Check that your local
 server also runs inference locally, since some servers forward requests.
 
 **Gemini Live** is optional, read-only guidance. To share a window or voice
-audio, pin Gemini and review the separate switches under **Settings**.
+audio, pin Gemini and review the separate switches under **More → Settings**.
 Only **Start Live** starts sharing. Voice audio includes background sound
 while voice control is on. **End Live** stops sharing. Both Live and
 **OpenAI Fast mode** can incur API charges and are off by default.
@@ -252,7 +229,7 @@ See [permissions, usage and speed settings](docs/interactive-sessions.md).
 ### Skills and MCP servers
 
 With a model connected, Skyhand can use what you already set up for other
-assistants. Open **Skills** and turn on what you want. Everything is off at
+assistants. Open **More → Extensions** and turn on what you want. Everything is off at
 first, except what you add there yourself.
 
 | | Found automatically | Add your own |
@@ -274,10 +251,16 @@ first, except what you add there yourself.
 
 ### Schedules
 
-In **Schedules**, enter a Control task and a trigger, then choose **Add schedule**.
-The background agent can run tasks while the main window is closed. Review
-results in **Task inbox** and enable **Start at login** in **Settings** if
-you want the agent to start with your computer.
+Type `Every Monday at 9 AM open Calendar` for a draft, or `Do this every
+Monday` to reuse the previous goal. Review the task and local time before
+confirming. The default time is **8 AM** when omitted. A temporary frame
+cannot be saved as a schedule. For custom triggers and removal, open
+**More → Settings → Manage schedules**.
+
+Schedules allow unattended desktop control. The background agent can run
+work while the bar is closed. Review results in **More → Activity**. Enable
+**Start at login** in **Settings** if you want the agent to start with your
+computer.
 
 | When | Trigger |
 | --- | --- |
@@ -306,10 +289,10 @@ These shortcuts work while Skyhand has focus.
 
 | Action | macOS | Windows and Linux |
 | --- | --- | --- |
-| New task | `⌘ N` | `Ctrl N` |
-| Start a task | `⌘ Enter` | `Ctrl Enter` |
+| New request | `⌘ N` | `Ctrl N` |
+| Send a request | `Enter` or `⌘ Enter` | `Enter` or `Ctrl Enter` |
 | Stop active and pending work | `⌘ .` | `Ctrl .` |
-| Task inbox, Schedules, Brains, Permissions, Skills | `⌘ 2` through `⌘ 6` | `Ctrl 2` through `Ctrl 6` |
+| Activity, Schedules, Connections, Permissions, Extensions | `⌘ 2` through `⌘ 6` | `Ctrl 2` through `Ctrl 6` |
 | Settings | `⌘ ,` | `Ctrl ,` |
 | Turn voice control on or off | `⌘ Shift V` | `Ctrl Shift V` |
 | Dictate a task | `⌘ Shift D` | `Ctrl Shift D` |
@@ -365,8 +348,8 @@ input disabled by default.
 | Problem | What to try |
 | --- | --- |
 | Skyhand cannot find a control | Check Accessibility, switch to the target window, and use the exact control name. Add `button` or `field` to distinguish similar names. |
-| Control pauses immediately | Check Input Monitoring. Switch windows during the countdown, then leave the mouse and keyboard idle. |
-| A model is missing | Start its server and choose **Detect again** in **Brains**. You can keep using built-in commands. |
+| Control pauses immediately | Check Input Monitoring. Return to the target window, review the task and choose **Continue**. |
+| A model is missing | Start its server and choose **Detect again** in **More → Connections**. You can keep using built-in commands. |
 | The window stays black in a Linux virtual machine | On Ubuntu 22.04 or Debian 12, try launching with `VK_ICD_FILENAMES=/none skyhand-app`. |
 | An upgrade cannot replace the agent | Finish active tasks, quit Skyhand from the tray, and retry. If the old agent is still running, restart the computer. |
 

@@ -1,0 +1,670 @@
+use super::*;
+#[derive(Default)]
+pub(super) struct Chat {
+    pub(super) region: Option<skyhand_core::Region>,
+    pub(super) selecting: bool,
+    pub(super) selection: Option<gpui::AnyWindowHandle>,
+    pub(super) frame_pending: Option<Target>,
+    pub(super) thread: Option<i64>,
+    pub(super) target: Option<Target>,
+    pub(super) draft: String,
+    pub(super) allow_control: bool,
+    pub(super) limit: Option<Mode>,
+    pub(super) prompt: Option<Prompt>,
+    pub(super) height: u32,
+    pub(super) clarification: Option<String>,
+}
+#[derive(Clone, PartialEq)]
+pub(super) enum Prompt {
+    Control(String, bool),
+    Schedule(String, String),
+    Access(usize),
+    Speech,
+    Connect,
+}
+
+use skyhand_brains::commands::{Route, implicit_click, route};
+#[derive(Clone)]
+pub(super) enum Event {
+    Frame,
+    RemoveFrame,
+    AnswerFrame(Target, skyhand_core::Region),
+    Confirm(Prompt),
+    Dismiss,
+    Resume(Target),
+    Pause,
+    EndLive,
+    ResetMode,
+    ClearDraft,
+}
+
+pub(super) fn recurrence(rule: &str) -> String {
+    if let Some(time) = rule.strip_prefix("time:") {
+        return format!("Every day at {time}");
+    }
+    let parts = rule.split_whitespace().collect::<Vec<_>>();
+    if let [minute, hour, "*", "*", day] = parts.as_slice() {
+        let when = match *day {
+            "*" => "Every day",
+            "1-5" => "Weekdays",
+            "0,6" => "Weekends",
+            "0" => "Sundays",
+            "1" => "Mondays",
+            "2" => "Tuesdays",
+            "3" => "Wednesdays",
+            "4" => "Thursdays",
+            "5" => "Fridays",
+            "6" => "Saturdays",
+            _ => return rule.into(),
+        };
+        return format!("{when} at {hour:0>2}:{minute:0>2}");
+    }
+    rule.into()
+}
+
+impl Panel {
+    pub(super) fn return_focus(&self, cx: &mut Context<Self>) {
+        if !cx.is_test() {
+            self.work(cx, || skyhand_perception::prepare(true), |_, _, _| {});
+        }
+    }
+    pub(super) fn current(&self) -> Option<&Record> {
+        self.subject().or_else(|| {
+            self.jobs
+                .iter()
+                .find(|r| !r.task.unattended && Some(r.id) == self.chat.thread)
+        })
+    }
+    pub(super) fn draft_changed(&mut self, cx: &mut Context<Self>) {
+        let draft = self.task.read(cx).value();
+        if draft == self.chat.draft {
+            return;
+        }
+        let began = self.chat.draft.is_empty();
+        self.chat.draft = draft;
+        self.chat.prompt = None;
+        if self.chat.draft.is_empty() {
+            self.chat.target = None;
+        } else if began && !self.locked {
+            self.status.clear();
+            self.heard.clear();
+            self.bind_reply(cx);
+        }
+        cx.notify();
+    }
+    fn bind_reply(&mut self, cx: &mut Context<Self>) {
+        if self.chat.target.is_some() {
+            return;
+        }
+        if let Some(r) = self.current().filter(|r| {
+            can_follow(r)
+                || matches!(
+                    r.state.as_str(),
+                    "running" | "paused" | "approval" | "question"
+                )
+        }) {
+            let target = r.into();
+            if r.state == "running" && self.phase != Phase::Paused {
+                self.send(
+                    if can_follow(r) {
+                        Request::Compose(target)
+                    } else {
+                        Request::Pause
+                    },
+                    cx,
+                );
+            }
+            self.chat.target = Some(target);
+        }
+    }
+    pub(super) fn continue_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.chat.frame_pending else {
+            return;
+        };
+        if self.chat.target != Some(target)
+            || self.subject().map(Target::from) != Some(target)
+            || self.page != Page::Tasks
+        {
+            self.chat.frame_pending = None;
+            self.status = "The window request changed. Draw your frame again.".into();
+        } else if self.phase == Phase::Paused {
+            self.chat.frame_pending = None;
+            let owner = cx.weak_entity();
+            let main = self.main;
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, w, cx| {
+                    let _ = owner.update(cx, |s, cx| {
+                        if s.chat.target == Some(target)
+                            && s.phase == Phase::Paused
+                            && s.page == Page::Tasks
+                            && !cx.is_test()
+                        {
+                            s.status.clear();
+                            s.select_region(w, cx);
+                        }
+                    });
+                });
+            });
+        }
+    }
+    pub(super) fn clear_draft(&mut self, cx: &mut Context<Self>) {
+        self.chat.target = None;
+        self.chat.draft.clear();
+        self.chat.prompt = None;
+        self.task.update(cx, |f, cx| f.set(String::new(), cx));
+    }
+    pub(super) fn need_access(&mut self, i: usize) {
+        self.chat.prompt = Some(Prompt::Access(i));
+        self.status = match i {
+            1 => "Allow Accessibility so Skyhand can read controls in your window.",
+            2 => "Allow Input Monitoring so Skyhand can pause when you take over.",
+            3 => "Allow Microphone access to speak to Skyhand.",
+            _ => "Allow Screen Recording to read this part of your screen.",
+        }
+        .into();
+    }
+    pub(super) fn chat_event(&mut self, event: Event, w: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Frame => {
+                if self.locked {
+                    self.status = EMERGENCY.into();
+                    return;
+                }
+                if !self.scan.access[1] {
+                    self.need_access(1);
+                    return;
+                }
+                self.chat.prompt = None;
+                self.bind_reply(cx);
+                if self.jobs.iter().any(|r| r.state == "running") && self.phase != Phase::Paused {
+                    self.chat.frame_pending = self.chat.target;
+                    self.status = if self.chat.frame_pending.is_some() {
+                        "Pausing to draw a frame…"
+                    } else {
+                        "Wait for the current action to finish."
+                    }
+                    .into();
+                    return;
+                }
+                self.select_region(w, cx);
+            }
+            Event::AnswerFrame(target, region) => {
+                if self.chat.target == Some(target)
+                    && self.chat.region == Some(region)
+                    && self.task.read(cx).value().is_empty()
+                    && self.editing.is_none()
+                    && self
+                        .follow_record(target)
+                        .is_some_and(|r| r.state == "question")
+                {
+                    if self.reply(
+                        target,
+                        "I mean the area inside the frame I just drew.".into(),
+                        false,
+                        cx,
+                    ) {
+                        self.chat.target = None;
+                    }
+                } else {
+                    self.status =
+                        "The question or frame changed. Review it before answering.".into();
+                }
+            }
+            Event::RemoveFrame => {
+                self.chat.region = None;
+                if self.chat.draft.is_empty() {
+                    self.chat.target = None;
+                }
+                self.chat.prompt = None;
+            }
+            Event::Dismiss => {
+                self.chat.clarification = None;
+                if self.chat.prompt.take().is_none() && !self.busy && self.subject().is_none() {
+                    self.chat.thread = None;
+                    self.chat.target = None;
+                }
+                self.heard.clear();
+            }
+            Event::ClearDraft => self.clear_draft(cx),
+            Event::Confirm(prompt) => {
+                if self.locked || self.chat.prompt.as_ref() != Some(&prompt) {
+                    return;
+                }
+                self.chat.prompt = None;
+                match prompt {
+                    Prompt::Control(text, voice) => {
+                        if self.subject().is_some()
+                            || (!voice && self.task.read(cx).value().trim() != text)
+                        {
+                            self.status =
+                                "The request changed. Please review it and send again.".into();
+                            return;
+                        }
+                        self.chat.allow_control = true;
+                        if self.message(&text, voice, self.voice_target(), cx) && !voice {
+                            self.clear_draft(cx);
+                        }
+                    }
+                    Prompt::Schedule(goal, rule) => {
+                        self.ask(Request::Schedule(goal, rule), cx, |s, _| {
+                            s.status = "Schedule added.".into()
+                        });
+                        self.clear_draft(cx);
+                    }
+                    _ => {}
+                }
+            }
+            Event::Resume(target) => {
+                if !self.locked
+                    && self.task.read(cx).value().is_empty()
+                    && self.editing.is_none()
+                    && self.jobs.iter().any(|r| {
+                        Target::from(r) == target
+                            && (r.state == "paused"
+                                || r.state == "running" && self.phase == Phase::Paused)
+                            && r.task.held.is_none()
+                            && (r.task.question.is_none()
+                                || r.state == "running" && r.task.query.is_some())
+                    })
+                {
+                    self.ask(Request::Resume(target), cx, move |s, _| {
+                        s.tracking = Some(target.id);
+                        s.chat.thread = Some(target.id);
+                    });
+                    self.compact(w, cx);
+                } else {
+                    self.status =
+                        "Review the latest response and clear any draft before continuing.".into();
+                }
+            }
+            Event::Pause => self.send(Request::Pause, cx),
+            Event::EndLive => self.stop_live(),
+            Event::ResetMode => self.chat.limit = None,
+        }
+    }
+    pub(super) fn submit_bar(&mut self, cx: &mut Context<Self>) {
+        if self.locked {
+            self.status = EMERGENCY.into();
+            return;
+        }
+        if self.chat.selecting {
+            return;
+        }
+        if self.control.is_none() && self.mic.is_some() {
+            self.status = "Finish dictating and review your draft first.".into();
+            return;
+        }
+        if self.editing.is_some() {
+            self.status = "Finish your reply in Activity first.".into();
+            return;
+        }
+        self.draft_changed(cx);
+        let text = self.chat.draft.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        if self.message(&text, false, self.chat.target, cx) {
+            self.clear_draft(cx);
+        }
+    }
+
+    pub(super) fn uncertain(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.subject().is_some_and(|r| r.state == "running") {
+            self.heard = "Paused. Say “Continue”, “Stop”, or what to change.".into();
+            self.send(Request::Pause, cx);
+        } else {
+            self.heard = format!("Not sure I heard “{text}”. Say it again.");
+        }
+    }
+
+    /// A voice phrase is bound before transcription and a draft on its first edit.
+    /// Never infer approval, resume, or a broader mode from a correction.
+    pub(super) fn message(
+        &mut self,
+        text: &str,
+        voice: bool,
+        target: Option<Target>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut route = route(text, self.chat.region.is_some());
+        let meaning = spoken(text);
+        match route {
+            Route::Halt => {
+                self.locked = true;
+                self.send(Request::Halt, cx);
+                self.cancel_local(cx);
+                return true;
+            }
+            Route::Stop => {
+                if voice {
+                    self.cancel_requests();
+                    self.end_experience();
+                    self.cancel_selection(cx);
+                    self.chat.prompt = None;
+                    self.chat.clarification = None;
+                    self.chat.thread = None;
+                    self.chat.target = None;
+                    self.dismiss_follow_up(cx);
+                    self.tracking = None;
+                    self.chat.frame_pending = None;
+                    self.heard = "Stopped".into();
+                    self.send(Request::Stop, cx);
+                } else {
+                    self.stop(cx);
+                }
+                return true;
+            }
+            Route::Pause => {
+                if self.subject().is_some() || self.tracking.is_some() {
+                    self.heard = "Paused. Say “Continue”, “Stop”, or what to change.".into();
+                    self.send(Request::Pause, cx);
+                } else {
+                    self.heard = "Nothing is running".into();
+                }
+                return true;
+            }
+            _ => {}
+        }
+        if matches!(meaning, Spoken::Sleep) {
+            self.end_listening(cx);
+            self.heard.clear();
+            return true;
+        }
+        if self.locked || self.chat.selecting {
+            return false;
+        }
+        if self.overlay_command(text, voice, cx) {
+            if !voice {
+                self.return_focus(cx);
+            }
+            return true;
+        }
+        if voice
+            && (!self.task.read(cx).value().is_empty()
+                || self.editing.is_some() && !self.follow.read(cx).value().is_empty())
+        {
+            self.status = "Send or clear your draft before speaking a reply.".into();
+            return false;
+        }
+        if (voice && target != self.voice_target())
+            || target.is_some_and(|t| !self.jobs.iter().any(|r| Target::from(r) == t))
+            || self
+                .subject()
+                .is_some_and(|r| Some(Target::from(r)) != target)
+        {
+            self.heard = "Task changed. Review it in Activity and repeat your request.".into();
+            self.status = self.heard.clone();
+            if self.jobs.iter().any(|r| r.state == "running") {
+                self.send(Request::Pause, cx);
+            }
+            return false;
+        }
+        match meaning {
+            Spoken::Show => {
+                self.page = Page::Tasks;
+                self.open(cx);
+                return true;
+            }
+            Spoken::Switch(mode) => {
+                self.switch(mode, cx);
+                self.heard = format!("{} mode", mode.name());
+                return true;
+            }
+            Spoken::Ask(ref goal) if matches!(route, Route::Unclear(_)) => {
+                route = Route::Run {
+                    goal: goal.clone(),
+                    mode: Mode::Ask,
+                    commands: false,
+                };
+            }
+            _ => {}
+        }
+        self.chat.prompt = None;
+        if matches!(route, Route::Resume) {
+            self.resume(cx);
+            return true;
+        }
+        if let Route::Schedule { mut goal, rule } = route {
+            if self.chat.region.is_some()
+                || self
+                    .current()
+                    .is_some_and(|r| goal.is_empty() && r.task.region.is_some())
+            {
+                self.status =
+                    "A frame is temporary. Describe what should run each time without a frame."
+                        .into();
+                return false;
+            }
+            if goal.is_empty() {
+                goal = self
+                    .current()
+                    .map(|r| r.task.goal.clone())
+                    .unwrap_or_default();
+            }
+            if goal.is_empty() {
+                self.status = "What would you like me to do on that schedule?".into();
+                return false;
+            }
+            if self.chat.limit.is_some_and(|m| m != Mode::Control) {
+                self.status = "Switch to Control mode before scheduling actions.".into();
+                return false;
+            }
+            self.chat.prompt = Some(Prompt::Schedule(goal, rule));
+            return false;
+        }
+
+        // A local clarification retains the original goal until the user answers,
+        // dismisses it, or gives an independent instruction.
+        if let Some(goal) = &self.chat.clarification {
+            let answer = text.trim_end_matches(['.', '!']).to_ascii_lowercase();
+            let first = answer.split([',', ' ']).next().unwrap_or("");
+            let mode = match first {
+                "feedback" | "advice" | "suggestions" | "explain" => Some(Mode::Ask),
+                "show" | "guide" | "walkthrough" => Some(Mode::Guide),
+                "both" | "changes" | "edit" | "make" | "apply" => Some(Mode::Control),
+                _ if answer.starts_with("help making changes") => Some(Mode::Control),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                route = Route::Run {
+                    mode,
+                    commands: false,
+                    goal: format!("{goal} — {text}"),
+                };
+            } else if matches!(route, Route::Run { .. }) {
+                self.chat.clarification = None;
+            }
+        }
+        let record = target.and_then(|t| self.jobs.iter().find(|r| Target::from(*r) == t));
+        let waiting = record.is_some_and(|r| r.state == "question");
+        if record.is_some_and(|r| r.state == "approval")
+            && matches!(
+                text.to_ascii_lowercase().trim_end_matches(['.', '!']),
+                "yes"
+                    | "ok"
+                    | "okay"
+                    | "approve"
+                    | "approve once"
+                    | "allow"
+                    | "allow it"
+                    | "do it"
+                    | "yes please"
+                    | "confirm"
+                    | "no"
+                    | "deny"
+            )
+        {
+            self.status = "Choose Approve once or Deny on screen.".into();
+            return true;
+        }
+        let completed = record.is_some_and(|r| r.state == "done");
+        let explicit_follow =
+            matches!(route, Route::FollowUp(_)) || matches!(meaning, Spoken::Correct(_));
+        let question = skyhand_brains::commands::side_question(text);
+        let active = record.is_some_and(|r| !completed && can_follow(r));
+        if voice
+            && matches!(meaning, Spoken::Unknown)
+            && matches!(route, Route::Unclear(_))
+            && !waiting
+            && !matches!(&route,Route::Unclear(q) if q==skyhand_brains::commands::HELP_CHOICE)
+        {
+            if active {
+                self.uncertain(text, cx);
+            } else if self.ready() {
+                self.heard = format!("For a custom request, start with “Computer”. Heard “{text}”");
+            } else {
+                self.heard = format!("Not a command: “{text}”");
+            }
+            return false;
+        }
+        if let Some(t) = target
+            && self.follow_record(t).is_some()
+            && (!completed
+                || explicit_follow
+                || question && (!voice || skyhand_brains::commands::addressed(text).1)
+                || self.editing.is_some())
+        {
+            return self.reply(t, text.to_owned(), question, cx);
+        }
+        if let Some(t) = target
+            && !completed
+            && (explicit_follow || self.phase == Phase::Paused || !voice)
+        {
+            if self.chat.region.is_some()
+                || record.is_none_or(|r| r.task.brain != COMMANDS && r.task.active != COMMANDS)
+            {
+                self.status = "Stop the current request before starting a new one.".into();
+                return false;
+            }
+            let cmd = replacement(text);
+            if cmd.is_none() && !explicit_follow {
+                self.status = "This local command is paused. Continue it or stop it first.".into();
+                return false;
+            }
+            self.replace_command(t, cmd, cx);
+            return true;
+        }
+        let (goal, mode, commands) = match route {
+            Route::Run {
+                goal,
+                mode,
+                commands,
+            } => (goal, mode, commands),
+            Route::FollowUp(_) => {
+                self.heard = format!("Not a command: “{text}”. Name the control or draw a frame.");
+                if !voice {
+                    self.status = self.heard.clone();
+                }
+                return false;
+            }
+            Route::Unclear(question) => {
+                if question == skyhand_brains::commands::HELP_CHOICE {
+                    self.chat.clarification = Some(text.into());
+                    self.chat.thread = None;
+                    self.heard.clear();
+                    self.status = question;
+                    return true;
+                }
+                self.status = question;
+                return false;
+            }
+            _ => unreachable!(),
+        };
+        if self.chat.limit.is_some_and(|limit| mode > limit) {
+            self.heard = format!(
+                "Say “{} mode” first. This is {} mode.",
+                mode.name(),
+                self.mode.name()
+            );
+            self.status = self.heard.clone();
+            return false;
+        }
+        if !commands && !self.ready() {
+            self.chat.prompt = Some(Prompt::Connect);
+            self.heard = "Choose a model in Connections for this request.".into();
+            self.status = self.heard.clone();
+            return false;
+        }
+        if self.pending {
+            self.status = "Waiting for Skyhand to start. Try again in a moment.".into();
+            return false;
+        }
+        if !self.online {
+            self.heard = "Background agent is connecting. Try again shortly.".into();
+            self.status = self.heard.clone();
+            return false;
+        }
+        if !self.scan.access[1] {
+            self.need_access(1);
+            return false;
+        }
+        if mode == Mode::Control {
+            if !self.scan.access[2] {
+                self.need_access(2);
+                return false;
+            }
+            if !self.chat.allow_control {
+                self.chat.prompt = Some(Prompt::Control(text.into(), voice));
+                return false;
+            }
+        }
+        let fallback = (commands && self.ready() && !implicit_click(&goal)).then_some(mode);
+        self.chat.clarification = None;
+        self.heard = goal.clone();
+        let region = self.chat.region.take();
+        self.chat.thread = None;
+        let req = Request::Start {
+            goal,
+            mode,
+            commands,
+            spoken: voice,
+            speech_ms: if voice { self.speech_ms } else { 0 },
+            fallback,
+            region,
+        };
+        self.pending = !cx.is_test();
+        self.ask(req, cx, |s, res| {
+            s.tracking = res.submitted;
+            s.chat.thread = res.submitted;
+            s.status.clear();
+        });
+        true
+    }
+    pub(super) fn reply(
+        &mut self,
+        target: Target,
+        text: String,
+        side: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.locked || self.follow_record(target).is_none() {
+            self.status = "Task changed. Review it in Activity before trying again.".into();
+            return false;
+        }
+        if text.trim().is_empty() || text.len() > 2048 || text.chars().any(char::is_control) {
+            self.status = "Enter a follow-up of up to 2048 bytes.".into();
+            return false;
+        }
+        self.experience.preview = None;
+        self.heard = text.clone();
+        self.dismiss_follow_up(cx);
+        let req = if let Some(region) = self.chat.region.take() {
+            Request::Framed {
+                target,
+                text,
+                region,
+                side,
+            }
+        } else if side {
+            Request::Question { target, text }
+        } else {
+            Request::Interrupt { target, text }
+        };
+        self.ask(req, cx, move |s, _| {
+            s.tracking = Some(target.id);
+            s.chat.thread = Some(target.id);
+            s.status.clear();
+        });
+        true
+    }
+}

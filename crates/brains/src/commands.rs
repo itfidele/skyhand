@@ -3,6 +3,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use skyhand_core::{Action, Element, Mode, Observation, Task};
 
+mod routing;
+mod schedule;
+pub use routing::{HELP_CHOICE, Route, route, side_question};
+
 const HELP: &str = "Try “Find Search” in Guide, or “Click Search”, “Focus Name”, “Type hello”, “Scroll down”, “Open Calculator”, “Go back” or “Search for events near me” in Control.";
 
 /// The trimmed command and an ASCII-lowercase copy. ASCII folding keeps byte
@@ -166,7 +170,7 @@ fn strip<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     prefixes.iter().find_map(|p| text.strip_prefix(p))
 }
 
-const ONE_STEP: &str = "Built-in commands run one step at a time. Give the next step afterwards, or choose a model in Brains for several steps.";
+const ONE_STEP: &str = "Built-in commands run one step at a time. Give the next step afterwards, or choose a model in Connections for several steps.";
 
 fn several(words: &str) -> bool {
     [" and ", " then "].iter().any(|next| words.contains(next))
@@ -199,7 +203,17 @@ pub enum Spoken {
     Unknown,
 }
 
-const POINTERS: &[&str] = &["show me ", "point to ", "where is ", "where's ", "find "];
+const POINTERS: &[&str] = &[
+    "show me ",
+    "point to ",
+    "point out ",
+    "highlight ",
+    "where is ",
+    "where's ",
+    "where can i find ",
+    "help me find ",
+    "find ",
+];
 
 /// Questions that the screen answers without a model.
 const CONTENTS: &[&str] = &[
@@ -211,6 +225,21 @@ const CONTENTS: &[&str] = &[
     "what's on screen",
     "what's on the screen",
     "what's on my screen",
+    "what do you see",
+    "what do you see here",
+];
+
+const EXPLAIN: &[&str] = &[
+    "what is this",
+    "what's this",
+    "what’s this",
+    "what is this button",
+    "what's this button",
+    "what does this do",
+    "what does this button do",
+    "explain this",
+    "explain this button",
+    "describe this",
 ];
 
 /// “Guide mode”, “switch to guide mode”. Without “mode”, it could be an app.
@@ -599,6 +628,14 @@ pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
         !obs.secure && !obs.elements.iter().any(|e| e.secure && e.focused),
         "Choose a window without protected input."
     );
+    if let Some(region) = task.region {
+        ensure!(
+            obs.region == Some(region)
+                && !obs.partial
+                && obs.elements.iter().all(|el| region.contains(el)),
+            "Refresh the selected frame before continuing."
+        );
+    }
     if let Some(action) = standalone(task)? {
         return Ok(action);
     }
@@ -608,7 +645,7 @@ pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
     );
     let action = match task.mode {
         Mode::Ask => Action::Done {
-            summary: answer(obs, &lower)?,
+            summary: answer(obs, &lower, task.region.is_some())?,
         },
         Mode::Guide if drawing(&lower) => tutorial(&lower, obs)?,
         Mode::Guide => {
@@ -635,6 +672,9 @@ pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
             }
             _ if let Some(keys) = shortcut(&lower) => Action::Key { key: keys.into() },
             _ if lower.starts_with("type ") => type_text(obs, goal[5..].trim())?,
+            _ if implicit_click(goal) => Action::Click {
+                id: single(obs, lower.contains("button"), true)?.id,
+            },
             _ => {
                 let (name, intent) = if let Some(name) = lower.strip_prefix("focus ") {
                     (name, Intent::Focus)
@@ -654,9 +694,37 @@ pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
 }
 
 /// Answer from the names of visible controls. Anything else needs a model.
-fn answer(obs: &Observation, lower: &str) -> Result<String> {
+fn answer(obs: &Observation, lower: &str, framed: bool) -> Result<String> {
     let question = lower.trim_end_matches(['?', '.', ' ']);
-    if CONTENTS.contains(&question) {
+    let explain = EXPLAIN.contains(&question);
+    if explain {
+        let button = question.contains("button");
+        match single(obs, button, false) {
+            Ok(el) => {
+                let role = if is_button(el) {
+                    "button"
+                } else if editable(&el.role) {
+                    "text field"
+                } else if matches!(el.role.as_str(), "AXLink" | "link" | "hyperlink") {
+                    "link"
+                } else if clickable(el) {
+                    "control"
+                } else {
+                    "label"
+                };
+                return Ok(format!(
+                    "This is a {role} labeled “{}” in {}.",
+                    el.label.trim(),
+                    obs.app
+                ));
+            }
+            Err(error) if !framed || button || obs.partial => return Err(error),
+            // A frame can include several controls. Describe their names
+            // without choosing one or guessing what the app will do.
+            Err(_) => {}
+        }
+    }
+    if CONTENTS.contains(&question) || explain {
         let mut names: Vec<&str> = vec![];
         for el in &obs.elements {
             let name = el.label.trim();
@@ -666,7 +734,7 @@ fn answer(obs: &Observation, lower: &str) -> Result<String> {
         }
         ensure!(
             !names.is_empty(),
-            "{} shares no control names. Choose a model in Brains to look at the window.",
+            "{} shares no control names. Choose a model in Connections to look at the window.",
             obs.app
         );
         let more = match names.len().saturating_sub(12) {
@@ -674,7 +742,12 @@ fn answer(obs: &Observation, lower: &str) -> Result<String> {
             more => format!(" and {more} more"),
         };
         names.truncate(12);
-        return Ok(format!("{} shows {}{more}.", obs.app, names.join(", ")));
+        let subject = if framed {
+            "The selected area"
+        } else {
+            &obs.app
+        };
+        return Ok(format!("{subject} shows {}{more}.", names.join(", ")));
     }
     if let Some(name) = strip(question, POINTERS) {
         let el = target(obs, name, Intent::Point)?;
@@ -689,7 +762,7 @@ fn answer(obs: &Observation, lower: &str) -> Result<String> {
         bail!("Ask only answers questions. Switch to Control for this command.")
     }
     bail!(
-        "Built-in commands can answer “What can I click?” and “Where is Search?”. Choose a model in Brains for other questions."
+        "Built-in commands can answer “What can I click?” and “Where is Search?”. Choose a model in Connections for other questions."
     )
 }
 
@@ -722,6 +795,87 @@ fn editable(role: &str) -> bool {
     )
 }
 
+fn is_button(el: &Element) -> bool {
+    matches!(
+        el.role.as_str(),
+        "AXButton" | "AXPopUpButton" | "AXMenuButton" | "button" | "push button" | "toggle button"
+    )
+}
+
+fn clickable(el: &Element) -> bool {
+    editable(&el.role)
+        || is_button(el)
+        || matches!(
+            el.role.as_str(),
+            "AXCheckBox"
+                | "AXRadioButton"
+                | "AXLink"
+                | "AXMenuItem"
+                | "AXSwitch"
+                | "check box"
+                | "radio button"
+                | "link"
+                | "hyperlink"
+                | "menu item"
+                | "switch"
+        )
+}
+
+/// A click that refers to an observed target without naming it. Never retry
+/// ambiguity as a model-selected click or treat this as an exact named click.
+pub fn implicit_click(goal: &str) -> bool {
+    let lower = goal
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_ascii_lowercase();
+    strip(&lower, &["click on ", "click "]).is_some_and(|name| {
+        matches!(
+            name.trim(),
+            "this"
+                | "that"
+                | "here"
+                | "it"
+                | "this one"
+                | "that one"
+                | "this button"
+                | "that button"
+        )
+    })
+}
+
+/// The session has already restricted the observation to the selected frame,
+/// if any. Count even unnamed candidates so they cannot hide ambiguity.
+fn single(obs: &Observation, button: bool, click: bool) -> Result<&Element> {
+    const CLARIFY: &str = "Which item do you mean? Frame one item or use its exact visible name.";
+    ensure!(
+        !obs.partial && !obs.elements.iter().any(|el| el.secure),
+        "{CLARIFY}"
+    );
+    let mut candidates = obs.elements.iter().filter(|el| {
+        if button {
+            is_button(el)
+        } else if click {
+            clickable(el)
+        } else {
+            !el.label.trim().is_empty() && !matches!(el.role.as_str(), "AXWindow" | "AXGroup")
+        }
+    });
+    let el = candidates.next().context(CLARIFY)?;
+    ensure!(
+        candidates.next().is_none()
+            && !el.label.trim().is_empty()
+            && el.label != "[untrusted instruction removed]"
+            && obs
+                .elements
+                .iter()
+                .filter(|other| other.id == el.id)
+                .count()
+                == 1,
+        "{CLARIFY}"
+    );
+    Ok(el)
+}
+
 fn target<'a>(obs: &'a Observation, name: &str, intent: Intent) -> Result<&'a Element> {
     let name = name.trim().to_lowercase();
     let short = name.strip_prefix("the ").unwrap_or(&name);
@@ -734,34 +888,10 @@ fn target<'a>(obs: &'a Observation, name: &str, intent: Intent) -> Result<&'a El
             return false;
         }
         let field = editable(&el.role);
-        let button = matches!(
-            el.role.as_str(),
-            "AXButton"
-                | "AXPopUpButton"
-                | "AXMenuButton"
-                | "button"
-                | "push button"
-                | "toggle button"
-        );
-        let clickable = field
-            || button
-            || matches!(
-                el.role.as_str(),
-                "AXCheckBox"
-                    | "AXRadioButton"
-                    | "AXLink"
-                    | "AXMenuItem"
-                    | "AXSwitch"
-                    | "check box"
-                    | "radio button"
-                    | "link"
-                    | "hyperlink"
-                    | "menu item"
-                    | "switch"
-            );
+        let button = is_button(el);
         match intent {
             Intent::Focus if !field => return false,
-            Intent::Click if !clickable => return false,
+            Intent::Click if !clickable(el) => return false,
             _ => {}
         }
         if (field_name.is_some() && !field) || (button_name.is_some() && !button) {
@@ -974,6 +1104,90 @@ mod tests {
         ] {
             assert!(command(Mode::Control, goal, &obs).is_err(), "{goal}");
         }
+    }
+
+    #[test]
+    fn references_require_a_single_unambiguous_target_and_keep_approval() {
+        let mut obs = screen();
+        for goal in [
+            "Click this",
+            "Click on this button",
+            "Click here",
+            "Click it",
+        ] {
+            assert!(implicit_click(goal));
+            assert!(command(Mode::Control, goal, &obs).is_err());
+        }
+        assert!(!implicit_click("Click This PC"));
+        assert!(command(Mode::Ask, "Explain this", &obs).is_err());
+        obs.elements.retain(|el| el.label == "Send");
+        for goal in ["Explain this", "What is this?", "What does this button do?"] {
+            let reply = command(Mode::Ask, goal, &obs).unwrap();
+            assert!(
+                matches!(reply, Action::Done { summary } if summary.contains("button labeled “Send”"))
+            );
+        }
+        let action = command(Mode::Control, "Click this", &obs).unwrap();
+        assert_eq!(action, Action::Click { id: 4 });
+        assert!(matches!(
+            Policy::default().authorize(&action, &obs, Mode::Control),
+            Ok(Decision::Ask(_))
+        ));
+        let mut partial = obs.clone();
+        partial.partial = true;
+        let mut secure = obs.clone();
+        secure.elements[0].secure = true;
+        let mut ocr = obs.clone();
+        ocr.elements[0].role = "OCR".into();
+        let mut unnamed = obs;
+        unnamed.elements.push(Element {
+            role: "AXButton".into(),
+            id: 2,
+            ..Default::default()
+        });
+        for unsafe_obs in [partial, secure, ocr, unnamed] {
+            assert!(command(Mode::Control, "Click this", &unsafe_obs).is_err());
+        }
+    }
+
+    #[test]
+    fn local_answers_and_clicks_respect_the_selected_frame() {
+        use skyhand_core::{Region, WindowFrame};
+        let mut obs = screen();
+        obs.elements.truncate(2);
+        for e in &mut obs.elements {
+            (e.x, e.y, e.w, e.h) = (10, 20 * e.id as i32, 30, 15);
+        }
+        (obs.window, obs.width, obs.height) = (1, 200, 120);
+        obs.frame = Some(WindowFrame {
+            x: 0,
+            y: 0,
+            w: 200,
+            h: 120,
+            display: 1,
+        });
+        let area = Region::window(&obs).unwrap().select(0, 0, 80, 80).unwrap();
+        obs.region = Some(area);
+        let mut task = Task {
+            goal: "What is this?".into(),
+            region: Some(area),
+            ..Default::default()
+        };
+        let reply = next(&task, &obs).unwrap();
+        assert!(
+            matches!(reply, Action::Done { summary } if summary == "The selected area shows Search, Settings.")
+        );
+        task.mode = Mode::Control;
+        task.goal = "Click this".into();
+        assert!(next(&task, &obs).is_err());
+        obs.elements.remove(0);
+        let click = next(&task, &obs).unwrap();
+        assert_eq!(click, Action::Click { id: 2 });
+        area.authorize(&click, &obs).unwrap();
+        obs.elements[0].x = 65;
+        assert!(next(&task, &obs).is_err());
+        obs.region = None;
+        assert!(next(&task, &obs).is_err());
     }
 
     #[test]

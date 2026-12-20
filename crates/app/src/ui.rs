@@ -239,7 +239,12 @@ impl Theme {
         }]
     }
 
-    fn base(&self, id: impl Into<ElementId>, name: &SharedString, role: Role) -> Stateful<Div> {
+    pub(super) fn base(
+        &self,
+        id: impl Into<ElementId>,
+        name: &SharedString,
+        role: Role,
+    ) -> Stateful<Div> {
         let (ring, accent) = (self.ring(), self.accent);
         let selector = name.to_string();
         div()
@@ -416,7 +421,7 @@ impl Theme {
     }
 }
 
-pub struct Hint(&'static str);
+pub struct Hint(pub(super) &'static str);
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);

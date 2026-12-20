@@ -148,20 +148,25 @@ pub fn prepare(switch: bool) -> Result<bool> {
             // observe() explains which permission is missing.
             return Ok(windows.is_none_or(|w| !w.is_empty()) || ax_window(&ax).is_some());
         }
+        ensure!(switch, "Return to the target window");
         let Some(next) = behind() else {
             return Ok(false);
         };
-        if switch {
-            let pid = next.processIdentifier();
-            next.activateWithOptions(NSApplicationActivationOptions::empty());
-            for _ in 0..40 {
-                if front().is_ok_and(|app| app.processIdentifier() == pid) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+        let pid = next.processIdentifier();
+        ensure!(
+            front()?.processIdentifier() == app.processIdentifier(),
+            "Focus changed"
+        );
+        next.activateWithOptions(NSApplicationActivationOptions::empty());
+        for _ in 0..40 {
+            let active = front()?;
+            if active.processIdentifier() == pid {
+                return Ok(true);
             }
+            ensure!(skyhand(&active), "Focus changed");
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        Ok(true)
+        anyhow::bail!("Return to the target window")
     })
 }
 
@@ -412,6 +417,14 @@ fn tree(root: &AXUIElement, obs: &mut Observation, owner: Option<i32>) {
 }
 
 pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
+    observe_selected(pixels, policy, None)
+}
+
+pub(super) fn observe_selected(
+    pixels: bool,
+    policy: &Policy,
+    region: Option<skyhand_core::Region>,
+) -> Result<Observation> {
     autoreleasepool(|_| {
         let (pid, app) = frontmost()?;
         ensure!(policy.allows(&app, ""), "This app is protected");
@@ -433,6 +446,7 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
         let display = CGDisplayBounds(CGMainDisplayID());
         let mut obs = Observation {
             window: crate::window_key(pid as u32, &*win),
+            region,
             frame: window_frame(&win),
             app,
             title,
@@ -442,6 +456,9 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
             ..Default::default()
         };
         tree(&win, &mut obs, None);
+        if let Some(r) = region {
+            r.verify(&obs)?;
+        }
         ensure!(
             obs.frame == window_frame(&win),
             "Window moved during inspection"
@@ -456,7 +473,7 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
                 ax_bounds(&win).is_some_and(|now| capture::same_frame(frame, now)),
                 "Window moved during capture"
             );
-            if obs.elements.iter().filter(|e| !e.label.is_empty()).count() < 6 {
+            if region.is_none() && obs.elements.iter().filter(|e| !e.label.is_empty()).count() < 6 {
                 let _ = vision::recognize(&image, &mut obs);
             }
             let mut rgba = capture::rgba(&image, w, h)?;

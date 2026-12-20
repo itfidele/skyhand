@@ -27,7 +27,10 @@ use windows::{
                 DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
                 SetThreadDpiAwarenessContext,
             },
-            WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
+            WindowsAndMessaging::{
+                GW_HWNDNEXT, GetSystemMetrics, GetWindow, IsIconic, SM_CXSCREEN, SM_CYSCREEN,
+                SetForegroundWindow,
+            },
         },
     },
     core::{Owned, PWSTR},
@@ -121,6 +124,60 @@ fn identity(window: Window) -> Result<(i32, String)> {
 
 pub fn frontmost() -> Result<(i32, String)> {
     identity(Window::foreground()?)
+}
+
+/// A visible bar can relinquish keyboard focus without sending any input.
+/// Only the foreground owner may request the transfer. The daemon cannot
+/// retry a failed hand-off by focusing an unrelated process.
+pub fn prepare(switch: bool) -> Result<bool> {
+    let current = Window::foreground()?;
+    if current.process_id()? != std::process::id() {
+        return identity(current).map(|_| true);
+    }
+    ensure!(switch, "Return to the target window");
+    let mut hwnd = HWND(current.as_raw_hwnd());
+    for _ in 0..256 {
+        // SAFETY: GetWindow and IsIconic accept borrowed desktop handles.
+        hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }?;
+        let target = Window::from_raw_hwnd(hwnd.0);
+        if !target.is_valid()
+            || unsafe { IsIconic(hwnd) }.as_bool()
+            || target.title()?.trim().is_empty()
+        {
+            continue;
+        }
+        let (pid, _) = identity(target)?;
+        // SAFETY: a scalar DWM attribute, with an exactly sized writable buffer.
+        let mut cloaked = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+                std::ptr::from_mut(&mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )?;
+        }
+        if cloaked != 0 {
+            continue;
+        }
+        ensure!(
+            Window::foreground()?.as_raw_hwnd() == current.as_raw_hwnd(),
+            "Focus changed"
+        );
+        // SAFETY: request a normal OS foreground transfer for this visible
+        // top-level HWND. Respect a refusal, without synthesizing keystrokes.
+        ensure!(
+            unsafe { SetForegroundWindow(hwnd) }.as_bool(),
+            "Return to the target window"
+        );
+        let active = Window::foreground()?;
+        ensure!(
+            active.as_raw_hwnd() == hwnd.0 && active.process_id()? == pid as u32,
+            "Focus changed"
+        );
+        return Ok(true);
+    }
+    anyhow::bail!("Open the target window first")
 }
 
 pub fn front_window() -> Result<u64> {
@@ -422,6 +479,14 @@ fn capture(client: &Automation, obs: &mut Observation, policy: &Policy) -> Resul
 }
 
 pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
+    observe_selected(pixels, policy, None)
+}
+
+pub(super) fn observe_selected(
+    pixels: bool,
+    policy: &Policy,
+    region: Option<skyhand_core::Region>,
+) -> Result<Observation> {
     let client = Automation::new(policy)?;
     client.focused()?;
     // SAFETY: these read-only screen metrics take constant indexes.
@@ -429,6 +494,7 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
     ensure!(width > 0 && height > 0, "Primary display unavailable");
     let mut obs = Observation {
         window: crate::window_key(client.pid as u32, client.hwnd.0 as usize),
+        region,
         frame: window_frame(client.hwnd),
         app: client.app.clone(),
         title: client.title.clone(),
@@ -437,6 +503,9 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
         ..Default::default()
     };
     tree(&client, &mut obs)?;
+    if let Some(r) = region {
+        r.verify(&obs)?;
+    }
     ensure!(
         obs.frame == window_frame(client.hwnd),
         "Window moved during inspection"
