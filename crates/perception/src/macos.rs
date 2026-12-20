@@ -25,6 +25,25 @@ pub fn permissions() -> (bool, bool) {
     })
 }
 
+/// Keep a helper process out of the Dock. Every Skyhand executable is in the app
+/// bundle, so macOS shows a second Skyhand icon once a helper uses the window
+/// server. Never call this in the app itself.
+pub fn background() {
+    use objc2_application_services::{
+        TransformProcessType, kCurrentProcess, kProcessTransformToUIElementApplication,
+    };
+    let current = [0, kCurrentProcess];
+    // SAFETY: a process serial number is two 32-bit integers, high half first,
+    // and `current` outlives the call. Without a window server this only
+    // returns an error, and then there is no Dock either.
+    let _ = unsafe {
+        TransformProcessType(
+            current.as_ptr().cast(),
+            kProcessTransformToUIElementApplication,
+        )
+    };
+}
+
 fn running(pid: i32) -> Option<Retained<NSRunningApplication>> {
     (pid > 0)
         .then(|| NSRunningApplication::runningApplicationWithProcessIdentifier(pid))

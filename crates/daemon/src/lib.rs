@@ -775,6 +775,8 @@ pub fn serve() -> Result<()> {
         .write(true)
         .open(root.join("agent.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("Agent already running")?;
+    #[cfg(target_os = "macos")]
+    skyhand_perception::background();
     let db = Store::open()?;
     recover(&db)?;
     #[cfg(unix)]

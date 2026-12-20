@@ -16,6 +16,9 @@ std::cfg_select! {
                 NSApplication, NSCellImagePosition, NSColor, NSColorSpace, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton,
                 NSStatusItem, NSVariableStatusItemLength,
             };
+            use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
+            use objc2_core_foundation::{CFBoolean, CFDictionary};
+            use objc2_core_graphics::{CGRequestListenEventAccess, CGRequestScreenCaptureAccess};
             use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
             use objc2_foundation::{MainThreadMarker, NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSSet, NSString, ns_string};
             use objc2_user_notifications::{
@@ -26,7 +29,10 @@ std::cfg_select! {
                 UNNotification, UNNotificationPresentationOptions,
             };
             use skyhand_core::PRODUCT;
-            use std::{cell::Cell, ptr::NonNull, sync::mpsc, time::Duration};
+            use std::{
+                cell::Cell, process::Command as Process, ptr::NonNull,
+                sync::{atomic::{AtomicBool, Ordering}, mpsc}, time::Duration,
+            };
 
             #[derive(Clone, Copy)]
             enum Command {
@@ -340,8 +346,56 @@ std::cfg_select! {
                 )
             }
 
+            /// Ask for a permission again, for this build. macOS ties each one to the
+            /// signature of the app. Without a Developer ID that is one exact build, so
+            /// an update leaves an entry that System Settings shows as on but that no
+            /// longer matches. Turning it off and on does not repair it. Remove it first.
+            ///
+            /// Returns false if System Settings must be opened instead. That includes every
+            /// later time, because macOS may apply a new permission only after a
+            /// restart, and asking again would remove it.
+            fn renew(index: usize, service: &str) -> Result<bool> {
+                static ASKED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+                if !bundled() || ASKED[index].swap(true, Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                let id = NSBundle::mainBundle().bundleIdentifier().context("No bundle identifier")?;
+                let status = Process::new("/usr/bin/tccutil")
+                    .args(["reset", service, &id.to_string()])
+                    .status()?;
+                if !status.success() {
+                    return Ok(false);
+                }
+                match index {
+                    0 => {
+                        CGRequestScreenCaptureAccess();
+                    }
+                    1 => {
+                        // SAFETY: this option takes a Boolean, and both are immutable
+                        // system constants.
+                        unsafe {
+                            let ask = CFDictionary::from_slices(
+                                &[kAXTrustedCheckOptionPrompt],
+                                &[CFBoolean::new(true)],
+                            );
+                            AXIsProcessTrustedWithOptions(Some(ask.as_opaque()));
+                        }
+                    }
+                    _ => {
+                        CGRequestListenEventAccess();
+                    }
+                }
+                Ok(true)
+            }
+
             /// Call only in response to a user's permission button, off the UI thread.
             pub fn permission(index: usize) -> Result<()> {
+                // The system's own prompt leads to the right page of System Settings.
+                if let Some(service) = ["ScreenCapture", "Accessibility", "ListenEvent"].get(index)
+                    && renew(index, service)?
+                {
+                    return Ok(());
+                }
                 let pane = match index {
                     0 => "com.apple.preference.security?Privacy_ScreenCapture",
                     1 => "com.apple.preference.security?Privacy_Accessibility",
@@ -379,7 +433,7 @@ std::cfg_select! {
                     }
                     _ => anyhow::bail!("Unknown permission"),
                 };
-                let status = std::process::Command::new("/usr/bin/open")
+                let status = Process::new("/usr/bin/open")
                     .arg(format!("x-apple.systempreferences:{pane}"))
                     .status()?;
                 ensure!(status.success(), "Could not open System Settings");

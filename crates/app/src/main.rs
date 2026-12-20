@@ -1546,8 +1546,14 @@ fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
     let panel = cx.new(|cx| {
         cx.observe_window_appearance(window, |_, w, cx| ui::Theme::sync(w, cx))
             .detach();
-        cx.observe_window_activation(window, |_, w, cx| ui::Theme::sync(w, cx))
-            .detach();
+        cx.observe_window_activation(window, |s: &mut Panel, w, cx| {
+            ui::Theme::sync(w, cx);
+            // The user may be back from the system's privacy settings.
+            if s.page == Page::Permissions && w.is_window_active() && !cx.is_test() {
+                s.refresh(cx);
+            }
+        })
+        .detach();
         Panel::init(window.window_handle(), cx)
     });
     cx.set_global(Front(panel.downgrade()));

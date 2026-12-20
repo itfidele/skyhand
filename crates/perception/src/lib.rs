@@ -9,8 +9,8 @@ mod win;
 pub use linux::{frontmost, observe, permissions};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    ax_attr, ax_bounds, ax_label, ax_secure, ax_text, ax_window, frontmost, observe, permissions,
-    prepare,
+    ax_attr, ax_bounds, ax_label, ax_secure, ax_text, ax_window, background, frontmost, observe,
+    permissions, prepare,
 };
 #[cfg(windows)]
 pub use win::{Automation, frontmost, observe, permissions, uia_label, uia_role, uia_safe};

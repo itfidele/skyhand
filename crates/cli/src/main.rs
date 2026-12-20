@@ -36,6 +36,8 @@ fn main() -> Result<()> {
         Some("doctor" | "brains" | "run" | "schedule" | "mcp") => {}
         Some(_) => anyhow::bail!("Unknown command. Run skyhand --help for usage."),
     }
+    #[cfg(target_os = "macos")]
+    skyhand_perception::background();
     let flag = |s: &str| args.iter().any(|a| a == s);
     let value = |s: &str| args.windows(2).find(|p| p[0] == s).map(|p| p[1].clone());
     let mut session = Session::default();
