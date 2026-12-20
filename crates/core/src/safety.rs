@@ -194,6 +194,14 @@ impl Policy {
             mode != Mode::Ask || !matches!(action, Action::Point { .. } | Action::Annotate { .. }),
             "Highlighting is off in Ask mode"
         );
+        if let Action::Answer { id, .. } = action {
+            ensure!(
+                mode == Mode::Ask,
+                "A visual answer requires a read-only request"
+            );
+            obs.element(*id)?;
+            return Ok(Decision::Allow);
+        }
         if matches!(
             action,
             Action::Point { .. }

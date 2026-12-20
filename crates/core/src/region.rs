@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct Region {
     pub x: u32,
@@ -167,7 +167,9 @@ impl Region {
             Ok(())
         };
         match action {
-            Action::Click { id } | Action::Point { id, .. } => target(*id),
+            Action::Click { id } | Action::Point { id, .. } | Action::Answer { id, .. } => {
+                target(*id)
+            }
             Action::Annotate { steps, .. } => steps.iter().try_for_each(|s| target(s.id)),
             Action::WaitForChange {}
             | Action::Screenshot {}

@@ -11,7 +11,6 @@ pub(super) struct Chat {
     pub(super) allow_control: bool,
     pub(super) limit: Option<Mode>,
     pub(super) prompt: Option<Prompt>,
-    pub(super) height: u32,
     pub(super) clarification: Option<String>,
 }
 #[derive(Clone, PartialEq)]
@@ -81,6 +80,7 @@ impl Panel {
             return;
         }
         let began = self.chat.draft.is_empty();
+        self.clear_answer();
         self.chat.draft = draft;
         self.chat.prompt = None;
         if self.chat.draft.is_empty() {
@@ -92,7 +92,7 @@ impl Panel {
         }
         cx.notify();
     }
-    fn bind_reply(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn bind_reply(&mut self, cx: &mut Context<Self>) {
         if self.chat.target.is_some() {
             return;
         }
@@ -326,6 +326,7 @@ impl Panel {
         target: Option<Target>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.clear_answer();
         let mut route = route(text, self.chat.region.is_some());
         let meaning = spoken(text);
         match route {
@@ -622,6 +623,7 @@ impl Panel {
             fallback,
             region,
         };
+        self.stage.expanded = false;
         self.pending = !cx.is_test();
         self.ask(req, cx, |s, res| {
             s.tracking = res.submitted;
@@ -646,6 +648,8 @@ impl Panel {
             return false;
         }
         self.experience.preview = None;
+        self.clear_answer();
+        self.stage.expanded = false;
         self.heard = text.clone();
         self.dismiss_follow_up(cx);
         let req = if let Some(region) = self.chat.region.take() {

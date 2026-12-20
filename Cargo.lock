@@ -5885,6 +5885,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
+ "raw-window-handle",
  "serde_json",
  "skyhand-actuation",
  "skyhand-brains",

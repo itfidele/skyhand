@@ -411,6 +411,7 @@ enum Change {
 }
 impl Change {
     fn apply(self, task: &mut Task) {
+        task.presentation = None;
         match self {
             Change::Mode(mode) => {
                 task.mode = mode;
@@ -507,6 +508,7 @@ fn follow_up(
         "This task is no longer running."
     );
     let mut task = record.task;
+    task.presentation = None;
     if let Some(region) = region {
         region.validate()?;
         if let Some(old) = task.region {
@@ -681,6 +683,7 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 }
             } else if r.state == "paused" {
                 r.task.answer = None;
+                r.task.presentation = None;
                 r.task.summary.clear();
                 ensure!(db.conn.execute(
                     "UPDATE tasks SET state='restart',data=? WHERE id=? AND state='paused' AND updated=? AND updated>(unixepoch('subsec')-86400)*1000",
@@ -1628,6 +1631,29 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn typed_and_spoken_questions_from_the_bar_are_interactive() {
+        let db = memory();
+        let ctl = Control::default();
+        for spoken in [false, true] {
+            let start = Request::Start {
+                goal: "What does this say?".into(),
+                mode: Mode::Ask,
+                commands: false,
+                spoken,
+                speech_ms: 0,
+                fallback: None,
+                region: None,
+            };
+            let id = handle(&db, &ctl, start).unwrap().submitted.unwrap();
+            let record = db.get(id).unwrap();
+            assert_eq!(record.task.spoken, spoken);
+            assert!(record.task.manual_resume && record.task.can_reference_control());
+            assert!(!record.task.can_present(&record.state));
+            assert!(record.task.can_present("done"));
+        }
+    }
+
+    #[test]
     fn bar_submission_validates_bounds_mode_and_manual_resume() {
         let db = memory();
         let ctl = Control::default();
@@ -2102,6 +2128,46 @@ mod tests {
         assert_eq!(job.goal.matches("User correction").count(), 1);
         assert_eq!(db.get(other).unwrap().state, "paused");
     }
+    #[test]
+    fn follow_up_discards_the_previous_presentation_before_restarting() {
+        let db = memory();
+        let ctl = Control::default();
+        let bounds = frame();
+        let obs = skyhand_core::Observation {
+            app: "Editor".into(),
+            window: bounds.window,
+            frame: Some(bounds.frame),
+            width: bounds.display_width,
+            height: bounds.display_height,
+            ..Default::default()
+        };
+        let mut task = Task {
+            manual_resume: true,
+            ..report()
+        };
+        let id = db.enqueue(&task).unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='running'", [])
+            .unwrap();
+        task.summary = "Draft is open".into();
+        task.presentation = skyhand_core::Presentation::new(&obs, &task.summary, &task.goal, None);
+        db.checkpoint(id, &task, "done").unwrap();
+        let completed = db.get(id).unwrap();
+        assert!(completed.task.presentation.is_some());
+        let question = Request::Question {
+            target: (&completed).into(),
+            text: "What about the other one?".into(),
+        };
+        handle(&db, &ctl, question).unwrap();
+        let saved: String = db
+            .conn
+            .query_row("SELECT data FROM tasks WHERE id=?", [id], |r| r.get(0))
+            .unwrap();
+        let restarted: Task = serde_json::from_str(&saved).unwrap();
+        assert!(restarted.presentation.is_none());
+        assert!(restarted.query_from_done && restarted.summary.is_empty());
+    }
+
     #[test]
     fn completed_and_paused_follow_ups_are_revision_bound_and_preserve_history() {
         let db = memory();

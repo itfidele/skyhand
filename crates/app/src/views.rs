@@ -39,6 +39,8 @@ pub fn icon(name: &str) -> Option<&'static str> {
         "clock" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/>"#,
         "check" => r#"<path d="M5 12.5l4.5 4.5L19 7"/>"#,
         "alert" => r#"<path d="M12 3 2 20h20zM12 10v4m0 3v.2"/>"#,
+        "fold" => r#"<path d="m6 15 6-6 6 6"/>"#,
+        "play" => r#"<path d="M7 5L19 12L7 19Z" fill="white"/>"#,
         "stop" => r#"<rect x="6" y="6" width="12" height="12" rx="2" fill="white"/>"#,
         "cross" => r#"<path d="M6 6l12 12M18 6 6 18"/>"#,
         "float" => {

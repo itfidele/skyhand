@@ -211,9 +211,15 @@ impl Store {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        let mut task: Task = serde_json::from_str(&data)?;
+        // A stop or expiry can change just the row state, leaving the original
+        // JSON intact. Never offer a previous reply as a new presentation.
+        if !task.can_present(&state) || task.presentation.as_ref().is_some_and(|p| !p.fresh()) {
+            task.presentation = None;
+        }
         Ok(Record {
             id,
-            task: serde_json::from_str(&data)?,
+            task,
             state,
             updated,
         })

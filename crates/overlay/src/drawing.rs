@@ -55,6 +55,65 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Shared by guides and answers. The caller places its own caption, so
+/// it determines which way a horizontal or vertical arrow should point.
+pub(super) fn strokes(
+    shape: &Shape,
+    [x, y, r, b]: [i32; 4],
+    scale: f64,
+    arrow: impl FnOnce() -> ([i32; 2], [i32; 2]),
+) -> Vec<Vec<[i32; 2]>> {
+    let px = |v: i32| (f64::from(v) * scale).round() as i32;
+    let (cx, cy) = ((x + r) / 2, (y + b) / 2);
+    match shape {
+        Shape::Circle => {
+            let rx = f64::from(r - x) / 2. + f64::from(px(7));
+            let ry = f64::from(b - y) / 2. + f64::from(px(7));
+            vec![
+                (0..=96)
+                    .map(|i| {
+                        let t = std::f64::consts::TAU * f64::from(i) / 96.;
+                        [
+                            cx + (rx * t.cos()).round() as i32,
+                            cy + (ry * t.sin()).round() as i32,
+                        ]
+                    })
+                    .collect(),
+            ]
+        }
+        Shape::Rectangle => {
+            let (x, y, r, b) = (x - px(5), y - px(5), r + px(5), b + px(5));
+            vec![vec![[x, y], [r, y], [r, b], [x, b], [x, y]]]
+        }
+        Shape::Arrow => {
+            let (tail, tip) = arrow();
+            let head = |axis: usize, n: i32| {
+                let sign = (tip[axis] - tail[axis]).signum();
+                if sign == 0 {
+                    tip[axis] + n * px(10)
+                } else {
+                    tip[axis] - sign * px(13)
+                }
+            };
+            vec![
+                vec![tail, tip],
+                vec![[head(0, -1), head(1, -1)], tip, [head(0, 1), head(1, 1)]],
+            ]
+        }
+        Shape::Path { points } => vec![
+            points
+                .iter()
+                .map(|[u, v]| {
+                    [
+                        x + i32::from(*u) * (r - x) / 100,
+                        y + i32::from(*v) * (b - y) / 100,
+                    ]
+                })
+                .collect(),
+        ],
+    }
+}
+
 impl Drawing {
     pub fn new(el: &Element, step: &Step, index: usize, total: usize, style: &Style) -> Self {
         Self {
@@ -120,52 +179,15 @@ impl Drawing {
         let above = y >= gap + h + px(8) || (b + gap + h > height - px(8) && cy > height / 2);
         let top = if above { y - gap - h } else { b + gap };
         let top = top.clamp(px(8), height - h - px(8));
-        let strokes = match &self.step.shape {
-            Shape::Circle => {
-                let rx = f64::from(r - x) / 2. + f64::from(px(7));
-                let ry = f64::from(b - y) / 2. + f64::from(px(7));
-                vec![
-                    (0..=96)
-                        .map(|i| {
-                            let t = std::f64::consts::TAU * f64::from(i) / 96.;
-                            [
-                                cx + (rx * t.cos()).round() as i32,
-                                cy + (ry * t.sin()).round() as i32,
-                            ]
-                        })
-                        .collect(),
-                ]
-            }
-            Shape::Rectangle => {
-                let (x, y, r, b) = (x - px(5), y - px(5), r + px(5), b + px(5));
-                vec![vec![[x, y], [r, y], [r, b], [x, b], [x, y]]]
-            }
-            Shape::Arrow => {
-                let sign = if above { 1 } else { -1 };
-                let tail = if above { top + h + px(5) } else { top - px(5) };
-                let tip = if above {
-                    (y - px(4)).max(tail + px(26))
-                } else {
-                    (b + px(4)).min(tail - px(26))
-                };
-                let side = tip - sign * px(13);
-                vec![
-                    vec![[cx, tail], [cx, tip]],
-                    vec![[cx - px(10), side], [cx, tip], [cx + px(10), side]],
-                ]
-            }
-            Shape::Path { points } => vec![
-                points
-                    .iter()
-                    .map(|[u, v]| {
-                        [
-                            x + i32::from(*u) * (r - x) / 100,
-                            y + i32::from(*v) * (b - y) / 100,
-                        ]
-                    })
-                    .collect(),
-            ],
-        };
+        let strokes = strokes(&self.step.shape, [x, y, r, b], scale, || {
+            let tail = if above { top + h + px(5) } else { top - px(5) };
+            let tip = if above {
+                (y - px(4)).max(tail + px(26))
+            } else {
+                (b + px(4)).min(tail - px(26))
+            };
+            ([cx, tail], [cx, tip])
+        });
         let ink = self.style.text.as_deref().and_then(color);
         let bright = |[red, green, blue]: [u8; 3]| {
             299 * i32::from(red) + 587 * i32::from(green) + 114 * i32::from(blue) > 147_000

@@ -1,4 +1,4 @@
-use super::{Drawing, Link, Mark, arrived};
+use super::{Link, Mark, Visual, arrived};
 use anyhow::{Context, Result, ensure};
 use objc2::{
     MainThreadMarker, MainThreadOnly,
@@ -187,62 +187,97 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
     })
 }
 
-pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
+fn paint(root: &CALayer, size: NSSize, scale: f64, scene: super::Scene) -> Result<()> {
+    let color = |rgb: [u8; 3]| {
+        let [r, g, b] = rgb.map(|n| f64::from(n) / 255.);
+        NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.).CGColor()
+    };
+    let path = CGMutablePath::new();
+    for stroke in &scene.strokes {
+        for (i, &[x, y]) in stroke.iter().enumerate() {
+            let (x, y) = (f64::from(x), size.height - f64::from(y));
+            // SAFETY: owned geometry, null transform selects the identity.
+            unsafe {
+                if i == 0 {
+                    CGMutablePath::move_to_point(Some(&path), std::ptr::null(), x, y);
+                } else {
+                    CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), x, y);
+                }
+            }
+        }
+        if stroke.len() > 2 && stroke.first() == stroke.last() {
+            CGMutablePath::close_subpath(Some(&path));
+        }
+    }
+    for (width, rgb) in [(6., [6, 16, 37]), (3., scene.accent)] {
+        let line = CAShapeLayer::new();
+        line.setPath(Some(&path));
+        line.setFillColor(None);
+        line.setStrokeColor(Some(&color(rgb)));
+        line.setLineWidth(width);
+        line.setLineJoin(&NSString::from_str("round"));
+        line.setLineCap(&NSString::from_str("round"));
+        root.addSublayer(&line);
+    }
+    let [left, top, width, height] = scene.label.map(f64::from);
+    let padding = f64::from(scene.padding);
+    let leading = f64::from(scene.line_height);
+    let label = CALayer::new();
+    label.setContentsScale(scale);
+    label.setFrame(frame(left, size.height - top - height, width, height));
+    if let Some(background) = scene.background {
+        label.setBackgroundColor(Some(&color(background)));
+        label.setCornerRadius(12.);
+        label.setBorderWidth(1.);
+        label.setBorderColor(Some(&color(scene.accent)));
+    } else {
+        // Couple a soft shadow with a tight edge on each text line. The
+        // spaces between words and lines remain transparent.
+        label.setShadowColor(Some(&color(super::INK)));
+        label.setShadowOpacity(1.);
+        label.setShadowRadius(1.8);
+        label.setShadowOffset(NSSize::new(0., -0.5));
+    }
+    for (index, line) in scene.lines.iter().enumerate() {
+        let text = CATextLayer::new();
+        text.setFrame(frame(
+            padding,
+            height - padding - leading * (index + 1) as f64,
+            width - 2. * padding,
+            leading,
+        ));
+        text.setContentsScale(scale);
+        text.setFontSize(f64::from(scene.font_size));
+        text.setForegroundColor(Some(&color(scene.text)));
+        // SAFETY: CATextLayer accepts and retains this immutable NSString.
+        unsafe { text.setString(Some(&NSString::from_str(line))) };
+        if scene.background.is_some() {
+            text.setAlignmentMode(&NSString::from_str("center"));
+            text.setTruncationMode(&NSString::from_str("end"));
+        } else {
+            let measured = text.preferredFrameSize();
+            ensure!(
+                measured.width <= width && measured.height <= leading,
+                "Cannot fit answer text"
+            );
+            text.setAlignmentMode(&NSString::from_str("left"));
+            text.setShadowColor(Some(&color(super::INK)));
+            text.setShadowOpacity(1.);
+            text.setShadowRadius(0.9);
+            text.setShadowOffset(NSSize::new(0., 0.));
+        }
+        label.addSublayer(&text);
+    }
+    root.addSublayer(&label);
+    Ok(())
+}
+
+pub(crate) fn draw(drawing: Visual, mut link: Link) -> Result<()> {
     autoreleasepool(|_| {
         let (panel, display, root) = surface()?;
         let size = display.frame().size;
         let scene = drawing.layout(size.width as i32, size.height as i32, 1.)?;
-        let color = |rgb: [u8; 3]| {
-            let [r, g, b] = rgb.map(|n| f64::from(n) / 255.);
-            NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.).CGColor()
-        };
-        let path = CGMutablePath::new();
-        for stroke in &scene.strokes {
-            for (i, &[x, y]) in stroke.iter().enumerate() {
-                let (x, y) = (f64::from(x), size.height - f64::from(y));
-                // SAFETY: owned geometry, null transform selects the identity.
-                unsafe {
-                    if i == 0 {
-                        CGMutablePath::move_to_point(Some(&path), std::ptr::null(), x, y);
-                    } else {
-                        CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), x, y);
-                    }
-                }
-            }
-        }
-        for (width, rgb) in [(6., [6, 16, 37]), (3., [199, 255, 69])] {
-            let line = CAShapeLayer::new();
-            line.setPath(Some(&path));
-            line.setFillColor(None);
-            line.setStrokeColor(Some(&color(rgb)));
-            line.setLineWidth(width);
-            root.addSublayer(&line);
-        }
-        let [left, top, width, height] = scene.label.map(f64::from);
-        let card = CALayer::new();
-        card.setFrame(frame(left, size.height - top - height, width, height));
-        card.setBackgroundColor(Some(&color(scene.background)));
-        card.setCornerRadius(12.);
-        card.setBorderWidth(1.);
-        card.setBorderColor(Some(&color([199, 255, 69])));
-        for (index, line) in scene.lines.iter().enumerate() {
-            let text = CATextLayer::new();
-            text.setFrame(frame(
-                8.,
-                height - 29. - 20. * index as f64,
-                width - 16.,
-                20.,
-            ));
-            text.setContentsScale(display.backingScaleFactor());
-            text.setFontSize(14.);
-            text.setForegroundColor(Some(&color(scene.text)));
-            text.setAlignmentMode(&NSString::from_str("center"));
-            text.setTruncationMode(&NSString::from_str("end"));
-            // SAFETY: CATextLayer accepts and retains this immutable NSString.
-            unsafe { text.setString(Some(&NSString::from_str(line))) };
-            card.addSublayer(&text);
-        }
-        root.addSublayer(&card);
+        paint(&root, size, display.backingScaleFactor(), scene)?;
         link.verify_position()?;
         panel.orderFrontRegardless();
         CATransaction::flush();
@@ -255,4 +290,33 @@ pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
         panel.orderOut(None);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measure_native_answer_text_before_presenting() {
+        autoreleasepool(|_| {
+            // Exercise real Core Animation font metrics offscreen. Never
+            // create an application, window or screen capture in this test.
+            let sample = |width| crate::Scene {
+                strokes: Vec::new(),
+                label: [60, 140, width, 62],
+                lines: vec!["Washington, DC".into(), "1:44 AM".into()],
+                font_size: 20,
+                line_height: 31,
+                padding: 0,
+                text: [255; 3],
+                accent: crate::MINT,
+                background: None,
+            };
+            let size = NSSize::new(640., 480.);
+            for scale in [1., 2.] {
+                paint(&CALayer::new(), size, scale, sample(350)).unwrap();
+                assert!(paint(&CALayer::new(), size, scale, sample(24)).is_err());
+            }
+        });
+    }
 }

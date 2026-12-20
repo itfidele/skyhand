@@ -9,7 +9,6 @@ use std::time::Instant;
 pub(super) struct Experience {
     enabled: bool,
     shortcut_ready: bool,
-    toggled: bool,
     pub(super) preview: Option<String>,
     previewing: bool,
     active: Option<Sharing>,
@@ -89,7 +88,7 @@ impl Panel {
             || self.chat.clarification.is_some()
             || self.chat.allow_control
             || !self.task.read(cx).value().is_empty()
-            || self.experience.toggled
+            || self.stage.expanded
             || self.mic.is_some()
             || self.tracking.is_some()
             || self.editing.is_some()
@@ -113,7 +112,7 @@ impl Panel {
                 && skyhand_overlay::active();
         match event {
             Ready | Unavailable => self.experience.shortcut_ready = event == Ready,
-            Toggle | Exit if active => {
+            Exit if active => {
                 self.exit_session(cx);
                 let main = self.main;
                 if !cx.is_test() {
@@ -122,16 +121,16 @@ impl Panel {
                     });
                 }
             }
-            Toggle => {
-                self.experience.toggled = true;
-                if !self.locked {
-                    self.page = Page::Tasks;
-                    let main = self.main;
-                    let focus = self.task.focus_handle(cx);
-                    cx.defer(move |cx| {
-                        let _ = main.update(cx, |_, w, cx| w.focus(&focus, cx));
-                    });
+            Toggle if self.chat.selecting => return,
+            Toggle if self.page == Page::Tasks && self.stage.expanded && self.compact_allowed() => {
+                self.stage.expanded = false;
+                if self.chat.draft.is_empty() {
+                    self.chat.target = None;
                 }
+                self.return_focus(cx);
+            }
+            Toggle => {
+                self.page = Page::Tasks;
                 self.open(cx);
             }
             Exit => return,
@@ -152,8 +151,8 @@ impl Panel {
         }
     }
     pub(super) fn end_experience(&mut self) {
-        self.experience.toggled = false;
         self.experience.preview = None;
+        self.clear_answer();
         self.stop_live();
         if self.experience.enabled {
             let _ = skyhand_overlay::control(Command::Exit);
@@ -200,6 +199,16 @@ impl Panel {
         }
         let text = skyhand_brains::commands::addressed(text.trim()).0;
         let lower = text.to_ascii_lowercase();
+        if matches!(
+            lower.trim_end_matches('.'),
+            "hide answer" | "dismiss answer" | "clear answer"
+        ) {
+            self.clear_answer();
+            self.stage.expanded = false;
+            self.heard.clear();
+            cx.notify();
+            return true;
+        }
         let result = if matches!(
             lower.trim_end_matches('.'),
             "end live" | "stop live" | "end live guide"
@@ -491,7 +500,7 @@ impl Panel {
         let pace = [0, 250, 750];
         let active = self.experience.active.is_some();
         let hint = if self.experience.shortcut_ready {
-            "Press the shortcut again or double Escape to exit. Keys also reach the active app."
+            "Press again to fold the typing bar. Double Escape ends the session. Keys also reach the active app."
         } else {
             "Global shortcuts unavailable. Check Input Monitoring."
         };
@@ -757,6 +766,37 @@ mod tests {
             assert!(p.overlay_command("Stop Live.", true, cx));
             assert!(!generation.load(Ordering::Acquire));
             assert!(p.sent.borrow().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn shortcut_pauses_the_active_request_once_and_preserves_the_draft(cx: &mut TestAppContext) {
+        let (panel, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        panel.update(cx, |p, cx| {
+            p.chat.thread = Some(23);
+            p.jobs = vec![Record {
+                id: 23,
+                updated: 32,
+                state: "running".into(),
+                task: Job {
+                    manual_resume: true,
+                    ..Default::default()
+                },
+            }];
+            p.shortcut(shortcuts::Event::Toggle, cx);
+            assert!(p.stage.expanded);
+            assert_eq!(
+                *p.sent.borrow(),
+                ["Compose(Target { id: 23, updated: 32 })"]
+            );
+            p.task.update(cx, |f, cx| f.set("What changed?".into(), cx));
+            p.draft_changed(cx);
+            p.shortcut(shortcuts::Event::Toggle, cx);
+            assert!(p.is_badge());
+            p.shortcut(shortcuts::Event::Toggle, cx);
+            assert_eq!(p.task.read(cx).value(), "What changed?");
+            assert_eq!(p.chat.target, Some(Target::from(&p.jobs[0])));
+            assert_eq!(p.sent.borrow().len(), 1);
         });
     }
 

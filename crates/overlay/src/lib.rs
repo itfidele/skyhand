@@ -13,9 +13,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod answer;
 mod drawing;
+mod placement;
 mod tutorial;
+pub use answer::show_answer;
 use drawing::Drawing;
+use placement::Answer;
 pub use tutorial::{active, annotate, annotate_guarded, control};
 
 #[cfg(target_os = "linux")]
@@ -26,6 +30,7 @@ mod mac;
 mod win;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Mark {
     x: i32,
     y: i32,
@@ -42,6 +47,61 @@ struct Mark {
 enum Request {
     Pointer(Mark),
     Tutorial(Drawing, tutorial::Controls),
+    Answer(Answer),
+}
+
+/// Tutorials and passive answers use the same input-transparent native surface.
+enum Visual {
+    Tutorial(Drawing),
+    Answer(Answer),
+}
+
+struct Scene {
+    strokes: Vec<Vec<[i32; 2]>>,
+    label: [i32; 4],
+    lines: Vec<String>,
+    font_size: i32,
+    line_height: i32,
+    padding: i32,
+    text: [u8; 3],
+    accent: [u8; 3],
+    background: Option<[u8; 3]>,
+}
+
+impl Visual {
+    fn layout(self, width: i32, height: i32, scale: f64) -> Result<Scene> {
+        let px = |n: i32| (f64::from(n) * scale).round() as i32;
+        match self {
+            Self::Tutorial(drawing) => {
+                let s = drawing.layout(width, height, scale)?;
+                Ok(Scene {
+                    strokes: s.strokes,
+                    label: s.label,
+                    lines: s.lines,
+                    font_size: px(14),
+                    line_height: px(20),
+                    padding: px(8),
+                    text: s.text,
+                    accent: [199, 255, 69],
+                    background: Some(s.background),
+                })
+            }
+            Self::Answer(answer) => {
+                let s = answer.layout(width, height, scale)?;
+                Ok(Scene {
+                    strokes: s.strokes,
+                    label: s.label,
+                    lines: s.lines,
+                    font_size: s.font_size,
+                    line_height: s.line_height,
+                    padding: 0,
+                    text: [255; 3],
+                    accent: MINT,
+                    background: None,
+                })
+            }
+        }
+    }
 }
 
 // Shared geometry for the native arrow and its two four-point stars.
@@ -214,6 +274,7 @@ pub fn target(
 }
 
 const VERIFY_POSITION: u8 = 2;
+const MAX_REQUEST: usize = 64 * 1024;
 
 /// The window may move during process startup or layout. The helper asks for
 /// permission before showing the guide, then acknowledges its presentation.
@@ -254,6 +315,7 @@ fn present(
     check()?;
     let mut data = serde_json::to_vec(request)?;
     data.push(b'\n');
+    ensure!(data.len() <= MAX_REQUEST, "Overlay request too large");
     let mut command = Command::new(std::env::current_exe()?);
     #[cfg(windows)]
     {
@@ -319,26 +381,37 @@ pub fn serve() -> Result<()> {
     let mut line = Vec::new();
     std::io::stdin()
         .lock()
-        .take(16384)
+        .take(MAX_REQUEST as u64)
         .read_until(b'\n', &mut line)?;
-    let mark = match serde_json::from_slice(&line)? {
-        Request::Pointer(mark) => mark,
-        Request::Tutorial(drawing, controls) => {
-            drawing.validate()?;
-            let link = Link::open(controls)?;
+    ensure!(
+        line.len() < MAX_REQUEST || line.ends_with(b"\n"),
+        "Incomplete overlay request"
+    );
+    let (drawing, link) = match serde_json::from_slice(&line)? {
+        Request::Pointer(mark) => {
+            ensure!(mark.speed.is_finite(), "invalid cursor speed");
             return std::cfg_select! {
-                target_os = "macos" => mac::draw(drawing, link),
-                windows => win::draw(drawing, link),
-                target_os = "linux" => linux::draw(drawing, link),
+                target_os = "macos" => mac::present(mark),
+                windows => win::present(mark),
+                target_os = "linux" => linux::present(mark),
                 _ => anyhow::bail!("native overlay unavailable"),
             };
         }
+        Request::Tutorial(drawing, controls) => {
+            drawing.validate()?;
+            let root = skyhand_core::store::home()?;
+            ensure!(controls.current(&root), "Tutorial cancelled");
+            (Visual::Tutorial(drawing), Link::new(Some((root, controls))))
+        }
+        Request::Answer(answer) => {
+            answer.validate()?;
+            (Visual::Answer(answer), Link::new(None))
+        }
     };
-    ensure!(mark.speed.is_finite(), "invalid cursor speed");
     std::cfg_select! {
-        target_os = "macos" => mac::present(mark),
-        windows => win::present(mark),
-        target_os = "linux" => linux::present(mark),
+        target_os = "macos" => mac::draw(drawing, link),
+        windows => win::draw(drawing, link),
+        target_os = "linux" => linux::draw(drawing, link),
         _ => anyhow::bail!("native overlay unavailable"),
     }
 }
@@ -346,26 +419,23 @@ pub fn serve() -> Result<()> {
 /// Exit on EOF, including a parent crash. A stalled accessibility provider can
 /// also block refreshes. Never leave a stale mark visible in that case.
 struct Link {
-    root: std::path::PathBuf,
-    controls: tutorial::Controls,
+    tutorial: Option<(std::path::PathBuf, tutorial::Controls)>,
     updates: mpsc::Receiver<()>,
     last: Instant,
 }
 impl Link {
-    fn open(controls: tutorial::Controls) -> Result<Self> {
-        let root = skyhand_core::store::home()?;
-        ensure!(controls.current(&root), "Tutorial cancelled");
+    fn new(tutorial: Option<(std::path::PathBuf, tutorial::Controls)>) -> Self {
         let (tx, updates) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut input = std::io::stdin().lock();
-            while input.read_exact(&mut [0]).is_ok() && tx.send(()).is_ok() {}
+            let mut pulse = [0];
+            while input.read_exact(&mut pulse).is_ok() && pulse == [1] && tx.send(()).is_ok() {}
         });
-        Ok(Self {
-            root,
-            controls,
+        Self {
+            tutorial,
             updates,
             last: Instant::now(),
-        })
+        }
     }
     fn alive(&mut self) -> bool {
         match self.updates.try_recv() {
@@ -373,7 +443,11 @@ impl Link {
             Err(mpsc::TryRecvError::Disconnected) => return false,
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        self.last.elapsed() < Duration::from_secs(2) && self.controls.current(&self.root)
+        self.last.elapsed() < Duration::from_secs(2)
+            && self
+                .tutorial
+                .as_ref()
+                .is_none_or(|(root, controls)| controls.current(root))
     }
 
     fn verify_position(&mut self) -> Result<()> {
@@ -382,7 +456,7 @@ impl Link {
             .recv_timeout(Duration::from_secs(2))
             .context("Guide window changed")?;
         self.last = Instant::now();
-        ensure!(self.alive(), "Tutorial cancelled");
+        ensure!(self.alive(), "Overlay cancelled");
         Ok(())
     }
 }

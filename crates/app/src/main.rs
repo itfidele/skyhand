@@ -1,9 +1,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod answer;
+mod badge;
 mod bar;
 mod chat;
 mod experience;
 mod field;
 mod native;
+mod position;
 mod selection;
 mod shortcuts;
 mod ui;
@@ -185,6 +188,7 @@ fn dispatch(req: Request, cancelled: &AtomicBool) -> Result<Status> {
 }
 
 struct Panel {
+    stage: badge::Stage,
     chat: chat::Chat,
     schedule_goal: Entity<Field>,
     experience: experience::Experience,
@@ -276,6 +280,7 @@ enum Cmd {
     SaveFilter,
     Example(&'static str),
     Compact,
+    Expand,
     Review(Target, bool),
 
     Login,
@@ -300,6 +305,7 @@ impl Panel {
         let (outbox, requests) =
             mpsc::channel::<(Request, Arc<AtomicBool>, async_channel::Sender<_>)>();
         let mut panel = Self {
+            stage: Default::default(),
             chat: Default::default(),
             schedule_goal: cx.new(|cx| Field::new("What should run automatically?", false, cx)),
             experience: Default::default(),
@@ -372,6 +378,7 @@ impl Panel {
         });
         std::thread::spawn(voice::prepare);
         cx.on_app_quit(|s, _| {
+            s.clear_answer();
             s.end_experience();
             s.end_voice_stream();
             if let Some(stop) = s.mic.take() {
@@ -538,10 +545,12 @@ impl Panel {
             })
         });
         self.busy = running || self.pending;
+        let mut finished = None;
         if let Some(result) = done
             && self.editing.is_none()
         {
             self.tracking = None;
+            finished = Some(Target::from(result));
             self.chat.thread = Some(result.id);
             self.choice = Some(result.id);
             if self.control.is_some() {
@@ -553,6 +562,7 @@ impl Panel {
         }
         self.jobs = status.jobs;
         self.continue_frame(cx);
+        self.reconcile_answer(finished, cx);
         self.schedules = status.schedules;
         // Keep the open task in place when newer ones arrive, so that nothing
         // moves under the pointer on its way to a button.
@@ -561,6 +571,7 @@ impl Panel {
     }
     /// Open the inbox at the first task that needs an answer.
     fn show_inbox(&mut self) {
+        self.clear_answer();
         self.page = Page::Inbox;
         self.choice = None;
         self.choice = self.picked().map(|i| self.jobs[i].id);
@@ -715,6 +726,10 @@ impl Panel {
             self.status.clear();
         }
         let main = self.main;
+        self.clear_answer();
+        if self.page == Page::Tasks {
+            self.begin_typing(cx);
+        }
         let focus = (self.page == Page::Tasks).then(|| self.task.focus_handle(cx));
         cx.defer(move |cx| {
             cx.activate(true);
@@ -730,6 +745,8 @@ impl Panel {
     /// The indicator lives on the bar during a task and otherwise on the
     /// main window. Losing that window ends sharing, even during setup.
     fn indicator_hidden(&mut self, cx: &mut Context<Self>) {
+        self.stage.hidden = true;
+        self.clear_answer();
         if !self.chat.selecting && self.mic.is_some() {
             self.end_listening(cx);
             self.status = "Microphone off.".into();
@@ -742,7 +759,15 @@ impl Panel {
     }
     fn compact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Tasks;
-        window.focus(&self.task.focus_handle(cx), cx);
+        self.clear_answer();
+        self.stage.expanded = false;
+        if self.chat.draft.is_empty()
+            && self.chat.region.is_none()
+            && self.chat.frame_pending.is_none()
+        {
+            self.chat.target = None;
+        }
+        window.focus(&self.focus, cx);
         cx.notify();
     }
     fn cancel_requests(&mut self) {
@@ -752,6 +777,8 @@ impl Panel {
         self.pending = false;
     }
     fn cancel_local(&mut self, cx: &mut Context<Self>) {
+        self.clear_answer();
+        self.stage.expanded = false;
         self.cancel_requests();
         self.cancel_selection(cx);
         self.chat = Default::default();
@@ -954,6 +981,7 @@ impl Panel {
             Ok(Voice::Ready) => ear.ready = true,
             Ok(Voice::Speech) => {
                 ear.words = Some(String::new());
+                self.clear_answer();
                 self.utterances
                     .push_back((self.voice_target(), Instant::now()));
                 // Nothing may act until it is clear what the user wants.
@@ -1042,9 +1070,12 @@ impl Panel {
         self.speech_ms = start.elapsed().as_millis() as u64;
         if !words.sure && !matches!(spoken(text), Spoken::Stop | Spoken::Halt | Spoken::Wait) {
             self.uncertain(text, cx);
+            self.stage.expanded = true;
             return;
         }
-        self.message(text, true, target, cx);
+        if !self.message(text, true, target, cx) && !self.heard.is_empty() {
+            self.stage.expanded = true;
+        }
     }
     /// Go on with a task that waits for the user.
     fn resume(&mut self, cx: &mut Context<Self>) {
@@ -1056,8 +1087,9 @@ impl Panel {
                 .map_or_else(String::new, views::approval_prompt),
             Some(r) if r.state == "question" => r.task.question.clone().unwrap_or_default(),
             Some(r) => {
-                let (id, goal) = (r.id, r.task.goal.clone());
-                self.ask(Request::Resume(r.into()), cx, move |s, _| {
+                let (id, goal, target) = (r.id, r.task.goal.clone(), Target::from(r));
+                self.stage.expanded = false;
+                self.ask(Request::Resume(target), cx, move |s, _| {
                     s.tracking = Some(id)
                 });
                 goal
@@ -1080,6 +1112,7 @@ impl Panel {
             None => "Say the whole command in the selected mode, such as “Click Search”.".into(),
         };
         self.tracking = None;
+        self.stage.expanded = command.is_none();
         self.ask(
             Request::Replace {
                 target,
@@ -1125,11 +1158,26 @@ impl Panel {
         cx.notify();
     }
     fn command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        // Decide before dismissing any inline result, which may be the only
+        // reason the bar is open.
+        let cmd = if matches!(cmd, Cmd::Compact) && self.is_badge() {
+            Cmd::Expand
+        } else {
+            cmd
+        };
         if !matches!(cmd, Cmd::Refresh) {
+            self.clear_answer();
             self.status.clear();
         }
         match cmd {
+            Cmd::Expand => {
+                self.begin_typing(cx);
+                window.focus(&self.task.focus_handle(cx), cx);
+            }
             Cmd::Visit(page) => {
+                if page == Page::Tasks {
+                    self.stage.expanded = true;
+                }
                 if page == Page::Inbox {
                     self.show_inbox()
                 }
@@ -1233,6 +1281,7 @@ impl Panel {
                     self.chat.prompt = Some(chat::Prompt::Speech);
                     self.status = "Enable on-device speech recognition.".into();
                 } else {
+                    self.stage.expanded = true;
                     let (stop, heard) = self.record(cx, |stop, options, hear| {
                         voice::dictate(stop, options, hear)
                     });
@@ -1345,7 +1394,12 @@ impl Panel {
                 self.persist(cx);
                 self.status = "Blocked apps saved.".into();
             }
-            Cmd::Compact => self.compact(window, cx),
+            Cmd::Compact => {
+                self.compact(window, cx);
+                if self.is_badge() {
+                    self.return_focus(cx);
+                }
+            }
             Cmd::Review(target, approve) => {
                 if approve && (self.editing.is_some() || !self.task.read(cx).value().is_empty()) {
                     self.status = "Send or clear your reply first.".into();
@@ -1501,6 +1555,9 @@ fn toggle(order: &mut Vec<String>, id: String) {
 struct Art;
 impl AssetSource for Art {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "badge.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!("badge.svg"))));
+        }
         Ok(views::icon(path).map(|body|Cow::Owned(format!(r#"<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#).into_bytes())))
     }
     fn list(&self, _: &str) -> Result<Vec<SharedString>> {
@@ -1525,7 +1582,6 @@ fn main() -> Result<()> {
         commands(cx);
         cx.open_window(window_options(cx), front)
             .detach_and_log_err(cx);
-        cx.activate(true);
     });
     Ok(())
 }
@@ -1595,7 +1651,7 @@ fn commands(cx: &mut App) {
     });
     on::<StartTask>(cx, |s, w, cx| {
         // Elsewhere the task text is out of sight.
-        if s.page == Page::Tasks {
+        if s.page == Page::Tasks && !s.is_badge() {
             s.command(Cmd::Submit, w, cx)
         }
     });
@@ -1671,7 +1727,7 @@ fn commands(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Voice Control", VoiceControl),
             MenuItem::action("Dictate", Dictate),
-            MenuItem::action("Show Floating Bar", FloatingBar),
+            MenuItem::action("Toggle Typing Bar", FloatingBar),
         ]),
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
@@ -1683,12 +1739,15 @@ fn commands(cx: &mut App) {
 }
 
 fn window_options(cx: &App) -> WindowOptions {
-    let mut bounds = Bounds::centered(None, size(px(bar::WIDTH), px(bar::HEIGHT)), cx);
-    bounds.origin.y = px(60.);
+    let mut bounds = Bounds::centered(None, size(px(badge::WIDTH), px(badge::HEIGHT)), cx);
+    if let Some(display) = cx.primary_display() {
+        bounds.origin.y = display.visible_bounds().origin.y;
+    }
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         app_id: Some(skyhand_core::APP_ID.into()),
         kind: WindowKind::Floating,
+        focus: false,
         titlebar: None,
         window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
@@ -1720,6 +1779,8 @@ fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
         cx.observe_window_visibility(window, |s: &mut Panel, visibility, _, cx| {
             if !visibility.is_visible() {
                 s.indicator_hidden(cx);
+            } else {
+                s.stage.hidden = false;
             }
         })
         .detach();
@@ -1727,6 +1788,15 @@ fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
             .detach();
         cx.observe_window_activation(window, |s: &mut Panel, w, cx| {
             ui::Theme::sync(w, cx);
+            if !w.is_window_active()
+                && s.page == Page::Tasks
+                && s.stage.expanded
+                && s.chat.draft.is_empty()
+                && !s.chat.selecting
+                && s.compact_allowed()
+            {
+                s.compact(w, cx);
+            }
             // The user may be back from the system's privacy settings.
             if (s.page == Page::Permissions
                 || matches!(s.chat.prompt, Some(chat::Prompt::Access(_))))
@@ -1741,7 +1811,7 @@ fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
     });
     cx.set_global(Front(panel.downgrade()));
     ui::Theme::sync(window, cx);
-    window.focus(&panel.read(cx).task.focus_handle(cx), cx);
+    window.focus(&panel.read(cx).focus.clone(), cx);
     let weak = panel.downgrade();
     window.on_window_should_close(cx, move |window, cx| {
         let tray = weak
@@ -1802,8 +1872,22 @@ mod tests {
         });
     }
     #[gpui::test]
-    fn first_run_is_a_single_bar_without_a_provider(cx: &mut TestAppContext) {
+    fn first_run_shows_only_a_symbol_and_microphone_until_opened(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        cx.simulate_resize(size(px(badge::WIDTH), px(badge::HEIGHT)));
+        cx.run_until_parked();
+        for name in ["Ask Skyhand", "Skyhand", "Microphone"] {
+            let bounds = cx.debug_bounds(name).unwrap();
+            assert!(
+                bounds.left() >= px(0.)
+                    && bounds.right() <= px(badge::WIDTH)
+                    && bounds.bottom() <= px(badge::HEIGHT)
+            );
+        }
+        for name in ["Draw frame", "More", "Stop", "Send", "Activity", "Settings"] {
+            assert!(cx.debug_bounds(name).is_none());
+        }
+        click(cx, "Ask Skyhand");
         cx.simulate_resize(size(px(bar::WIDTH), px(bar::HEIGHT)));
         cx.run_until_parked();
         p.update(cx, |p, _| {
@@ -1831,6 +1915,55 @@ mod tests {
             assert!(cx.debug_bounds(hidden).is_none());
         }
     }
+    #[gpui::test]
+    fn badge_shows_listening_and_stops_the_right_operation(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        cx.simulate_resize(size(px(badge::WIDTH), px(badge::HEIGHT)));
+        p.update(cx, |p, cx| {
+            listening(p);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Listening").is_some());
+        assert!(cx.debug_bounds("More").is_none());
+        click(cx, "Turn off microphone");
+        p.update(cx, |p, cx| {
+            assert_eq!(*p.sent.borrow(), ["Listening(false)"]);
+            listening(p);
+            p.tracking = Some(7);
+            p.phase = Phase::Thinking;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Thinking").is_some());
+        let stop = cx.debug_bounds("Stop").unwrap();
+        assert!(stop.right() <= px(badge::WIDTH) && stop.bottom() <= px(badge::HEIGHT));
+        click(cx, "Stop");
+        p.update(cx, |p, _| {
+            assert!(p.mic.is_none() && p.tracking.is_none());
+            assert_eq!(
+                *p.sent.borrow(),
+                ["Listening(false)", "Stop", "Listening(false)"]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn collapse_preserves_the_draft_and_has_no_hidden_submit(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        click(cx, "Ask Skyhand");
+        cx.simulate_input("Find Save");
+        click(cx, "Collapse");
+        assert!(cx.debug_bounds("Draft").is_some());
+        assert!(cx.debug_bounds("Send").is_none());
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("Send").is_some());
+        p.update(cx, |p, cx| {
+            assert_eq!(p.task.read(cx).value(), "Find Save");
+            assert!(p.sent.borrow().is_empty());
+        });
+    }
+
     #[gpui::test]
     fn pointing_leaves_the_target_visible(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
@@ -2034,6 +2167,7 @@ mod tests {
     #[gpui::test]
     fn skills_and_servers_are_turned_on_by_hand(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        click(cx, "Ask Skyhand");
         let skill = |name: &str, source| Skill {
             name: name.into(),
             description: "é".repeat(200),
@@ -2070,6 +2204,7 @@ mod tests {
     #[gpui::test]
     fn a_paused_task_offers_to_continue(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        click(cx, "Ask Skyhand");
         p.update(cx, |p, cx| {
             p.phase = Phase::Paused;
             p.jobs = vec![record(7, "running", Job::default())];
@@ -2084,6 +2219,8 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("Continue").is_none());
+        assert!(cx.debug_bounds("Stop").is_some());
+        click(cx, "Ask Skyhand");
         assert!(cx.debug_bounds("Pause").is_some());
     }
     #[gpui::test]
@@ -2402,6 +2539,7 @@ mod tests {
     #[gpui::test]
     fn mode_limits_are_optional_and_can_be_reset(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        click(cx, "Ask Skyhand");
         for mode in [Mode::Control, Mode::Guide, Mode::Ask] {
             p.update(cx, |p, cx| {
                 p.obey(&sure(&format!("{} mode", mode.name())), cx);
@@ -2420,6 +2558,7 @@ mod tests {
     #[gpui::test]
     fn brain_picker(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        click(cx, "Ask Skyhand");
         click(cx, "More");
         click(cx, "Connections");
         p.update(cx, |p, _| assert!(p.page == Page::Brains));
@@ -2461,6 +2600,7 @@ mod tests {
         };
         cx.update(commands);
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        click(cx, "Ask Skyhand");
         p.update(cx, |p, cx| {
             p.sync(status(vec![record(2, "done"), record(1, "approval")]), cx)
         });
@@ -2488,6 +2628,7 @@ mod tests {
     #[gpui::test]
     fn inbox(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        click(cx, "Ask Skyhand");
         click(cx, "More");
         click(cx, "Activity");
         click(cx, "Ask Skyhand");
@@ -2583,6 +2724,7 @@ mod tests {
                 assert!(sent[0].contains(fragment), "{sent:?}");
             }
         });
+        click(cx, "Ask Skyhand");
         cx.simulate_input("Find Save");
         click(cx, "Send");
         p.update(cx, |p, cx| {
@@ -2645,6 +2787,7 @@ mod tests {
     #[gpui::test]
     fn typed_questions_hold_current_revision_before_answering(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        click(cx, "Ask Skyhand");
         p.update_in(cx, |p, w, cx| {
             p.jobs = vec![record(
                 57,
@@ -2743,6 +2886,7 @@ mod tests {
     #[gpui::test]
     fn vague_request_keeps_the_original_goal_and_waits_for_a_choice(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        click(cx, "Ask Skyhand");
         p.update_in(cx, |p, w, cx| {
             accessible(p);
             w.focus(&p.task.focus_handle(cx), cx);
@@ -2773,6 +2917,7 @@ mod tests {
     #[gpui::test]
     fn a_recurring_request_waits_for_a_click_and_never_runs_immediately(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        click(cx, "Ask Skyhand");
         p.update_in(cx, |p, w, cx| {
             accessible(p);
             w.focus(&p.task.focus_handle(cx), cx);

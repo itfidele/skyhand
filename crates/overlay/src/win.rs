@@ -1,6 +1,6 @@
 //! Win32 layered tool window. Only the small sprite area is repainted. No
 //! activation, input hooks, capture or real pointer movement is involved.
-use super::{Drawing, Link, Mark, arrived};
+use super::{Link, Mark, Scene, Visual, arrived};
 use anyhow::{Result, ensure};
 use std::{
     ptr::{null, null_mut},
@@ -16,7 +16,6 @@ use windows_sys::{
 };
 
 const CLEAR: u32 = 0xff00ff; // COLORREF uses BGR
-const LIME: u32 = 0x45ffc7;
 const NAVY: u32 = 0x251006;
 const STYLES: u32 =
     WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW;
@@ -66,22 +65,34 @@ impl Drop for Surface {
     }
 }
 
+fn display() -> (SIZE, f64) {
+    // SAFETY: This helper sets DPI awareness before creating any windows.
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let scale = (GetDpiForSystem() as f64 / 96.).clamp(1., 4.);
+        let size = SIZE {
+            cx: GetSystemMetrics(SM_CXSCREEN),
+            cy: GetSystemMetrics(SM_CYSCREEN),
+        };
+        (size, scale)
+    }
+}
+
 impl Surface {
-    fn new(large: bool, click: bool) -> Result<Self> {
+    fn new(screen: SIZE, scale: f64, scene: Option<&Scene>, click: bool) -> Result<Self> {
         // SAFETY: this dedicated thread has no prior windows. STATIC is a
         // system class. The hidden top-level popup has no owner or input.
         unsafe {
-            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let scale = (GetDpiForSystem() as f64 / 96.).clamp(1., 4.);
             let px = |v: i32| (f64::from(v) * scale).round() as i32;
+            let large = scene.is_some();
+            let answer = scene.is_some_and(|s| s.background.is_none());
             let size = if large {
-                let cx = GetSystemMetrics(SM_CXSCREEN);
-                let cy = GetSystemMetrics(SM_CYSCREEN);
+                let SIZE { cx, cy } = screen;
                 ensure!(
                     cx > 0 && cy > 0 && i64::from(cx) * i64::from(cy) <= 36_000_000,
-                    "Unsupported tutorial display size"
+                    "Unsupported overlay display size"
                 );
-                SIZE { cx, cy }
+                screen
             } else {
                 SIZE {
                     cx: px(520),
@@ -114,7 +125,7 @@ impl Surface {
             };
             let color = |[r, g, b]: [u8; 3]| u32::from_le_bytes([r, g, b, 0]);
             let ink = if large { NAVY } else { color(super::INK) };
-            let accent = if large { LIME } else { color(super::MINT) };
+            let accent = color(scene.map_or(super::MINT, |s| s.accent));
             let surface = Self {
                 click,
                 window,
@@ -133,18 +144,24 @@ impl Surface {
                 fine: CreatePen(PS_SOLID, px(1), ink),
                 ring: CreatePen(PS_SOLID, px(3), accent),
                 font: CreateFontW(
-                    -px(if click { 13 } else { 15 }),
+                    -scene.map_or_else(|| px(if click { 13 } else { 15 }), |s| s.font_size),
                     0,
                     0,
                     0,
-                    600,
+                    if answer { 500 } else { 600 },
                     0,
                     0,
                     0,
                     1,
                     0,
                     0,
-                    4,
+                    // Anti-aliasing directly onto the key color leaves a
+                    // magenta fringe. Answers have no opaque label behind them.
+                    u32::from(if answer {
+                        NONANTIALIASED_QUALITY
+                    } else {
+                        ANTIALIASED_QUALITY
+                    }),
                     0,
                     w!("Segoe UI"),
                 ),
@@ -278,10 +295,9 @@ impl Surface {
 }
 
 pub(crate) fn present(mark: Mark) -> Result<()> {
-    let surface = Surface::new(false, mark.click)?;
-    // SAFETY: metrics are queried in the same pixel coordinate system as the
-    // window. No OS cursor is requested.
-    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let (screen, scale) = display();
+    let surface = Surface::new(screen, scale, None, mark.click)?;
+    let (width, height) = (screen.cx, screen.cy);
     ensure!(
         width >= 320
             && height >= 240
@@ -357,9 +373,10 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
     }
 }
 
-pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
-    let surface = Surface::new(true, false)?;
-    let scene = drawing.layout(surface.size.cx, surface.size.cy, surface.scale)?;
+pub(crate) fn draw(drawing: Visual, mut link: Link) -> Result<()> {
+    let (screen, scale) = display();
+    let scene = drawing.layout(screen.cx, screen.cy, scale)?;
+    let surface = Surface::new(screen, scale, Some(&scene), false)?;
     let dest = POINT::default();
     let dc = surface.dc;
     let px = |v: i32| (f64::from(v) * surface.scale).round() as i32;
@@ -379,7 +396,7 @@ pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
         };
         ensure!(
             FillRect(dc, &area, surface.clear) != 0,
-            "Cannot clear tutorial"
+            "Cannot clear overlay"
         );
         for pen in [surface.edge, surface.ring] {
             SelectObject(dc, pen);
@@ -387,31 +404,57 @@ pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
                 let points: Vec<_> = stroke.iter().map(|&[x, y]| POINT { x, y }).collect();
                 ensure!(
                     Polyline(dc, points.as_ptr(), points.len() as i32) != 0,
-                    "Cannot draw tutorial"
+                    "Cannot draw overlay"
                 );
             }
         }
         let [x, y, w, h] = scene.label;
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SetDCBrushColor(dc, bgr(scene.background));
-        RoundRect(dc, x, y, x + w, y + h, px(24), px(24));
-        SetTextColor(dc, bgr(scene.text));
+        if let Some(background) = scene.background {
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, bgr(background));
+            RoundRect(dc, x, y, x + w, y + h, px(24), px(24));
+        }
         for (i, line) in scene.lines.iter().enumerate() {
             let line: Vec<_> = line.encode_utf16().collect();
-            let top = y + px(8) + px(20) * i as i32;
-            let mut text = RECT {
-                left: x + px(8),
-                top,
-                right: x + w - px(8),
-                bottom: top + px(20),
+            let count = line.len() as i32;
+            let top = y + scene.padding + scene.line_height * i as i32;
+            let draw = |dx, dy| {
+                let mut text = RECT {
+                    left: x + scene.padding + dx,
+                    top: top + dy,
+                    right: x + w - scene.padding + dx,
+                    bottom: top + scene.line_height + dy,
+                };
+                let align = if scene.background.is_some() {
+                    DT_CENTER | DT_END_ELLIPSIS
+                } else {
+                    DT_LEFT
+                };
+                DrawTextW(
+                    dc,
+                    line.as_ptr(),
+                    count,
+                    &mut text,
+                    align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                ) != 0
             };
-            DrawTextW(
-                dc,
-                line.as_ptr(),
-                line.len() as i32,
-                &mut text,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+            if scene.background.is_none() {
+                let mut extent = SIZE::default();
+                ensure!(
+                    GetTextExtentPoint32W(dc, line.as_ptr(), count, &mut extent) != 0
+                        && extent.cx <= w
+                        && extent.cy <= scene.line_height,
+                    "Cannot fit answer text"
+                );
+                SetTextColor(dc, bgr(super::INK));
+                for dy in -px(1)..=px(1) {
+                    for dx in -px(1)..=px(1) {
+                        draw(dx, dy);
+                    }
+                }
+            }
+            SetTextColor(dc, bgr(scene.text));
+            ensure!(draw(0, 0), "Cannot draw text");
         }
         ensure!(
             UpdateLayeredWindow(
@@ -425,7 +468,7 @@ pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
                 null(),
                 ULW_COLORKEY
             ) != 0,
-            "Cannot present tutorial"
+            "Cannot present overlay"
         );
         link.verify_position()?;
         ShowWindow(surface.window, SW_SHOWNOACTIVATE);

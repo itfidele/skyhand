@@ -473,6 +473,18 @@ mod tests {
     }
 
     #[test]
+    fn spoken_and_typed_location_followups_stay_read_only() {
+        for (text, goal) in [
+            ("What about London?", "What about London"),
+            ("Computer, what about London", "what about London"),
+            ("How about London", "How about London"),
+        ] {
+            assert_eq!(route(text, false), Route::FollowUp(goal.into()));
+            assert!(side_question(text));
+        }
+    }
+
+    #[test]
     fn side_questions_work_without_punctuation() {
         for text in [
             "Computer, what are you doing",

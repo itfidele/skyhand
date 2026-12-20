@@ -22,10 +22,21 @@ struct Response {
 
 impl Panel {
     pub(super) fn resize_panel(&mut self, h: f32, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat.height != h as u32 {
-            self.chat.height = h as u32;
+        self.fit_panel(WIDTH, h, window, cx);
+    }
+    pub(super) fn fit_panel(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let desired = (width as u32, height as u32);
+        if self.stage.size != desired {
+            let center = self.stage.size.0 != desired.0;
+            self.stage.size = desired;
             if !cx.is_test() {
-                window.resize(size(px(WIDTH), px(h)));
+                position::resize(window, cx, width, height, center);
             }
         }
     }
@@ -215,6 +226,12 @@ impl Panel {
         card
     }
     pub(super) fn bar(&mut self, t: Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if self.is_badge() {
+            if self.task.focus_handle(cx).is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
+            return self.badge(t, window, cx);
+        }
         let navy = rgb(NAVY);
         let mint = rgb(MINT);
         let active =
@@ -310,6 +327,9 @@ impl Panel {
                     t.muted
                 },
             ))
+            .when(self.compact_allowed(), |d| {
+                d.child(circle("Collapse", "fold", Cmd::Compact, rgba(0), t.muted))
+            })
             .child(circle(
                 "More",
                 "more",
@@ -467,7 +487,9 @@ impl Panel {
             .font_family(".SystemUIFont")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                if e.keystroke.key == "enter" && s.task.focus_handle(cx).is_focused(w) {
+                if e.keystroke.key == "escape" && s.compact_allowed() {
+                    s.command(Cmd::Compact, w, cx);
+                } else if e.keystroke.key == "enter" && s.task.focus_handle(cx).is_focused(w) {
                     s.command(Cmd::Submit, w, cx);
                 }
             }))

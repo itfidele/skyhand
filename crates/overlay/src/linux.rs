@@ -1,6 +1,6 @@
 //! An override-redirect X11 window, shaped to the visible marks. Its input
 //! region is empty, so the pointer and clicks pass straight through.
-use super::{Drawing, Link, Mark, arrived};
+use super::{Link, Mark, Scene, Visual, arrived};
 use anyhow::{Context, Result, ensure};
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics,
@@ -18,7 +18,6 @@ use x11rb::{
 };
 
 type Rgb = [u8; 3];
-const LIME: Rgb = [0xc7, 0xff, 0x45];
 const NAVY: Rgb = [0x06, 0x10, 0x25];
 const WHITE: Rgb = [0xff; 3];
 const WIDTH: i32 = 520;
@@ -59,36 +58,46 @@ struct Caption {
 
 impl Caption {
     fn render(text: &str, scale: f64, limit: i32, click: bool) -> Self {
+        let size = (if click { 13. } else { 15. } * scale) as f32;
+        Self::line(&mut FontSystem::new(), text, size, limit, false)
+    }
+
+    fn line(fonts: &mut FontSystem, text: &str, size: f32, limit: i32, answer: bool) -> Self {
         let mut caption = Self {
             width: 0,
             height: 0,
             alpha: Vec::new(),
         };
-        let mut fonts = FontSystem::new();
         // Shaping panics without any installed font. The arrow still helps.
         if text.is_empty() || fonts.db().faces().next().is_none() || limit < 1 {
             return caption;
         }
-        let size = (if click { 13. } else { 15. } * scale) as f32;
-        let mut buffer = Buffer::new(&mut fonts, Metrics::new(size, size * 1.3));
+        let mut buffer = Buffer::new(fonts, Metrics::new(size, size * 1.3));
         buffer.set_wrap(Wrap::None);
-        buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        if !answer {
+            buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        }
         buffer.set_size(Some(limit as f32), None);
-        let attrs = Attrs::new()
-            .family(Family::SansSerif)
-            .weight(Weight::SEMIBOLD);
+        let attrs = Attrs::new().family(Family::SansSerif).weight(if answer {
+            Weight::MEDIUM
+        } else {
+            Weight::SEMIBOLD
+        });
         buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Left));
-        buffer.shape_until_scroll(&mut fonts, false);
+        buffer.shape_until_scroll(fonts, false);
         let width = buffer
             .layout_runs()
             .map(|run| run.line_w)
             .fold(0., f32::max);
+        if answer && width > limit as f32 {
+            return caption;
+        }
         caption.width = (width.ceil() as i32).clamp(0, limit);
         caption.height = (size * 1.3).ceil() as i32;
         caption.alpha = vec![0; (caption.width * caption.height) as usize];
         let mut cache = SwashCache::new();
         let white = Color::rgb(255, 255, 255);
-        buffer.draw(&mut fonts, &mut cache, white, |x, y, w, h, color| {
+        buffer.draw(fonts, &mut cache, white, |x, y, w, h, color| {
             for y in y..y.saturating_add_unsigned(h) {
                 for x in x..x.saturating_add_unsigned(w) {
                     if (0..caption.width).contains(&x) && (0..caption.height).contains(&y) {
@@ -135,10 +144,12 @@ impl Frame {
             }
         }
     }
-    fn tutorial(scene: super::drawing::Scene, scale: f64, width: i32, height: i32) -> Result<Self> {
+    fn overlay(scene: Scene, scale: f64, width: i32, height: i32) -> Result<Self> {
         let px = |v: i32| (f64::from(v) * scale).round() as i32;
         let [l, t, w, h] = scene.label;
-        let (mut left, mut top, mut right, mut bottom) = (l, t, l + w, t + h);
+        let edge = if scene.background.is_none() { px(1) } else { 0 };
+        let (mut left, mut top, mut right, mut bottom) =
+            (l - edge, t - edge, l + w + edge, t + h + edge);
         for &[x, y] in scene.strokes.iter().flatten() {
             left = left.min(x - px(4)).max(0);
             top = top.min(y - px(4)).max(0);
@@ -148,7 +159,7 @@ impl Frame {
         let (width, height) = (right - left, bottom - top);
         ensure!(
             i64::from(width) * i64::from(height) <= 36_000_000,
-            "Tutorial target too large"
+            "Overlay target too large"
         );
         let row = (width as usize).div_ceil(32) * 4;
         let mut frame = Self {
@@ -166,7 +177,7 @@ impl Frame {
                 frame.mask[y as usize * row + x as usize / 8] |= 1 << (x % 8);
             }
         };
-        for (radius, color) in [(px(3), NAVY), (px(3) / 2, LIME)] {
+        for (radius, color) in [(px(3), NAVY), (px(3) / 2, scene.accent)] {
             for pair in scene.strokes.iter().flat_map(|line| line.windows(2)) {
                 let [x, y] = pair[0];
                 let [dx, dy] = [pair[1][0] - x, pair[1][1] - y];
@@ -183,11 +194,53 @@ impl Frame {
                 }
             }
         }
+        let mut fonts = FontSystem::new();
         let lines: Vec<_> = scene
             .lines
             .iter()
-            .map(|s| Caption::render(s, scale, w - px(16), false))
+            .map(|s| {
+                Caption::line(
+                    &mut fonts,
+                    s,
+                    scene.font_size as f32,
+                    w - 2 * scene.padding,
+                    scene.background.is_none(),
+                )
+            })
             .collect();
+        let Some(background) = scene.background else {
+            // X11 has a one-bit mask. Outline the inked glyphs first, then
+            // composite the antialiased text over that edge alone.
+            for (index, line) in lines.iter().enumerate() {
+                ensure!(
+                    line.alpha.iter().any(|&a| a > 64),
+                    "Cannot draw answer text"
+                );
+                let y =
+                    t + index as i32 * scene.line_height + (scene.line_height - line.height) / 2;
+                for (i, &alpha) in line.alpha.iter().enumerate() {
+                    if alpha > 64 {
+                        let x = l + i as i32 % line.width;
+                        let y = y + i as i32 / line.width;
+                        for dy in -edge..=edge {
+                            for dx in -edge..=edge {
+                                paint(x + dx, y + dy, super::INK);
+                            }
+                        }
+                    }
+                }
+                for (i, &alpha) in line.alpha.iter().enumerate() {
+                    if alpha > 0 {
+                        paint(
+                            l + i as i32 % line.width,
+                            y + i as i32 / line.width,
+                            blend(super::INK, scene.text, alpha),
+                        );
+                    }
+                }
+            }
+            return Ok(frame);
+        };
         let radius = px(12);
         for y in 0..h {
             for x in 0..w {
@@ -196,11 +249,14 @@ impl Frame {
                 if dx * dx + dy * dy > radius * radius {
                     continue;
                 }
-                let line = (y - px(8)).div_euclid(px(20));
+                let line = (y - scene.padding).div_euclid(scene.line_height);
                 let alpha = lines.get(line as usize).map_or(0, |c| {
-                    c.at(x - (w - c.width) / 2, y - px(8) - line * px(20))
+                    c.at(
+                        x - (w - c.width) / 2,
+                        y - scene.padding - line * scene.line_height,
+                    )
                 });
-                paint(x + l, y + t, blend(scene.background, scene.text, alpha));
+                paint(x + l, y + t, blend(background, scene.text, alpha));
             }
         }
         Ok(frame)
@@ -365,7 +421,7 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
     })
 }
 
-pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
+pub(crate) fn draw(drawing: Visual, mut link: Link) -> Result<()> {
     let (conn, index) = x11rb::connect(None).context("An X11 display is required")?;
     let screen = &conn.setup().roots[index];
     let (w, h) = (
@@ -374,7 +430,7 @@ pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
     );
     let scale = scale(&conn);
     let scene = drawing.layout(w, h, scale)?;
-    let frame = Frame::tutorial(scene, scale, w, h)?;
+    let frame = Frame::overlay(scene, scale, w, h)?;
     link.verify_position()?;
     display(&conn, screen, &frame, |_| {
         arrived()?;
@@ -568,6 +624,32 @@ mod tests {
             assert!(frame.origin.0 >= 0 && frame.origin.0 + frame.size.0 <= 1280);
             let opaque: u32 = frame.mask.iter().map(|b| b.count_ones()).sum();
             assert!((8_000..12_000).contains(&opaque), "{opaque}");
+        }
+    }
+
+    #[test]
+    fn answer_keeps_gaps_transparent_while_stroking_each_glyph() {
+        let scene = Scene {
+            strokes: vec![vec![[15, 42], [85, 42]]],
+            label: [115, 30, 380, 62],
+            lines: vec!["Washington, DC".into(), "1:44 AM".into()],
+            font_size: 20,
+            line_height: 31,
+            padding: 0,
+            text: WHITE,
+            accent: crate::MINT,
+            background: None,
+        };
+        let frame = Frame::overlay(scene, 1., 640, 480);
+        if FontSystem::new().db().faces().next().is_none() {
+            assert!(frame.is_err());
+            return;
+        }
+        let frame = frame.unwrap();
+        let visible: u32 = frame.mask.iter().map(|b| b.count_ones()).sum();
+        assert!((500..9_000).contains(&visible));
+        for [r, g, b] in [WHITE, crate::MINT, crate::INK] {
+            assert!(frame.pixels.as_chunks::<4>().0.contains(&[b, g, r, 0]));
         }
     }
 }

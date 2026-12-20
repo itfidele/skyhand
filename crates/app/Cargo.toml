@@ -11,6 +11,7 @@ description = "A native desktop assistant for pointing to controls and performin
 skyhand-daemon = {path="../daemon"}
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "=0.3.0", features = ["font-kit","runtime_shaders"] }
+raw-window-handle = "0.6"
 anyhow.workspace = true
 skyhand-core.workspace = true
 skyhand-brains.workspace = true
