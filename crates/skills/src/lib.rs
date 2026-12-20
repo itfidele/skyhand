@@ -525,21 +525,43 @@ mod tests {
     fn a_shared_skill_is_listed_once() {
         let temp = tempfile::tempdir().unwrap();
         let (a, b) = (temp.path().join("a"), temp.path().join("b"));
-        fs::create_dir(&a).unwrap();
-        let dir = skill(&b, "one", "---\nname: one\n---\n");
-        skill(&b, "two", "---\nname: ONE\n---\n");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&dir, a.join("one")).unwrap();
+        let first = skill(&a, "one", "---\nname: one\n---\n");
+        let second = skill(&b, "two", "---\nname: ONE\n---\n");
         let roots = |prefix: &str| {
             vec![
                 (a.clone(), "Claude", String::new()),
                 (b.clone(), "Shared", prefix.into()),
             ]
         };
-        assert_eq!(scan(roots("")).len(), 1);
-        assert_eq!(scan(roots(""))[0].dir, dir.canonicalize().unwrap());
+        let shared = scan(roots(""));
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].dir, first.canonicalize().unwrap());
+        assert_eq!(shared[0].name, "one");
         // Plugins have names of their own.
-        assert!(scan(roots("kit:")).iter().any(|s| s.name == "kit:ONE"));
+        let namespaced = scan(roots("kit:"));
+        assert_eq!(namespaced.len(), 2);
+        assert_eq!(namespaced[0], shared[0]);
+        assert_eq!(namespaced[1].name, "kit:ONE");
+        assert_eq!(namespaced[1].dir, second.canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_skill_is_listed_once_even_with_a_plugin_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let linked = temp.path().join("linked");
+        let shared = temp.path().join("shared");
+        let dir = skill(&shared, "one", "---\nname: one\n---\n");
+        fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(&dir, linked.join("one")).unwrap();
+        let all = scan(vec![
+            (linked, "Claude", String::new()),
+            (shared, "Shared", "kit:".into()),
+        ]);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].dir, dir.canonicalize().unwrap());
+        assert_eq!(all[0].name, "one");
+        assert_eq!(all[0].source, "Claude");
     }
 
     #[test]
