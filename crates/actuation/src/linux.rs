@@ -114,8 +114,10 @@ pub(super) fn dispatch(
     check()?;
     match action {
         Action::OpenApp { name } => activate::activate(name, check),
-        Action::WebSearch { query } => activate::browse(&crate::search_url(query), None, check),
-        Action::OpenSite { site, browser } => activate::browse(site.url(), *browser, check),
+        Action::WebSearch { .. } | Action::OpenSite { .. } => {
+            let (url, browser) = crate::browser_destination(action)?;
+            activate::browse(&url, browser, check)
+        }
         Action::Click { id } => run(click(obs, *id, check, before_pixel)),
         Action::TypeText { text } => type_text(obs, text, check, before_pixel),
         Action::Key { key } => {

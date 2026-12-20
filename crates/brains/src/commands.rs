@@ -34,12 +34,19 @@ pub fn standalone(task: &Task) -> Result<Option<Action>> {
     if task.mode != Mode::Control {
         return Ok(None);
     }
-    let action = if let Some(query) = search(goal, &lower)? {
-        Action::WebSearch {
-            query: query.into(),
-        }
-    } else if let Some(action) = launch_action(goal) {
+    let action = if let Some(action) = launch_action(goal) {
         action
+    } else if let Some(query) = search(goal, &lower)? {
+        // Older saved commands can reach this point without going through
+        // the interactive router. Do not send an unrecognized destination
+        // to Google as part of the search text.
+        ensure!(
+            unquote(query).is_some() || !routing::has_destination(&query.to_ascii_lowercase()),
+            "Name a supported browser or put the literal search text in quotes."
+        );
+        Action::WebSearch {
+            query: unquote(query).unwrap_or(query).into(),
+        }
     } else if let Some(name) = strip(&lower, &["open ", "launch ", "switch to "]) {
         ensure!(!several(name), "{ONE_STEP}");
         ensure!(
@@ -561,7 +568,10 @@ fn acts(lower: &str) -> bool {
     )
     .is_some()
         || close_settings(lower)
-        || (lower.starts_with("go to ") || lower.starts_with("visit "))
+        || player_labels(lower).is_some()
+        || (lower.starts_with("go to ")
+            || lower.starts_with("visit ")
+            || lower.starts_with("search "))
             && launch_action(lower).is_some()
         || SCROLLS.iter().any(|(phrase, _)| *phrase == lower)
         || shortcut(lower).is_some()
@@ -589,12 +599,24 @@ fn search<'a>(goal: &'a str, lower: &str) -> Result<Option<&'a str>> {
             "google ",
             "look up ",
         ],
-    ) else {
+    )
+    .or_else(|| {
+        // “Search <name>” can also mean search inside an app. Only take the
+        // short form for an exact public destination already known to Skyhand.
+        rest.strip_prefix("search ").filter(|name| {
+            skyhand_core::Site::ALL.iter().any(|site| {
+                site.name()
+                    .eq_ignore_ascii_case(name.trim_end_matches('.').trim())
+            })
+        })
+    }) else {
         return Ok(None);
     };
     let query = goal[goal.len() - query.len()..].trim();
-    if let Some(quoted) = unquote(query) {
-        return Ok(Some(quoted));
+    // Preserve quotation marks until routing can distinguish a literal
+    // query from a reference to this page or another step.
+    if unquote(query).is_some() {
+        return Ok(Some(query));
     }
     let words = query.to_ascii_lowercase();
     ensure!(
@@ -784,6 +806,7 @@ pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
                 Action::Scroll { dy: *dy }
             }
             _ if let Some(keys) = shortcut(&lower) => Action::Key { key: keys.into() },
+            _ if let Some(labels) = player_labels(&lower) => player_click(obs, labels)?,
             _ if lower.starts_with("type ") => type_text(obs, goal[5..].trim())?,
             _ if implicit_click(goal) => Action::Click {
                 id: single(obs, lower.contains("button"), true)?.id,
@@ -913,6 +936,67 @@ fn is_button(el: &Element) -> bool {
         el.role.as_str(),
         "AXButton" | "AXPopUpButton" | "AXMenuButton" | "button" | "push button" | "toggle button"
     )
+}
+
+/// Match the desired *state* of the player. Never send a toggle key to a
+/// page or text field. Bare pause, stop and resume belong to Skyhand.
+fn player_labels(words: &str) -> Option<&'static [&'static str]> {
+    Some(match words.trim_end_matches(['.', '!']) {
+        "pause video" | "pause the video" | "pause playback" => {
+            &["Pause (k)", "Pause keyboard shortcut k"]
+        }
+        "play" | "play video" | "play the video" | "resume video" | "resume the video"
+        | "resume playback" => &["Play (k)", "Play keyboard shortcut k"],
+        "full screen"
+        | "fullscreen"
+        | "enter full screen"
+        | "go full screen"
+        | "make the video full screen" => &["Full screen (f)", "Full screen keyboard shortcut f"],
+        "exit full screen" | "exit fullscreen" | "leave full screen" => &[
+            "Exit full screen (f)",
+            "Exit full screen keyboard shortcut f",
+        ],
+        "speed up the video" | "speed up video" | "increase playback speed" => {
+            &["Increase playback speed 0.05"]
+        }
+        _ => return None,
+    })
+}
+
+fn player_click(obs: &Observation, labels: &[&str]) -> Result<Action> {
+    let app = obs.app.trim().to_ascii_lowercase();
+    let app = app.strip_suffix(".exe").unwrap_or(&app);
+    ensure!(
+        obs.window != 0
+            && (skyhand_core::Browser::parse(app).is_some()
+                || matches!(app, "msedge" | "firefox-esr")),
+        "Bring the browser video to the front."
+    );
+    let frame = obs.frame.context("Cannot verify the player window.")?;
+    let mut buttons = obs.elements.iter().filter(|el| {
+        is_button(el)
+            && labels
+                .iter()
+                .any(|label| label.eq_ignore_ascii_case(el.label.trim()))
+    });
+    let el = buttons
+        .next()
+        .context("Show the video controls and try again.")?;
+    ensure!(
+        buttons.next().is_none() && obs.elements.iter().filter(|e| e.id == el.id).count() == 1,
+        "More than one player control matches."
+    );
+    ensure!(
+        !el.secure
+            && el.w > 0
+            && el.h > 0
+            && el.x >= frame.x
+            && el.y >= frame.y
+            && i64::from(el.x) + i64::from(el.w) <= i64::from(frame.x) + i64::from(frame.w)
+            && i64::from(el.y) + i64::from(el.h) <= i64::from(frame.y) + i64::from(frame.h),
+        "Show the video controls and try again."
+    );
+    Ok(Action::Click { id: el.id })
 }
 
 fn clickable(el: &Element) -> bool {
@@ -1302,6 +1386,106 @@ mod tests {
     }
 
     #[test]
+    fn video_commands_click_only_the_requested_visible_player_button() {
+        let mut obs = Observation {
+            app: "Google Chrome".into(),
+            window: 8,
+            frame: Some(skyhand_core::WindowFrame {
+                x: 10,
+                y: 20,
+                w: 900,
+                h: 600,
+                display: 1,
+            }),
+            elements: vec![Element {
+                id: 7,
+                role: "AXButton".into(),
+                x: 40,
+                y: 300,
+                w: 48,
+                h: 40,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (goal, label) in [
+            ("Pause the video", "Pause (k)"),
+            ("Pause playback", "Pause keyboard shortcut k"),
+            ("Play the video", "Play (k)"),
+            ("Resume the video", "Play keyboard shortcut k"),
+            ("Full screen", "Full screen (f)"),
+            ("Exit full screen", "Exit full screen keyboard shortcut f"),
+            ("Speed up the video", "Increase playback speed 0.05"),
+        ] {
+            obs.elements[0].label = label.into();
+            assert!(matches!(spoken(goal), Spoken::Run(_, Mode::Control)));
+            assert!(matches!(
+                route_with_model(goal, false, true),
+                Route::Run {
+                    mode: Mode::Control,
+                    commands: true,
+                    ..
+                }
+            ));
+            assert_eq!(
+                command(Mode::Control, goal, &obs).unwrap(),
+                Action::Click { id: 7 }
+            );
+        }
+        assert_eq!(route("Pause", false), Route::Pause);
+        assert_eq!(route("Stop", false), Route::Stop);
+        assert_eq!(route("Resume", false), Route::Resume);
+        assert!(matches!(
+            route("Pause the video?", false),
+            Route::Run {
+                mode: Mode::Ask,
+                ..
+            }
+        ));
+        obs.elements[0].label = "Play (k)".into();
+        let rejected =
+            |obs: &Observation| assert!(command(Mode::Control, "Pause the video", obs).is_err());
+        rejected(&obs);
+        obs.elements[0].label = "Pause (k) and buy".into();
+        rejected(&obs);
+        obs.elements[0].label = "Pause (k)".into();
+        let button = obs.elements[0].clone();
+        for invalid in [
+            Element {
+                w: 0,
+                ..button.clone()
+            },
+            Element {
+                y: 900,
+                ..button.clone()
+            },
+            Element {
+                secure: true,
+                ..button.clone()
+            },
+            Element {
+                role: "AXLink".into(),
+                ..button.clone()
+            },
+        ] {
+            rejected(&Observation {
+                elements: vec![invalid],
+                ..obs.clone()
+            });
+        }
+        rejected(&Observation {
+            app: "Notes".into(),
+            ..obs.clone()
+        });
+        obs.elements.push(Element {
+            id: 8,
+            label: "Pause keyboard shortcut k".into(),
+            ..button
+        });
+        rejected(&obs);
+    }
+
+    #[test]
     fn local_tutorial_selects_only_known_controls_and_never_clicks() {
         let obs = screen();
         let text = "Circle Search then box Settings then draw an arrow to Save";
@@ -1529,6 +1713,8 @@ mod tests {
                 "available events near me",
             ),
             ("Search for Café Zürich.", "Café Zürich"),
+            ("Search Facebook.", "Facebook"),
+            ("Search GOOGLE News", "GOOGLE News"),
             ("search google for salt and pepper", "salt and pepper"),
             ("Google what is 5 + 5?", "what is 5 + 5?"),
             ("Look up “read and then click”", "read and then click"),

@@ -83,6 +83,8 @@ fn contextual(words: &str) -> bool {
             | "repeat that"
             | "same again"
             | "tell me more"
+            | "say more"
+            | "more details"
             | "why"
             | "how so"
             | "what next"
@@ -158,11 +160,20 @@ fn guidance(words: &str) -> bool {
 
 fn question(words: &str) -> bool {
     let first = words.split_whitespace().next().unwrap_or_default();
+    // A transcript may omit the question mark and use either apostrophe.
+    // Recognize whole words so a possessive name is still just a name.
+    if let Some((stem, suffix)) = first.split_once(['\'', '’'])
+        && matches!(
+            stem,
+            "what" | "why" | "how" | "who" | "when" | "where" | "which"
+        )
+        && matches!(suffix, "s" | "d" | "ll" | "re" | "ve")
+    {
+        return true;
+    }
     matches!(
         first,
         "what"
-            | "what's"
-            | "what’s"
             | "why"
             | "how"
             | "who"
@@ -228,11 +239,22 @@ pub fn side_question(text: &str) -> bool {
     let said = request(text).0;
     let lower = said.trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
     let words = turn(&lower);
-    let words = strip(words, &["and ", "then ", "now "]).unwrap_or(words);
+    let and = words.starts_with("and ");
+    let words = strip(words, &["and ", "then ", "now "])
+        .unwrap_or(words)
+        .trim_start();
     said.ends_with('?')
         || question(words)
         || informational(words)
         || matches!(words, "explain" | "say more" | "more details")
+        // “And Venus” is a topic, not permission to revise a live plan.
+        // Keep commands like “and click Save” on the existing action path.
+        || and
+            && (1..=4).contains(&words.split_whitespace().count())
+            && !imperative(words)
+            && !contextual(words)
+            && !words.starts_with("search ")
+            && matches!(spoken(words), Spoken::Unknown)
 }
 
 /// Common imperatives can request input even with just a short label.
@@ -334,6 +356,63 @@ pub fn route(text: &str, framed: bool) -> Route {
     route_with_model(text, framed, false)
 }
 
+pub(super) fn has_destination(lower: &str) -> bool {
+    lower.split_whitespace().any(|word| {
+        matches!(
+            word,
+            "in" | "on"
+                | "into"
+                | "inside"
+                | "within"
+                | "using"
+                | "via"
+                | "through"
+                | "from"
+                | "with"
+                | "at"
+        )
+    })
+}
+
+/// A web lookup is independent of the foreground window only when the user
+/// supplied the entire query. Leave destinations, references and follow-on
+/// instructions for the planner. Never discard words to get a simpler query.
+pub(super) fn independent_lookup(query: &str) -> bool {
+    if let Some(literal) = super::unquote(query) {
+        return !literal.trim().is_empty()
+            && literal.len() <= 500
+            && !literal.contains(['"', '“', '”']);
+    }
+    const REFERENCE: &[&str] = &[
+        "here", "there", "this", "that", "these", "those", "it", "them", "my", "our", "current",
+    ];
+    const SURFACE: &[&str] = &[
+        "selected",
+        "highlighted",
+        "clipboard",
+        "field",
+        "box",
+        "bar",
+        "page",
+        "window",
+        "tab",
+        "screen",
+    ];
+    const CLAUSE: &[&str] = &[
+        "no", "not", "never", "dont", "don't", "don’t", "without", "instead", "but", "and", "then",
+        "or",
+    ];
+    let lower = query.to_ascii_lowercase();
+    !lower.is_empty()
+        && lower.len() <= 500
+        && !lower.contains([',', ';', '?', '!', '.', '"', '“', '”'])
+        && !contextual(&lower)
+        && !has_destination(&lower)
+        && !lower.split_whitespace().any(|word| {
+            REFERENCE.contains(&word) || SURFACE.contains(&word) || CLAUSE.contains(&word)
+        })
+}
+
 /// When a model is available, it can select a field and verify a search.
 /// Quoted dictation remains literal. Never feed an indirect typing request
 /// to the single-step typist just because a model is unavailable.
@@ -393,6 +472,16 @@ pub fn route_with_model(text: &str, framed: bool, model_ready: bool) -> Route {
         return run(body, Mode::Control, true);
     }
     // Literal queries and questions can themselves contain scheduling words.
+    if matches!(
+        super::launch_action(body),
+        Some(skyhand_core::Action::OpenSite { query: Some(_), .. })
+    ) {
+        return if said.ends_with('?') && !polite {
+            run(body, Mode::Ask, false)
+        } else {
+            run(body, Mode::Control, !framed)
+        };
+    }
     let query = super::search(body, words);
     let asking = question(words);
     if !asking
@@ -448,10 +537,10 @@ pub fn route_with_model(text: &str, framed: bool, model_ready: bool) -> Route {
     if said.ends_with('?') && !polite {
         return run(body, Mode::Ask, false);
     }
-    if !matches!(query, Ok(None)) {
-        return run(body, Mode::Control, !model_ready && query.is_ok());
+    if let Ok(Some(query)) = query {
+        return run(body, Mode::Control, !framed && independent_lookup(query));
     }
-    if words.starts_with("search ") {
+    if query.is_err() || words.starts_with("search ") {
         // A bare search may refer to the page, current app, or a website.
         return run(body, Mode::Control, false);
     }
@@ -469,8 +558,6 @@ mod tests {
     #[test]
     fn model_routing_preserves_direct_actions_and_interprets_typing_or_search() {
         for goal in [
-            "Search Facebook",
-            "Search for local events",
             "Use this field to search for Google News",
             "Type in the field and search for Google News",
             "TYPE hello into this box",
@@ -520,6 +607,75 @@ mod tests {
                 route_with_model(text, false, true),
                 Route::Run { mode: Ask, .. }
             ));
+        }
+    }
+
+    #[test]
+    fn plain_web_lookups_never_need_the_current_page_or_a_model() {
+        use skyhand_core::{Action, Task};
+        for (text, expected) in [
+            ("Search for Facebook", "Facebook"),
+            ("Search Facebook.", "Facebook"),
+            ("Please search for local events", "local events"),
+            ("Computer, search for news.", "news"),
+            ("Search for Café  Zürich", "Café  Zürich"),
+            ("Look up “read and then click”", "read and then click"),
+            ("Could you search the web for jazz?", "jazz"),
+            ("Open Google and search for nearby parks", "nearby parks"),
+        ] {
+            for model in [true, false] {
+                let Route::Run {
+                    goal,
+                    mode: Control,
+                    commands: true,
+                } = route_with_model(text, false, model)
+                else {
+                    panic!("Expected a standalone lookup for {text:?}");
+                };
+                let task = Task {
+                    goal,
+                    mode: Control,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    crate::commands::standalone(&task).unwrap(),
+                    Some(Action::WebSearch {
+                        query: expected.into()
+                    })
+                );
+                assert_eq!(
+                    route_with_model(text, true, model),
+                    run(&task.goal, Control, false)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn contextual_or_compound_searches_stay_with_the_planner() {
+        for text in [
+            "Search this page for Facebook",
+            "Search Mail for tickets",
+            "Search Notes",
+            "Search for this",
+            "Search for the selected text",
+            "Search for Facebook in the field",
+            "Search for a word on this page",
+            "Search for tickets using an unknown browser",
+            "Search for tickets then click Buy",
+            "Search for news and summarize the results",
+            "Search for news but don't open a browser",
+            "Search for news, then send the link",
+            "Search for updates. Click the first link",
+            "Search for tickets with Maps",
+            "Search for “maps” then open “Directions”",
+            "Search for pizza in Slack",
+        ] {
+            assert_eq!(
+                route_with_model(text, false, true),
+                run(text, Control, false),
+                "{text}"
+            );
         }
     }
 
@@ -604,10 +760,46 @@ mod tests {
             ("What about London?", "What about London"),
             ("Computer, what about London", "what about London"),
             ("How about London", "How about London"),
+            ("And Venus", "And Venus"),
+            ("And New York.", "And New York"),
+            ("Say more", "Say more"),
+            ("More details", "More details"),
         ] {
             assert_eq!(route(text, false), Route::FollowUp(goal.into()));
             assert!(side_question(text));
         }
+    }
+
+    #[test]
+    fn conversational_questions_do_not_authorize_input() {
+        for text in [
+            "Who's the presenter",
+            "When’s the next meeting",
+            "How’s this different",
+            "What're the options",
+            "Who’ll read this",
+            "How'd the first one work",
+        ] {
+            assert!(side_question(text), "{text}");
+            for ready in [true, false] {
+                assert_eq!(route_with_model(text, false, ready), run(text, Ask, false));
+            }
+        }
+        for text in [
+            "And click Save",
+            "And open YouTube",
+            "And send it",
+            "And use the other one",
+            "And change the title",
+            "And type Venus",
+        ] {
+            assert_eq!(route(text, false), Route::FollowUp(text.into()));
+            assert!(!side_question(text), "{text}");
+        }
+        assert_eq!(
+            route("Can you open YouTube?", false),
+            run("open YouTube", Control, true)
+        );
     }
 
     #[test]

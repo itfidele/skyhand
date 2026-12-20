@@ -1,11 +1,13 @@
 //! A direct launch can use only a known destination or browser. Parse the
 //! entire request before returning an action, including any browser choice.
-use super::{routing::request, strip, turn};
+use super::{
+    routing::{independent_lookup, request},
+    strip, turn, unquote,
+};
 use skyhand_core::{Action, Browser, Site};
 
-#[derive(Clone, Copy)]
 enum Launch {
-    Site(Site, Option<Browser>),
+    Site(Site, Option<Browser>, Option<String>),
     App(Browser),
 }
 
@@ -35,7 +37,7 @@ fn site(name: &str) -> Option<Site> {
     })
 }
 
-fn words(text: &str) -> Option<String> {
+fn words(text: &str) -> Option<&str> {
     if text.len() > 8192 || text.chars().any(char::is_control) {
         return None;
     }
@@ -43,17 +45,16 @@ fn words(text: &str) -> Option<String> {
     if said.ends_with('?') && !polite {
         return None;
     }
-    let body = said.trim_end_matches(['.', '!', '?', ',']).trim_end();
-    Some(body.to_ascii_lowercase())
+    Some(said.trim_end_matches(['.', '!', '?', ',']).trim_end())
 }
 
+const BROWSER_SEPARATORS: [&str; 4] = [" in ", " using ", " with ", " on "];
+
 fn browser_choice(target: &str) -> Option<(Site, &str)> {
-    [" in ", " using ", " with ", " on "]
-        .into_iter()
-        .find_map(|separator| {
-            let (name, choice) = target.split_once(separator)?;
-            Some((site(name.trim())?, choice.trim()))
-        })
+    BROWSER_SEPARATORS.into_iter().find_map(|separator| {
+        let (name, choice) = target.split_once(separator)?;
+        Some((site(name.trim())?, choice.trim()))
+    })
 }
 
 /// Don't reinterpret an unsupported site request as the name of an app.
@@ -67,7 +68,94 @@ pub(super) fn invalid_app_target(target: &str) -> bool {
         })
 }
 
-fn direct(words: &str) -> Option<Launch> {
+// Distinguish an explicit default browser from an unsupported browser.
+fn selected_browser(choice: &str) -> Option<Option<Browser>> {
+    Some(match choice {
+        "a browser"
+        | "any browser"
+        | "any web browser"
+        | "my browser"
+        | "the browser"
+        | "browser"
+        | "default browser"
+        | "default web browser"
+        | "the default browser"
+        | "my default browser" => None,
+        _ => Some(Browser::parse(
+            choice.strip_suffix(" browser").unwrap_or(choice),
+        )?),
+    })
+}
+
+fn engine(name: &str) -> Option<Site> {
+    site(name.trim()).filter(|s| matches!(s, Site::YouTube | Site::Google))
+}
+
+/// “Search YouTube in Safari for …” and “Open YouTube in Safari and
+/// search for …” both name a single destination, with no intermediate input.
+fn search_prefix(lower: &str) -> Option<(Option<Site>, Option<&str>, &str)> {
+    if let Some(query) = strip(lower, &["search for ", "look up "]) {
+        return Some((None, None, query));
+    }
+    if let Some(query) = strip(lower, &["search the web for ", "google "]) {
+        return Some((Some(Site::Google), None, query));
+    }
+    let (target, query) = if let Some(rest) = strip(lower, &["search on ", "search "]) {
+        rest.split_once(" for ")?
+    } else {
+        strip(lower, &["open ", "go to "])?.split_once(" and search for ")?
+    };
+    if let Some((site @ (Site::YouTube | Site::Google), choice)) = browser_choice(target) {
+        Some((Some(site), Some(choice), query))
+    } else {
+        Some((Some(engine(target)?), None, query))
+    }
+}
+
+/// Peel off only complete destinations. Any remaining reference, second
+/// destination or instruction must keep the lookup out of the local path.
+fn targeted_search(body: &str, lower: &str) -> Option<Launch> {
+    let (mut destination, prefix, raw) = search_prefix(lower)?;
+    let start = lower.len() - raw.len();
+    let suffix = BROWSER_SEPARATORS.into_iter().find_map(|separator| {
+        let (query, suffix) = raw.rsplit_once(separator)?;
+        Some((query.trim_end(), selected_browser(suffix.trim())?))
+    });
+    if prefix.is_some() && suffix.is_some() {
+        return None;
+    }
+    let (mut query, browser) = match prefix {
+        Some(choice) => (raw, selected_browser(choice)?),
+        None => suffix.unwrap_or((raw, None)),
+    };
+    if destination.is_none()
+        && let Some((text, name)) = query.rsplit_once(" on ")
+        && let Some(site) = engine(name)
+    {
+        destination = Some(site);
+        query = text.trim_end();
+    } else if destination != Some(Site::YouTube) && prefix.is_none() && suffix.is_none() {
+        // Ordinary Google lookups keep their existing WebSearch behavior.
+        return None;
+    }
+    // ASCII case folding preserves byte positions, including non-ASCII text.
+    let query = body[start..start + query.len()].trim();
+    if !independent_lookup(query) {
+        return None;
+    }
+    Some(Launch::Site(
+        destination.unwrap_or(Site::Google),
+        browser,
+        Some(unquote(query).unwrap_or(query).to_owned()),
+    ))
+}
+
+fn direct(body: &str) -> Option<Launch> {
+    let lower = body.to_ascii_lowercase();
+    let words = lower.as_str();
+    if let Some(search) = targeted_search(body, words) {
+        return Some(search);
+    }
     if let Some(name) = strip(words, &["open ", "launch ", "switch to "])
         && let Some(app) = browser(name.trim())
     {
@@ -75,29 +163,21 @@ fn direct(words: &str) -> Option<Launch> {
     }
     let target = strip(words, &["open ", "launch ", "go to ", "visit "])?.trim();
     if let Some((site, choice)) = browser_choice(target) {
-        let browser = match choice {
-            "a browser"
-            | "any browser"
-            | "any web browser"
-            | "my browser"
-            | "the browser"
-            | "browser"
-            | "default browser"
-            | "default web browser"
-            | "the default browser"
-            | "my default browser" => None,
-            _ => Some(browser(choice.strip_suffix(" browser").unwrap_or(choice))?),
-        };
-        return Some(Launch::Site(site, browser));
+        let browser = selected_browser(choice).or_else(|| browser(choice).map(Some))?;
+        return Some(Launch::Site(site, browser, None));
     }
-    Some(Launch::Site(site(target)?, None))
+    Some(Launch::Site(site(target)?, None, None))
 }
 
 /// Recognize a complete browser or site launch without consulting a model.
 /// The caller must still enforce Control permission and normal safety checks.
 pub fn launch_action(text: &str) -> Option<Action> {
-    Some(match direct(&words(text)?)? {
-        Launch::Site(site, browser) => Action::OpenSite { site, browser },
+    Some(match direct(words(text)?)? {
+        Launch::Site(site, browser, query) => Action::OpenSite {
+            site,
+            browser,
+            query,
+        },
         Launch::App(browser) => Action::OpenApp {
             name: browser.name().into(),
         },
@@ -105,16 +185,18 @@ pub fn launch_action(text: &str) -> Option<Action> {
 }
 
 fn revise(previous: Launch, correction: &str) -> Option<Launch> {
-    let text = words(correction)?;
-    let text = turn(&text);
+    let body = words(correction)?;
+    let lower = body.to_ascii_lowercase();
+    let text = turn(&lower);
+    let start = body.len() - text.len();
     let text = text.strip_suffix(" instead").unwrap_or(text);
-    let next = direct(text).or_else(|| {
+    let next = direct(&body[start..start + text.len()]).or_else(|| {
         let choice = strip(text, &["use ", "try ", "in ", "using "])?;
         Some(Launch::App(browser(choice.trim())?))
     })?;
     Some(match (previous, next) {
         // “Open Google in any browser” → “Actually, open Chrome”.
-        (Launch::Site(site, _), Launch::App(app)) => Launch::Site(site, Some(app)),
+        (Launch::Site(site, _, query), Launch::App(app)) => Launch::Site(site, Some(app), query),
         (_, next) => next,
     })
 }
@@ -123,19 +205,28 @@ fn revise(previous: Launch, correction: &str) -> Option<Launch> {
 /// Only bind a recorded chain when every part is itself an unambiguous launch.
 pub fn corrected_launch(original: &str, correction: &str) -> Option<String> {
     let mut history = original.split("\nUser correction: ");
-    let initial = direct(&words(history.next()?)?)?;
+    let initial = direct(words(history.next()?)?)?;
     let previous = history.try_fold(initial, revise)?;
     Some(match revise(previous, correction)? {
         Launch::App(browser) => format!("Open {}", browser.name()),
-        Launch::Site(site, None) => format!("Open {}", site.name()),
-        Launch::Site(site, Some(browser)) => format!("Open {} in {}", site.name(), browser.name()),
+        Launch::Site(site, browser, query) => {
+            let mut goal = match query {
+                Some(query) => format!("Search for “{query}” on {}", site.name()),
+                None => format!("Open {}", site.name()),
+            };
+            if let Some(browser) = browser {
+                goal.push_str(" in ");
+                goal.push_str(browser.name());
+            }
+            goal
+        }
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::{Route, Spoken, route, spoken, standalone};
+    use crate::commands::{Route, Spoken, route, route_with_model, spoken, standalone};
     use skyhand_core::{Mode, Task};
 
     fn local(text: &str) -> Action {
@@ -185,7 +276,15 @@ mod tests {
                 matches!(spoken(text), Spoken::Run(_, Mode::Control)),
                 "{text}"
             );
-            assert_eq!(local(text), Action::OpenSite { site, browser }, "{text}");
+            assert_eq!(
+                local(text),
+                Action::OpenSite {
+                    site,
+                    browser,
+                    query: None
+                },
+                "{text}"
+            );
         }
         for text in [
             "open Chrome",
@@ -216,7 +315,8 @@ mod tests {
                 local(&fixed),
                 Action::OpenSite {
                     site: Site::Google,
-                    browser: Some(Browser::Chrome)
+                    browser: Some(Browser::Chrome),
+                    query: None,
                 }
             );
         }
@@ -232,6 +332,165 @@ mod tests {
             corrected_launch("open Chrome", "open Firefox").unwrap(),
             "Open Firefox"
         );
+    }
+
+    #[test]
+    fn targeted_lookups_keep_the_query_separate_from_the_destination() {
+        use Browser::*;
+        use Site::*;
+        for (text, site, browser, query) in [
+            ("Search YouTube for NASA Mars", YouTube, None, "NASA Mars"),
+            (
+                "Search YouTube for NASA Mars in Chrome.",
+                YouTube,
+                Some(Chrome),
+                "NASA Mars",
+            ),
+            (
+                "Please search for NASA Mars on YouTube in Safari",
+                YouTube,
+                Some(Safari),
+                "NASA Mars",
+            ),
+            (
+                "Search for NASA Mars using Firefox",
+                Google,
+                Some(Firefox),
+                "NASA Mars",
+            ),
+            (
+                "Search for tickets using Safari",
+                Google,
+                Some(Safari),
+                "tickets",
+            ),
+            (
+                "Search Google for Café  Zürich with Brave Browser",
+                Google,
+                Some(Brave),
+                "Café  Zürich",
+            ),
+            (
+                "Computer, search for “Life on Mars” on YouTube using Microsoft Edge.",
+                YouTube,
+                Some(Edge),
+                "Life on Mars",
+            ),
+            (
+                "Open YouTube and search for jazz in my default browser",
+                YouTube,
+                None,
+                "jazz",
+            ),
+            ("Search for jazz on YouTube", YouTube, None, "jazz"),
+            (
+                "Open YouTube in Firefox and search for jazz",
+                YouTube,
+                Some(Firefox),
+                "jazz",
+            ),
+            (
+                "Search YouTube in Safari for jazz",
+                YouTube,
+                Some(Safari),
+                "jazz",
+            ),
+            (
+                "Search for jazz on Google in Chrome",
+                Google,
+                Some(Chrome),
+                "jazz",
+            ),
+        ] {
+            assert!(
+                matches!(spoken(text), Spoken::Run(_, Mode::Control)),
+                "{text}"
+            );
+            assert_eq!(route_with_model(text, false, true), route(text, false));
+            assert!(matches!(
+                route(text, true),
+                Route::Run {
+                    mode: Mode::Control,
+                    commands: false,
+                    ..
+                }
+            ));
+            assert_eq!(
+                local(text),
+                Action::OpenSite {
+                    site,
+                    browser,
+                    query: Some(query.into())
+                },
+                "{text}"
+            );
+        }
+        let updated = corrected_launch(
+            "Search YouTube for NASA Mars in Chrome",
+            "Actually, use Safari instead.",
+        )
+        .unwrap();
+        assert_eq!(
+            local(&updated),
+            Action::OpenSite {
+                site: YouTube,
+                browser: Some(Safari),
+                query: Some("NASA Mars".into())
+            }
+        );
+    }
+
+    #[test]
+    fn ambiguous_lookups_cannot_fall_back_to_a_default_search() {
+        for goal in [
+            "Search YouTube for NASA Mars in Tor",
+            "Search for NASA Mars using Tor",
+            "Search for NASA Mars on YouTube in Tor",
+            "Search for tickets with Maps",
+            "Search for the selected text on YouTube in Chrome",
+            "Search for news on YouTube in Chrome then click Buy",
+            "Search YouTube for cats and open the video",
+            "Search Google for cats on YouTube",
+            "Search for NASA Mars on YouTube.evil.example",
+            "Search for jazz on Facebook in Edge",
+            "Search YouTube for cats using Chrome --incognito",
+            "Search YouTube for “ ” in Chrome",
+            "Search YouTube for this",
+            "Search YouTube for cats in Chrome in Safari",
+            "Search YouTube in Safari for cats in Chrome",
+            "Open YouTube in Safari and search for cats then click Buy",
+        ] {
+            assert_eq!(launch_action(goal), None, "{goal}");
+            assert!(
+                matches!(
+                    route_with_model(goal, false, true),
+                    Route::Run {
+                        commands: false,
+                        ..
+                    }
+                ),
+                "{goal}"
+            );
+            let task = Task {
+                goal: goal.into(),
+                mode: Mode::Control,
+                ..Default::default()
+            };
+            assert!(!matches!(standalone(&task), Ok(Some(_))), "{goal}");
+        }
+        for goal in [
+            "Search YouTube for Mars?",
+            "How do I search for jazz on YouTube in Safari?",
+        ] {
+            assert!(matches!(
+                route(goal, false),
+                Route::Run {
+                    mode: Mode::Ask,
+                    ..
+                }
+            ));
+            assert_eq!(launch_action(goal), None);
+        }
     }
 
     #[test]

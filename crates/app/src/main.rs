@@ -2695,11 +2695,12 @@ mod tests {
             accessible(p);
             listening(p);
             p.mode = Mode::Ask;
-            for phrase in [
-                "Search Facebook.",
-                "Type in the field and search for Google News.",
-                "Rearrange these columns.",
-                "Computer, search for news.",
+            for (phrase, local) in [
+                ("Search Facebook.", true),
+                ("Search for Facebook.", true),
+                ("Type in the field and search for Google News.", false),
+                ("Rearrange these columns.", false),
+                ("Computer, search for news.", true),
             ] {
                 let sent = say(p, phrase, cx);
                 assert_eq!(sent.len(), 3, "{sent:?}");
@@ -2707,7 +2708,7 @@ mod tests {
                 assert!(
                     start.starts_with("Start")
                         && start.contains("mode: Control")
-                        && start.contains("commands: false")
+                        && start.contains(&format!("commands: {local}"))
                         && start.contains("spoken: true"),
                     "{start}"
                 );

@@ -16,6 +16,9 @@
 
 <p align="center">
   <a href="https://skyhand.nexttek.io">Website</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#voice-control-in-a-browser">Browser walkthrough</a> ·
+  <a href="#feature-screenshots">Screenshots</a> ·
   <a href="#installation">Install</a> ·
   <a href="#first-task">First task</a> ·
   <a href="docs/interactive-sessions.md">Voice and typing</a> ·
@@ -23,25 +26,366 @@
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-Click the Skyhand symbol at the top of your screen to type, or choose the
-microphone to speak. Try `Where is the export button?` to highlight it.
-Type `Click Export` to ask Skyhand to click it. The first time a request needs
-desktop control, choose **Allow & remember**. Skyhand remembers your choice
-across restarts until you turn it off in **More → Permissions**.
+## How it works
 
-If you quit with voice control on, Skyhand resumes listening when you
-reopen the app and the microphone is available. Hide the bar to pause
-the microphone. Turn it off before quitting to keep it off next time.
-Previous requests stay in **More → Activity**. You can start a new command
-right away or interrupt work in progress with a follow-up.
+**Speak or type.** Leave the app you want to use in front. Choose the
+microphone to speak, or click the Skyhand symbol to type. Press **Enter** or
+choose the arrow to send. You can say the request directly, without a wake word.
+For voice, download the speech model when prompted. Leave the microphone
+on to give follow-up instructions.
 
-**Built-in commands work offline.** Start without an account, API key or model
-download. Add on-device dictation to speak your commands, or connect a local
-or cloud model for multi-step tasks.
+<p align="center">
+  <img src="assets/screenshots/badge.png" width="106" alt="Skyhand badge with the microphone ready">
+  <img src="assets/screenshots/listen.png" width="106" alt="Listening badge with a stop button">
+  <img src="assets/screenshots/working-badge.png" width="106" alt="Working badge with a stop button">
+</p>
 
-These instructions describe the current source. If your release has a
-different interface, [build from source](#build-from-source) to try the
-floating bar and [voice commands](docs/interactive-sessions.md).
+**Try switching apps by voice.** Say `Open Calculator`, wait for it to
+appear, then say `Switch to Safari` on a Mac. Choose **Allow & remember**
+once for computer control. The operating system also needs to grant access.
+Say `Stop` to cancel an action or `Stop listening` to turn off the microphone.
+
+### Voice control in a browser
+
+**Goal** — Find a close-up of Phobos for a class presentation and check
+the photo credit. Start with `Search Google for pictures of the moons of
+Mars`. Ask `Which result is from NASA?` Then ask Skyhand to show the best
+match before you tell it to open the link. Comparing results needs a model.
+
+The photo we found was [Phobos from 5,800 Kilometers](https://images.nasa.gov/details/PIA10367).
+Credit NASA/JPL-Caltech/University of Arizona.
+
+<p align="center">
+  <img src="assets/screenshots/nasa-photo.png" width="800" alt="NASA image library detail page for the close-up of Phobos, image PIA10367">
+</p>
+
+These are real Chrome screenshots. In this test Google asked for human
+verification. We opened NASA directly and helped with field focus, text
+entry and the final link. We tested speech separately. The
+[test notes](docs/browser-verification.md) explain which actions Skyhand completed.
+
+<details>
+<summary><strong>Search Google and ask follow-up questions on NASA pages</strong></summary>
+
+<img src="assets/screenshots/google-query.png" width="800" alt="Google search box with NASA Mars moons entered before submission">
+
+Skyhand submitted the search. If Google asks for verification, take over
+and finish the check yourself before giving another instruction.
+
+On [NASA’s Mars page](https://science.nasa.gov/mars/moons/), ask
+`How many moons does Mars have?` Skyhand answered “Mars has two moons,
+Phobos and Deimos.”
+
+<img src="assets/screenshots/chrome-mars.png" width="800" alt="NASA’s Mars Moons page in Chrome">
+
+Try `What about Venus?` With [NASA’s Venus facts](https://science.nasa.gov/venus/venus-facts/)
+open, Skyhand answered “Venus has zero moons.”
+
+<img src="assets/screenshots/chrome-venus.png" width="800" alt="NASA’s Venus facts in the same Chrome test window">
+
+</details>
+
+<details>
+<summary><strong>Filter photos, scroll and compare the results</strong></summary>
+
+In the [NASA Image and Video Library](https://images.nasa.gov/), search
+for Phobos with only **Images** selected. Skyhand toggled off video and
+audio after the browser test focused each checkbox.
+
+<img src="assets/screenshots/nasa-search.png" width="800" alt="Phobos entered in the NASA library with only Images selected">
+
+Say `Scroll down` to bring more results into view.
+
+<img src="assets/screenshots/nasa-results.png" width="800" alt="NASA image search results for Phobos before scrolling">
+
+Ask `Which photo shows the closer view of Phobos?` Skyhand picked the
+5,800 km view over the 6,800 km view. A highlight lets you check the
+suggestion before asking for a click.
+
+<img src="assets/screenshots/nasa-scroll.png" width="800" alt="Phobos image results after Skyhand scrolled the NASA page">
+
+</details>
+
+<details>
+<summary><strong>Search YouTube and control playback</strong></summary>
+
+Say `Search YouTube for NASA Mars helicopter in Chrome`. Substitute an
+installed browser such as Safari, Firefox or Edge. Ask to open the video
+by its visible title.
+
+<img src="assets/screenshots/youtube-results.png" width="800" alt="Live YouTube results for NASA Mars helicopter in Chrome">
+
+Try `Full screen`, `Pause the video`, `Resume the video` and
+`Exit full screen`. Saying just `Pause` pauses Skyhand.
+
+<img src="assets/screenshots/youtube-paused.png" width="800" alt="YouTube video paused in full screen around the 30 second mark">
+
+With **Settings → Playback speed** open and the increase button visible,
+say `Speed up the video`. In this player one step raised the speed to
+1.05×. Say `Close tab` once you have checked that the video tab is active.
+
+<img src="assets/screenshots/youtube-speed.png" width="800" alt="YouTube playback speed control at 1.05 times normal speed">
+
+</details>
+
+### Practice controls
+
+Open [the practice editor](docs/guide-practice.html) from your local
+checkout. It keeps changes in memory and simulates sending. Built-in
+pointing, clicking, typing and scrolling work without a planning model.
+
+<p align="center">
+  <img src="assets/screenshots/typed.png" width="620" alt="Typing Where is the Grid button? in the floating bar">
+</p>
+
+**1. See where Skyhand is looking.** Try `Where is the Grid button?` in the
+practice editor. Magic Mouse points to Grid and fades. With a model connected,
+ask `What does Preview do?` for an explanation beside the button.
+
+<p align="center">
+  <img src="assets/screenshots/magic-point.png" width="356" alt="Skyhand pointing at Grid in the practice editor">
+</p>
+<p align="center">
+  <img src="assets/screenshots/answer.png" width="702" alt="An outline around Preview with the answer Preview shows a copy of your note">
+</p>
+
+**2. Ask for an action.** Try `Click Preview`. When you first choose
+**Allow & remember**, Skyhand saves your control preference. Your operating
+system may also ask for access. You can take over with your mouse, interrupt
+by speaking or typing, or choose **Stop**.
+
+<p align="center">
+  <img src="assets/screenshots/magic-mouse.png" width="356" alt="Magic Mouse showing the click on Preview">
+</p>
+
+**3. Follow up.** If Skyhand needs more information, reply by voice, type in
+the bar or draw a frame around the item. You can also correct a request
+while Skyhand works.
+
+<p align="center">
+  <img src="assets/screenshots/question.png" width="620" alt="Skyhand asks which view to use and the user replies Use Grid, please">
+</p>
+
+### Feature screenshots
+
+These screenshots use the current macOS interface with sample requests,
+settings and progress. Open a section to see each step.
+
+<details>
+<summary><strong>Voice, typing and dictation</strong></summary>
+
+Press **Ctrl Shift Space** to open or fold the typing bar. The frame icon
+selects part of the window. The three dots open **More**.
+
+<img src="assets/screenshots/new-task.png" width="620" alt="Empty command bar with frame, collapse, More and microphone controls">
+
+Choose the microphone to give spoken instructions. The transcript shows
+what Skyhand heard. Turn the mic off to stop listening. If you quit with
+voice control on, it resumes when you reopen the app with microphone access.
+
+<img src="assets/screenshots/voice.png" width="620" alt="Voice control transcribing Open Facebook in Chrome">
+
+Use **Dictate** to put speech into the draft for review before sending.
+
+<img src="assets/screenshots/dictation.png" width="620" alt="Dictating indicator below the draft field">
+
+</details>
+
+<details>
+<summary><strong>Open a website, search the web or use a field</strong></summary>
+
+Say `Open Facebook` to visit the homepage directly. Say `Search for Facebook`
+to open Google results in your default browser. Skyhand handles both directly without
+reading the current page or calling a model. Say `Search YouTube for jazz in Safari`
+to send the search directly to YouTube instead.
+
+<img src="assets/screenshots/opening.png" width="144" alt="Opening indicator">
+
+<img src="assets/screenshots/search.png" width="620" alt="The complete request Search for Facebook ready to send">
+
+To search inside an app, point at the search field and name it in the
+request. With the local model, Skyhand can identify the field, focus it,
+enter the search terms and check the value before submitting.
+
+<img src="assets/screenshots/type-search.png" width="620" alt="A request to search this field for Google News">
+
+In the practice editor, try `Focus Practice note`, then
+`Type “Meet at the trailhead at 9 on Saturday.”` Next, say `Click Grid`.
+The counter records one edit and one click. Reload to start over.
+
+<img src="assets/screenshots/typed-note.png" width="608" alt="Practice note with the requested sentence, Skyhand’s typing pointer and one edit recorded">
+<img src="assets/screenshots/grid-on.png" width="608" alt="Grid enabled, showing ruled lines behind the same note and one recorded click">
+
+</details>
+
+<details>
+<summary><strong>Draw a frame and answer a question</strong></summary>
+
+Choose **Draw frame** and drag around the whole control in the active window.
+Release to select, or press **Escape** to cancel.
+
+<img src="assets/screenshots/picker.png" width="736" alt="Drawing an 82 by 60 frame around the Grid button while the rest of the practice editor is shaded">
+
+Ask `What is this?` or `Click this`. The frame limits what Skyhand can
+act on. Remove the frame with **×** before typing, scrolling or opening an app.
+
+<img src="assets/screenshots/frame.png" width="620" alt="What is this? with a selected frame and a remove button">
+
+If Skyhand asks which view you mean, draw around the button and choose
+**Use frame as answer**. You can also say or type the button name.
+
+<img src="assets/screenshots/answer-question.png" width="702" alt="A follow-up question beside the visible controls asks which view to open">
+<img src="assets/screenshots/reply-frame.png" width="620" alt="Use frame as answer button for a question about Grid or Outline">
+
+</details>
+
+<details>
+<summary><strong>On-screen answers, arrows and guided steps</strong></summary>
+
+Skyhand looks for space beside the relevant item. If the answer would
+cover something important, it can appear in a temporary reader. Use
+`Hide answer` to clear it, or **More → Activity** to read it again.
+
+<img src="assets/screenshots/answer-arrow.png" width="702" alt="An arrow points to Preview with a short explanation beside it">
+<img src="assets/screenshots/reader.png" width="620" alt="Temporary reader explaining Grid, with Ask Skyhand and Microphone buttons">
+
+Try `Circle Grid then box Outline then draw an arrow to Preview`. Say
+`Next step` or `Previous step` to move through the guide. The marks let
+clicks pass through to the app.
+
+<p>
+  <img src="assets/screenshots/tutorial-circle.png" width="236" alt="Step 1 of 3 circles Grid">
+  <img src="assets/screenshots/tutorial-box.png" width="236" alt="Step 2 of 3 boxes Outline">
+  <img src="assets/screenshots/tutorial-arrow.png" width="236" alt="Step 3 of 3 points to Preview">
+</p>
+
+You can also say `Underline Grid`, change a caption’s color or say
+`Clear annotations`.
+
+<p>
+  <img src="assets/screenshots/tutorial-underline.png" width="300" alt="An underlined Grid button">
+  <img src="assets/screenshots/tutorial-style.png" width="300" alt="The first tutorial step with a blue caption and white lettering">
+</p>
+
+</details>
+
+<details>
+<summary><strong>Interrupt, take over and continue</strong></summary>
+
+Open the badge to see what Skyhand is doing. Choose **Pause** to stop
+temporarily. Typing a correction pauses a running model request and keeps
+your reply with that request.
+
+<img src="assets/screenshots/working.png" width="620" alt="Working status with Pause and Stop available">
+<img src="assets/screenshots/interrupt.png" width="620" alt="Paused request with the draft correction Actually, use Outline">
+
+Move your mouse to take over. After two idle seconds Skyhand checks the
+target again and resumes if it still matches. For a keyboard takeover,
+manual pause or side question, review the window and choose **Continue**.
+
+<img src="assets/screenshots/mouse-badge.png" width="144" alt="Mouse busy badge">
+
+<img src="assets/screenshots/mouse-busy.png" width="620" alt="Mouse in use, resuming when idle">
+<img src="assets/screenshots/paused.png" width="620" alt="Answer about Grid and Outline with Continue available">
+
+</details>
+
+<details>
+<summary><strong>Control approval, permissions and safety stops</strong></summary>
+
+**Allow & remember** covers ordinary control across restarts. Review or
+turn off that choice in **More → Permissions**. The operating system
+manages its own switches.
+
+<img src="assets/screenshots/allow.png" width="620" alt="First control request for Click Grid with Allow and remember or Not now">
+<img src="assets/screenshots/permissions.png" width="620" alt="Saved computer control preference and macOS access for screen, accessibility, input, microphone and notifications">
+
+Sensitive actions can still require **Approve once** or **Deny**. In the
+practice editor, Send is a simulation. Check the named app and button.
+
+<img src="assets/screenshots/approval.png" width="620" alt="One-time review for clicking Send in the practice editor">
+
+Complete human verification yourself. If a page appears to give Skyhand
+instructions, switch to a trusted window before trying again. Use
+**Emergency stop** to lock control until you choose **Turn back on**.
+
+<img src="assets/screenshots/challenge.png" width="620" alt="Skyhand stops for possible human verification">
+<img src="assets/screenshots/unsafe.png" width="620" alt="Skyhand stops after detecting a possible instruction in page text">
+<img src="assets/screenshots/emergency.png" width="620" alt="Emergency stop has paused control, with a Turn back on button">
+
+</details>
+
+<details>
+<summary><strong>More, Activity and earlier replies</strong></summary>
+
+Choose **… → Activity** to find an earlier request, inspect its steps,
+review an approval or follow up. **Stop and hide** ends interactive work
+and turns off the microphone.
+
+<img src="assets/screenshots/more.png" width="500" alt="More menu with Activity, Connections, Extensions, Permissions, Settings and Stop and hide">
+<img src="assets/screenshots/inbox.png" width="620" alt="Activity showing completed requests, a pending Send approval and the Follow up button">
+
+</details>
+
+<details>
+<summary><strong>Local speech, model downloads and connections</strong></summary>
+
+Voice recognition and the optional local vision model download separately.
+The progress bar shows the current file, transferred bytes and a percentage
+when the total is known. Choose **Cancel** to stop a transfer.
+
+<img src="assets/screenshots/voice-setup.png" width="620" alt="One-time local speech model download prompt">
+<img src="assets/screenshots/model-setup.png" width="620" alt="Choice to download a local model or open Connections">
+<img src="assets/screenshots/download.png" width="620" alt="Language model download showing file 2 of 3, 64 percent complete and a Cancel button">
+
+In **More → Connections**, select an installed model or choose automatic
+selection. **Local only** prevents cloud requests and downloads. A cloud
+provider needs separate screen-sharing consent.
+
+<img src="assets/screenshots/connections.png" width="620" alt="Connections with Qwen3-VL pinned, an optional cloud provider and the Local only switch">
+
+</details>
+
+<details>
+<summary><strong>Voice, pointer, shortcuts and Live guidance settings</strong></summary>
+
+**More → Settings** lets you choose a microphone, adjust sensitivity, set
+cursor speed or change the shortcut. The **Move the system pointer** option
+is separate from Skyhand’s temporary Magic Mouse.
+
+<img src="assets/screenshots/settings.png" width="620" alt="General and pointer settings with cursor speed and scheduled idle time">
+<img src="assets/screenshots/voice-settings.png" width="620" alt="Local speech recognition, sensitivity, spoken results and microphone selection">
+<img src="assets/screenshots/control-settings.png" width="620" alt="Command shortcut, execution profile, system pointer movement and pause between steps">
+
+Optional **Gemini Live** provides read-only advice. Review screen and audio
+sharing before choosing **Start Live**. Select the window during the countdown.
+Choose **End Live** to stop sharing.
+
+<img src="assets/screenshots/live-settings.png" width="620" alt="Live guidance settings for screen sharing, other windows, audio and additional blocked apps">
+<img src="assets/screenshots/live.png" width="620" alt="Select window countdown with End Live available">
+
+</details>
+
+<details>
+<summary><strong>Skills, MCP servers and schedules</strong></summary>
+
+**More → Extensions** lists skills and MCP servers. Enable only the ones
+you trust. They stay out of the main bar.
+
+<img src="assets/screenshots/extensions.png" width="620" alt="Extensions showing an enabled sample proofreading skill and a disabled practice MCP server">
+
+Try `Every weekday at 8 AM open Google News`. Check the proposed time and
+request before choosing **Add schedule**. Use **More → Settings → Manage
+schedules** to view or remove a recurring request.
+
+<img src="assets/screenshots/schedule.png" width="620" alt="Confirmation for opening Google News at 8 AM on weekdays">
+<img src="assets/screenshots/schedules.png" width="620" alt="Schedule editor with a new Calendar request, a saved weekday rule and optional PDF sorting">
+
+</details>
+
+These examples show the current source. Some releases have an earlier
+interface. See [build from source](#build-from-source) and the
+[voice and typing guide](docs/interactive-sessions.md).
 
 ## Installation
 
@@ -127,14 +471,20 @@ The local parser requires a unique match.
 | `Scroll down` or `Scroll up one page` | Scroll the active window. |
 | `Open Calculator` | Bring the app forward or launch it if installed. |
 | `Open Facebook` | Open the Facebook homepage in your default browser. |
+| `Search for Facebook` | Open a web search without consulting the current page. |
 | `Open Google News in Chrome` | Open Google News directly in Google Chrome. |
 | `Open Google in any browser` | Use your default browser. |
 | `Search for events near me` | Open a Google search in your default browser. |
+| `Search Google for Mars moons in Firefox` | Open the results in Firefox. |
+| `Search YouTube for jazz in Edge` | Search directly on YouTube in Edge. |
+| `Pause the video` or `Resume the video` | Use a matching player button when it is visible and unique. |
+| `Full screen` or `Exit full screen` | Use the corresponding visible player control. |
 
 `Open` and `Search for` work without another app open. A search needs an
-internet connection and sends its words to Google. Direct requests for
+internet connection and sends its words to Google or, for a YouTube search,
+to YouTube. Direct requests for
 Facebook, Google, Google News, Wikipedia, YouTube or a supported browser
-need no model. Skyhand uses fixed homepage addresses for these sites.
+need no model. Skyhand uses fixed website and search addresses.
 When an app is missing, the local model can suggest a web search or ask
 what you meant. Review the suggested lookup before the name leaves your Mac.
 The fixed sites and browsers can use macOS Launch Services with your Control

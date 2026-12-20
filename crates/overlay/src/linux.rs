@@ -49,6 +49,26 @@ fn arrow(x: f64, y: f64) -> f64 {
     if inside { -nearest } else { nearest }
 }
 
+fn pointer_color(u: f64, v: f64) -> Option<Rgb> {
+    let mut color = None;
+    if (-1.0..=25.).contains(&u) && (-1.0..=29.).contains(&v) {
+        let edge = arrow(u, v);
+        if edge <= 1. {
+            color = Some(if edge > -1. { WHITE } else { super::INK });
+        }
+    }
+    if (15.0..=37.).contains(&u) && (-10.0..=11.).contains(&v) {
+        for (sx, sy, r) in super::STARS {
+            let (dx, dy) = ((u - f64::from(sx)).abs(), (v - f64::from(sy)).abs());
+            let edge = dx.max(dy) + 2. * dx.min(dy) - f64::from(r);
+            if edge <= 1.5 {
+                color = Some(if edge > 0. { super::INK } else { super::MINT });
+            }
+        }
+    }
+    color
+}
+
 /// A rendered caption, with coverage for each pixel of the pill's text area.
 struct Caption {
     width: i32,
@@ -156,6 +176,13 @@ impl Frame {
             right = right.max(x + px(4)).min(width);
             bottom = bottom.max(y + px(4)).min(height);
         }
+        if let Some(tip) = scene.pointer {
+            let [l, t, r, b] = super::placement::pointer_bounds(tip, scale);
+            left = left.min(l);
+            top = top.min(t);
+            right = right.max(r);
+            bottom = bottom.max(b);
+        }
         let (width, height) = (right - left, bottom - top);
         ensure!(
             i64::from(width) * i64::from(height) <= 36_000_000,
@@ -190,6 +217,18 @@ impl Frame {
                                 paint(a + u, b + v, color);
                             }
                         }
+                    }
+                }
+            }
+        }
+        if let Some([cx, cy]) = scene.pointer {
+            let [l, t, r, b] = super::placement::pointer_bounds([cx, cy], scale);
+            for y in t..b {
+                for x in l..r {
+                    if let Some(color) =
+                        pointer_color(f64::from(x - cx) / scale, f64::from(y - cy) / scale)
+                    {
+                        paint(x, y, color);
                     }
                 }
             }
@@ -314,22 +353,7 @@ impl Frame {
                         color = Some(blend(super::INK, WHITE, text));
                     }
                 }
-                let (u, v) = (dx / scale, dy / scale);
-                if (-1.0..=25.).contains(&u) && (-1.0..=29.).contains(&v) {
-                    let edge = arrow(u, v);
-                    if edge <= 1. {
-                        color = Some(if edge > -1. { WHITE } else { super::INK });
-                    }
-                }
-                if (15.0..=37.).contains(&u) && (-10.0..=11.).contains(&v) {
-                    for (sx, sy, r) in super::STARS {
-                        let (dx, dy) = ((u - f64::from(sx)).abs(), (v - f64::from(sy)).abs());
-                        let edge = dx.max(dy) + 2. * dx.min(dy) - f64::from(r);
-                        if edge <= 1.5 {
-                            color = Some(if edge > 0. { super::INK } else { super::MINT });
-                        }
-                    }
-                }
+                let color = pointer_color(dx / scale, dy / scale).or(color);
                 if let Some([r, g, b]) = color {
                     let i = ((y * w + x) * 4) as usize;
                     pixels[i..i + 4].copy_from_slice(&[b, g, r, 0]);
@@ -631,6 +655,7 @@ mod tests {
     fn answer_keeps_gaps_transparent_while_stroking_each_glyph() {
         let scene = Scene {
             strokes: vec![vec![[15, 42], [85, 42]]],
+            pointer: Some([60, 115]),
             label: [115, 30, 380, 62],
             lines: vec!["Washington, DC".into(), "1:44 AM".into()],
             font_size: 20,
@@ -646,6 +671,11 @@ mod tests {
             return;
         }
         let frame = frame.unwrap();
+        // The pointer extends beyond the label and strokes. Its stars must
+        // survive cropping at the far edge of the transparent X11 surface.
+        let star = ((113 - frame.origin.1) * frame.size.0 + 83 - frame.origin.0) as usize * 4;
+        let [r, g, b] = crate::MINT;
+        assert_eq!(&frame.pixels[star..star + 4], &[b, g, r, 0]);
         let visible: u32 = frame.mask.iter().map(|b| b.count_ones()).sum();
         assert!((500..9_000).contains(&visible));
         for [r, g, b] in [WHITE, crate::MINT, crate::INK] {

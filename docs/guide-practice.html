@@ -58,7 +58,7 @@
   const counter = document.querySelector('output');
   let clicks = 0, edits = 0;
   function update(message = '') {
-    counter.textContent = clicks + ' clicks · ' + edits + ' edits' + message;
+    counter.textContent = `${clicks} ${clicks === 1 ? 'click' : 'clicks'} · ${edits} ${edits === 1 ? 'edit' : 'edits'}${message}`;
     preview.textContent = note.value || 'The note is empty.';
   }
   note.addEventListener('input', () => { edits++; update(); });

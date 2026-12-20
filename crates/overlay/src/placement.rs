@@ -102,10 +102,18 @@ pub(super) struct Answer {
 
 pub(super) struct Scene {
     pub strokes: Vec<Vec<[i32; 2]>>,
+    pub pointer: Option<[i32; 2]>,
     pub label: [i32; 4],
     pub lines: Vec<String>,
     pub font_size: i32,
     pub line_height: i32,
+}
+
+/// Include the white outline, stars and shadow of the native arrow. The
+/// passthrough surface on X11 must also contain this whole set of pixels.
+pub(super) fn pointer_bounds([x, y]: [i32; 2], scale: f64) -> [i32; 4] {
+    let px = |n: i32| (f64::from(n) * scale).ceil() as i32;
+    [x - px(4), y - px(12), x + px(40), y + px(32)]
 }
 
 impl Answer {
@@ -234,6 +242,41 @@ impl Answer {
         Ok(())
     }
 
+    /// The arrow points up and left. Keep its tip on the right or lower
+    /// edge of the highlight, never on an unrelated gap in the window.
+    fn pointer(&self, label: Rect, badge: Rect, scale: f64) -> Option<[i32; 2]> {
+        let (target, shape) = self.target.as_ref()?;
+        let &Rect(x, y, r, b) = target;
+        let px = |n: i32| (f64::from(n) * scale).round() as i32;
+        let arrow = (*shape == Shape::Arrow).then(|| {
+            let ([a, b], [c, d]) = target.arrow(label, scale);
+            Rect(a.min(c), b.min(d), a.max(c), b.max(d)).pad(px(14))
+        });
+        let right = r + px(8);
+        let below = b + px(16);
+        [
+            [right, (y + b) / 2],
+            [(x + r) / 2, below],
+            [right, b],
+            [right, y],
+            [r, below],
+            [x, below],
+        ]
+        .into_iter()
+        .find(|&tip| {
+            let [l, t, r, b] = pointer_bounds(tip, scale);
+            let sprite = Rect(l, t, r, b);
+            sprite.clip(self.window) == Some(sprite)
+                && sprite.clip(label.pad(px(4))).is_none()
+                && sprite.clip(badge).is_none()
+                && arrow.is_none_or(|area| sprite.clip(area).is_none())
+                && self
+                    .occupied
+                    .iter()
+                    .all(|rect| sprite.clip(*rect).is_none())
+        })
+    }
+
     pub fn layout(&self, width: i32, height: i32, scale: f64) -> Result<Scene> {
         self.validate()?;
         ensure!(
@@ -296,6 +339,7 @@ impl Answer {
                     cost,
                     Scene {
                         strokes,
+                        pointer: self.pointer(rect, badge, scale),
                         label: [rect.0, rect.1, w, h],
                         lines,
                         font_size,
@@ -443,6 +487,37 @@ mod tests {
     fn bounds(scene: &Scene) -> Rect {
         let [x, y, w, h] = scene.label;
         Rect(x, y, x + w, y + h)
+    }
+
+    #[test]
+    fn pointer_stays_beside_the_highlight_and_clear_of_text_at_each_scale() {
+        let mut obs = page();
+        obs.elements[2].y = 500;
+        for scale in [1., 1.25, 2.] {
+            for shape in [Shape::Rectangle, Shape::Arrow, Shape::Circle] {
+                let answer = Answer::new(&obs, Some((2, shape)), "Here").unwrap();
+                let scene = answer.layout(1440, 900, scale).unwrap();
+                let tip = scene.pointer.unwrap();
+                let [l, t, r, b] = pointer_bounds(tip, scale);
+                let sprite = Rect(l, t, r, b);
+                let target = answer.target.as_ref().unwrap().0;
+                assert!(sprite.clip(target.pad((20. * scale) as i32)).is_some());
+                assert_eq!(sprite.clip(answer.window), Some(sprite));
+                assert!(sprite.clip(bounds(&scene)).is_none());
+                assert!(answer.occupied.iter().all(|r| sprite.clip(*r).is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn crowded_highlight_keeps_its_outline_without_an_unrelated_pointer() {
+        let mut obs = page();
+        obs.elements.push(control(4, "Button", 760, 200, 120, 230));
+        obs.elements.push(control(5, "Button", 10, 359, 750, 61));
+        let answer = Answer::new(&obs, Some((2, Shape::Rectangle)), "Here").unwrap();
+        let scene = answer.layout(1440, 900, 1.).unwrap();
+        assert!(!scene.strokes.is_empty());
+        assert!(scene.pointer.is_none());
     }
 
     #[test]

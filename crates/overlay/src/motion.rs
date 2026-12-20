@@ -26,7 +26,10 @@ impl Mark {
                 if dx.hypot(dy) < 64. * scale {
                     (dx, dy) = (w * 0.30 - x, h * 0.75 - y);
                 }
-                let portion = (196. * scale / dx.hypot(dy)).min(1.);
+                // A short approach keeps direct input responsive. Guides
+                // still travel farther so the eye can follow a new target.
+                let reach = if self.click { 108. } else { 196. };
+                let portion = (reach * scale / dx.hypot(dy)).min(1.);
                 (x + dx * portion, y + dy * portion)
             }
         };
@@ -45,8 +48,12 @@ impl Mark {
             (mid.0 - bend * dy).clamp(0., w),
             (mid.1 + bend * dx).clamp(0., h),
         );
-        let base = if self.click { 0.14 } else { 0.24 };
-        let seconds = base + (0.008 * (distance / scale).sqrt()).min(0.34);
+        let travel = (distance / scale).sqrt();
+        let seconds = if self.click {
+            0.055 + (0.0065 * travel).min(0.30)
+        } else {
+            0.24 + (0.008 * travel).min(0.34)
+        };
         Motion {
             from,
             control,
@@ -76,6 +83,17 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_actions_land_quickly_and_guides_remain_easy_to_follow() {
+        for scale in [1., 2.] {
+            let click = Mark::new(700, 400, None, 1.).motion(1280, 900, scale);
+            let guide = Mark::new(700, 400, Some("Here"), 1.).motion(1280, 900, scale);
+            assert!((0.11..0.15).contains(&click.duration));
+            assert!(guide.duration > 0.30);
+            assert_eq!(click.point(click.duration), guide.point(guide.duration));
+        }
+    }
 
     #[test]
     fn curved_approach_eases_to_an_exact_stop_without_overshoot() {

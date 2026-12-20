@@ -114,7 +114,7 @@ fn start(program: PathBuf, url: Option<&str>, check: Gate) -> Result<()> {
     Ok(())
 }
 
-/// Only accept addresses from Site::url or search_url.
+/// Only accept addresses from browser_destination.
 pub(super) fn browse(url: &str, browser: Option<Browser>, check: Gate) -> Result<()> {
     if let Some(browser) = browser {
         return start(browser_program(browser)?, Some(url), check);

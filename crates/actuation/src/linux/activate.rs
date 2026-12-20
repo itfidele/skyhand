@@ -102,7 +102,7 @@ pub(super) fn activate(name: &str, check: Gate) -> Result<()> {
     start(program, &[], check)
 }
 
-/// Only accept addresses from Site::url or search_url.
+/// Only accept addresses from browser_destination.
 pub(super) fn browse(url: &str, browser: Option<Browser>, check: Gate) -> Result<()> {
     let program = match browser {
         Some(browser) => browser_program(browser)?,

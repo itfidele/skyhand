@@ -79,6 +79,7 @@ enum Visual {
 
 struct Scene {
     strokes: Vec<Vec<[i32; 2]>>,
+    pointer: Option<[i32; 2]>,
     label: [i32; 4],
     lines: Vec<String>,
     font_size: i32,
@@ -97,6 +98,7 @@ impl Visual {
                 let s = drawing.layout(width, height, scale)?;
                 Ok(Scene {
                     strokes: s.strokes,
+                    pointer: None,
                     label: s.label,
                     lines: s.lines,
                     font_size: px(14),
@@ -111,6 +113,7 @@ impl Visual {
                 let s = answer.layout(width, height, scale)?;
                 Ok(Scene {
                     strokes: s.strokes,
+                    pointer: s.pointer,
                     label: s.label,
                     lines: s.lines,
                     font_size: s.font_size,

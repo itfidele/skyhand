@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
-use objc2_application_services::{AXError, AXUIElement};
-use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CGPoint};
+use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
+use objc2_core_foundation::{CFBoolean, CFRange, CFRetained, CFString, CGPoint};
 use objc2_core_graphics::{
     CGError, CGEvent, CGEventField, CGEventFlags as Flags, CGEventSource, CGEventSourceStateID,
     CGEventTapLocation, CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGScrollEventUnit,
@@ -197,8 +197,74 @@ fn confirm_write(status: AXError) -> Result<()> {
     Ok(())
 }
 
+/// Accessibility selection offsets are UTF-16 units. Reject a stale range or
+/// one that would split a surrogate pair before sending any input.
+fn inserted_value(original: &str, selected: CFRange, text: &str) -> Option<String> {
+    let start = usize::try_from(selected.location).ok()?;
+    let end = start.checked_add(usize::try_from(selected.length).ok()?)?;
+    let mut units: Vec<_> = original.encode_utf16().collect();
+    if end > units.len() {
+        return None;
+    }
+    units.splice(start..end, text.encode_utf16());
+    String::from_utf16(&units).ok()
+}
+
+fn browser_value(field: &AXUIElement, text: &str) -> Result<String> {
+    let original = ax_attr(field, "AXValue")
+        .and_then(|v| v.downcast::<CFString>().ok())
+        .context("Cannot verify the browser field's current text")?;
+    if original.length() == 0 {
+        return Ok(text.into());
+    }
+    let selection = ax_attr(field, "AXSelectedTextRange")
+        .and_then(|v| v.downcast::<AXValue>().ok())
+        .context("Cannot verify the browser field's selection")?;
+    let mut range = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: the destination is a live CFRange of the requested type.
+    let valid = unsafe { selection.value(AXValueType::CFRange, NonNull::from(&mut range).cast()) };
+    ensure!(valid, "Cannot read the browser field's selection");
+    inserted_value(&original.to_string(), range, text).context("The browser selection changed")
+}
+
+/// A browser can publish focus or a new value asynchronously. Only retry
+/// the read. After dispatch, even an interruption must prevent replay.
+fn confirm_browser_input(
+    check: Gate,
+    mut matches: impl FnMut() -> Result<bool>,
+    mut pause: impl FnMut(),
+) -> Result<()> {
+    for attempt in 0..=8 {
+        if attempt != 0 {
+            pause();
+        }
+        match check().and_then(|_| matches()) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    }
+    Err(anyhow::Error::msg(crate::Partial).context(
+        "Could not confirm the change in the browser. Check the field before trying again.",
+    ))
+}
+
 fn type_text(obs: &Observation, text: &str, check: Gate, before_pixel: Gate) -> Result<()> {
     let field = verified_input(obs, true)?;
+    // Browsers can acknowledge AXSelectedText or AXValue without delivering
+    // the page's input events. Choose keys up front, never after an AX write.
+    if Browser::parse(&obs.app).is_some() {
+        let expected = browser_value(&field, text)?;
+        type_keys(obs, &field, text, check, before_pixel)?;
+        return confirm_browser_input(
+            check,
+            || skyhand_perception::focused_value_matches(obs, &expected),
+            || std::thread::sleep(Duration::from_millis(25)),
+        );
+    }
     // Prefer insertion at the selection. Replacing a full value is safe only
     // for an empty, readable field.
     for key in ["AXSelectedText", "AXValue"] {
@@ -221,9 +287,19 @@ fn type_text(obs: &Observation, text: &str, check: Gate, before_pixel: Gate) -> 
             return confirm_write(status);
         }
     }
+    type_keys(obs, &field, text, check, before_pixel)
+}
+
+fn type_keys(
+    obs: &Observation,
+    field: &AXUIElement,
+    text: &str,
+    check: Gate,
+    before_pixel: Gate,
+) -> Result<()> {
     let mut initial = true;
     crate::each(text.chars(), |ch| {
-        ensure!(verified_input(obs, initial)? == field, "Input changed");
+        ensure!(&*verified_input(obs, initial)? == field, "Input changed");
         key_pair(
             0,
             Flags::empty(),
@@ -346,6 +422,28 @@ fn released_at(expected: CGPoint) -> Result<()> {
     Ok(())
 }
 
+fn resolve_hit(
+    hit: &CFRetained<AXUIElement>,
+    el: &Element,
+) -> Result<Option<CFRetained<AXUIElement>>> {
+    let mut target = hit.clone();
+    if el.role == "OCR" {
+        return Ok(Some(target));
+    }
+    // Hit tests can return a static-text child inside a button.
+    for _ in 0..8 {
+        ensure!(!ax_secure(&target), "Protected target");
+        if ax_text(&target, "AXRole") == el.role && ax_label(&target) == el.label {
+            return Ok(Some(target));
+        }
+        let Some(parent) = ax_attr(&target, "AXParent").and_then(|v| v.downcast().ok()) else {
+            break;
+        };
+        target = parent;
+    }
+    Ok(None)
+}
+
 fn click(
     obs: &Observation,
     el: &Element,
@@ -359,23 +457,39 @@ fn click(
         "Offscreen control"
     );
     let point = CGPoint::new(x.into(), y.into());
-    let hit = hit_test(point)?;
-    let mut target = hit.clone();
-    if el.role != "OCR" {
-        // Hit tests can return a static-text child inside a button.
-        let mut matched = false;
-        for _ in 0..8 {
-            ensure!(!ax_secure(&target), "Protected target");
-            if ax_text(&target, "AXRole") == el.role && ax_label(&target) == el.label {
-                matched = true;
+    let browser_field = el.is_text_field() && Browser::parse(&obs.app).is_some();
+    let mut hit = hit_test(point)?;
+    let mut resolved = resolve_hit(&hit, el)?;
+    // Some browser hit tests initially return the page container while
+    // resolving its child. Refresh the hit, never guess from coordinates.
+    if browser_field && resolved.is_none() {
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(25));
+            check()?;
+            live_app(obs)?;
+            hit = hit_test(point)?;
+            resolved = resolve_hit(&hit, el)?;
+            if resolved.is_some() {
                 break;
             }
-            let Some(parent) = ax_attr(&target, "AXParent").and_then(|v| v.downcast().ok()) else {
-                break;
-            };
-            target = parent;
         }
-        ensure!(matched, "Target changed. Refresh the tree.");
+    }
+    let target = resolved.context("Target changed. Refresh the tree.")?;
+    let confirm_focus = || -> Result<()> {
+        if !browser_field {
+            return Ok(());
+        }
+        confirm_browser_input(
+            check,
+            || {
+                let app = live_app(obs)?;
+                let field = focused(&app)?;
+                Ok(field == target && input_key(obs, &app, &field).is_ok())
+            },
+            || std::thread::sleep(Duration::from_millis(25)),
+        )
+    };
+    if el.role != "OCR" {
         let app = live_app(obs)?;
         if ax_text_role(&el.role) {
             // AXPress on a search field can submit the form. Ask only for
@@ -392,7 +506,7 @@ fn click(
                 // SAFETY: AXFocused accepts a Core Foundation boolean.
                 let result = unsafe { target.set_attribute_value(&attr, CFBoolean::new(true)) };
                 ensure!(result == AXError::Success, "Could not focus the text field");
-                return Ok(());
+                return confirm_focus();
             }
             ensure!(
                 matches!(
@@ -477,7 +591,7 @@ fn click(
     gate(check, before_pixel)?;
     post(&down);
     post(&up);
-    Ok(())
+    confirm_focus()
 }
 
 fn bundle(browser: Browser) -> &'static str {
@@ -609,8 +723,9 @@ pub fn handoff_browser(action: &Action, check: &dyn Fn() -> Result<()>) -> Resul
         Action::OpenApp { name } if Browser::parse(name).is_some_and(|b| b.name() == name) => {
             launch(name, check)
         }
-        Action::OpenSite { site, browser } => {
-            let status = open(&mut browser_command(*browser, site.url()), check)?;
+        Action::OpenSite { .. } => {
+            let (url, browser) = crate::browser_destination(action)?;
+            let status = open(&mut browser_command(browser, &url), check)?;
             ensure!(
                 status.success(),
                 "Could not open {}. Check that it is installed.",
@@ -638,8 +753,9 @@ pub(crate) fn dispatch(
     match action {
         Action::OpenApp { name } => launch(name, check),
         Action::OpenSite { .. } => handoff_browser(action, check),
-        Action::WebSearch { query } => {
-            let status = open(&mut browser_command(None, &crate::search_url(query)), check)?;
+        Action::WebSearch { .. } => {
+            let (url, browser) = crate::browser_destination(action)?;
+            let status = open(&mut browser_command(browser, &url), check)?;
             ensure!(status.success(), "Could not open the web browser");
             Ok(())
         }
@@ -829,6 +945,40 @@ mod tests {
                 .unwrap_err()
                 .is::<crate::Partial>()
         );
+    }
+
+    #[test]
+    fn browser_value_includes_the_selection_and_preserves_surrounding_text() {
+        let insert = |s, location, length| inserted_value(s, CFRange { location, length }, "Mars");
+        assert_eq!(insert("", 0, 0).as_deref(), Some("Mars"));
+        assert_eq!(insert("🛰 Venus ", 3, 5).as_deref(), Some("🛰 Mars "));
+        assert_eq!(
+            insert("NASA  moons", 5, 0).as_deref(),
+            Some("NASA Mars moons")
+        );
+        for (start, count) in [(-1, 0), (0, -1), (1, 0), (2, 2)] {
+            assert_eq!(insert("🛰", start, count), None);
+        }
+    }
+
+    #[test]
+    fn browser_input_waits_for_readback_but_never_replays_missing_or_changed_text() {
+        let mut reads = [false, false, true].into_iter();
+        let mut pauses = 0;
+        confirm_browser_input(&|| Ok(()), || Ok(reads.next().unwrap()), || pauses += 1).unwrap();
+        assert_eq!(pauses, 2);
+        let missing = confirm_browser_input(&|| Ok(()), || Ok(false), || {}).unwrap_err();
+        assert!(missing.is::<crate::Partial>());
+        let changed =
+            confirm_browser_input(&|| Ok(()), || bail!("Focus changed"), || panic!()).unwrap_err();
+        assert!(changed.is::<crate::Partial>());
+        let held = confirm_browser_input(
+            &|| bail!(skyhand_core::safety::Held),
+            || panic!(),
+            || panic!(),
+        )
+        .unwrap_err();
+        assert!(held.is::<crate::Partial>() && !held.is::<skyhand_core::safety::Held>());
     }
 
     #[test]

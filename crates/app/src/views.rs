@@ -99,6 +99,9 @@ fn task_details(task: &Job) -> String {
     parts.join("  ·  ")
 }
 pub(super) fn summary(task: &Job) -> &str {
+    if task.summary == "Blocked challenge or untrusted instruction" {
+        return "Skyhand stopped for a possible verification check or unsafe page instruction. Check the window before trying again.";
+    }
     // Older builds saved native loader diagnostics, including temporary file
     // paths, as the full result. Keep those in the record, out of the bar.
     if task.summary.starts_with("dlopen(") && task.summary.contains("libllama.dylib") {
@@ -412,7 +415,7 @@ impl Panel {
             (
                 "mic",
                 "Microphone",
-                "Leave voice control on to resume listening when you reopen Skyhand. Dictation stays off.",
+                "Leave voice on to resume listening at launch. Dictation stays off.",
             ),
             (
                 "bell",
@@ -425,7 +428,14 @@ impl Panel {
         .map(|(i, (symbol, name, hint))| {
             line()
                 .child(glyph(symbol, t.tint, 20.))
-                .child(t.setting(name, hint).flex_1().px_0().py_0().min_h_0())
+                .child(
+                    t.setting(name, hint)
+                        .flex_1()
+                        .min_w_0()
+                        .px_0()
+                        .py_0()
+                        .min_h_0(),
+                )
                 .child(
                     if !self.prefs_loaded || self.checking && !self.scan.access[i] && i == 4 {
                         t.small("Checking…").into_any_element()

@@ -2,6 +2,10 @@
 
 These changes are in the source tree. Run `cargo build --locked --workspace` and launch the new `target/debug/skyhand-app` with its matching agent. A busy older agent can finish its current work before Skyhand replaces it. The app keeps existing settings and task data. Live sharing, paid model acceleration and physical pointer animation start off.
 
+[See the screenshots in How it works](../README.md#how-it-works) for the floating bar, on-screen guidance, controls and setup.
+
+[Try a voice-only test across apps](browser-verification.md) to check switching windows, editing a blank document, comparing search results and controlling a video.
+
 ## Use the floating bar
 
 Launch Skyhand with the app you want to use in front. Choose the microphone on the small badge at the top of the screen to speak. Click the symbol or its label to type. **Ctrl Shift Space** also opens the typing bar. Drag the logo in the expanded bar to move it.
@@ -31,7 +35,7 @@ Try `Open Facebook` to visit the homepage or `Search Facebook` to look it up on 
 
 ## On-screen answers
 
-Ask a question such as `What does the Export button do?` Skyhand looks for an open spot in the same window, preferably beside the item. A short answer appears in white text with a shadow. A mint outline, circle, arrow or underline can identify the relevant control. You can click through the text and marks. These marks give you information without clicking or typing in the app.
+Ask a question such as `What does the Export button do?` Skyhand looks for an open spot in the same window, preferably beside the item. A short answer appears in white text with a shadow. A mint outline, circle, arrow or underline can identify the relevant control. When space allows, the Skyhand pointer stays beside the highlight until the answer clears. You can click through the text and marks. These marks give you information without clicking or typing in the app.
 
 Skyhand checks the foreground window and its accessibility information before showing the answer. Placement uses the controls that the app exposes and needs no extra screenshot. Apps can omit content from this information. A changing page, a protected field or a moved window can prevent an overlay. If no gap fits, a temporary reader can replace the badge without taking keyboard focus. Open **More → Activity** to read a previous reply. A question awaiting your input stays available through **Reply**. Type, speak or draw a frame to answer. The question clears when you send your answer and the task can continue.
 
@@ -116,7 +120,7 @@ Keep private material out of selected windows. Protected-app checks, pre- and po
 ## Performance and cost
 
 - **Standard** checks for changes at 90 ms intervals. **Fast** checks at 35 ms and can reuse HTTP connections within a model task. Both require two matching changed observations to finish the wait early and use the same 1.5 second wait limit. More frequent checks can increase CPU use.
-- **Cursor speed** controls the visible pointer animation. On macOS, **Move the system pointer** also paces a verified mouse fallback when native accessibility press is unsupported. Keyboard input, native presses and other platforms do not simulate this motion. **Pause before input** adds 0, 250 or 750 ms before each desktop action. Stop or takeover interrupts the delay.
+- **Cursor speed** controls the visible pointer animation. On macOS, **Move the system pointer** also paces a verified mouse fallback when native accessibility press is unsupported. Keyboard input, native presses and other platforms do not simulate this motion. **Pause between steps** sets a minimum gap of 0, 250 or 750 ms between interactive actions. The first starts immediately. Time spent reading the screen counts toward the gap. Scheduled and hosted actions still wait before each input. Stop or takeover interrupts the delay.
 - **OpenAI Fast mode** is a separate paid choice. Skyhand requests it for interactive GPT-5.4 mini tasks with direct OpenAI pinned. The estimate accounts for cached input and the returned tier when available. See [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode) and [OpenAI pricing](https://developers.openai.com/api/docs/pricing).
 - **Activity** shows active time, time to first useful step, available phase timings, provider, tokens and estimated charges. Waiting for approval is separate from active work. Model-host durations can include tool processing, so the categories need not add up to active time. Unknown charges are labeled accordingly.
 - The Live meter shows session duration, frame count, microphone seconds, reported tokens and estimated cost. It counts input between server reports and includes billed audio output even though Skyhand only displays captions. Each ordinary task and Live connection uses its own estimate against the configured budget. A delayed usage report or response can cross the limit. Use provider controls for account-wide limits.

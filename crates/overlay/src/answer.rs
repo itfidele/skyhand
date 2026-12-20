@@ -240,6 +240,7 @@ mod tests {
             assert_eq!(scene.text, [255; 3]);
             assert_eq!(scene.accent, crate::MINT);
             assert_eq!(scene.strokes.is_empty(), anchor.is_none());
+            assert_eq!(scene.pointer.is_some(), anchor.is_some());
             assert_eq!(scene.lines.join(" "), "The time in Washington is 1:44 AM.");
             assert!(scene.line_height > scene.font_size);
         }

@@ -1,7 +1,7 @@
 //! The caller owns policy and approval. This boundary revalidates observations
 //! against live OS state before dispatch. Never retry an ambiguous AX result.
 use anyhow::{Result, ensure};
-use skyhand_core::{Action, Observation, safety::Held};
+use skyhand_core::{Action, Browser, Observation, Site, safety::Held};
 
 /// Passive activity only. Never retain typed characters or pointer positions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,11 +34,30 @@ pub fn matches_app(_: &str, _: &str) -> bool {
     false
 }
 
-/// The site is fixed and every other byte is escaped, so a query can neither
-/// change the address nor add a command-line option.
-fn search_url(query: &str) -> String {
+/// Only a local OpenSite action can select a browser or a search provider.
+/// Encode the query as one parameter on a fixed HTTPS destination.
+fn browser_destination(action: &Action) -> Result<(String, Option<Browser>)> {
     use std::fmt::Write;
-    let mut url = String::from("https://www.google.com/search?q=");
+    // macOS also calls this through a direct handoff outside perform_paced.
+    action.validate()?;
+    let (site, browser, query) = match action {
+        Action::WebSearch { query } => (Site::Google, None, Some(query.as_str())),
+        Action::OpenSite {
+            site,
+            browser,
+            query,
+        } => (*site, *browser, query.as_deref()),
+        _ => anyhow::bail!("Expected a browser destination"),
+    };
+    let mut url = String::from(site.url());
+    let Some(query) = query else {
+        return Ok((url, browser));
+    };
+    url.push_str(match site {
+        Site::Google => "search?q=",
+        Site::YouTube => "results?search_query=",
+        _ => anyhow::bail!("Unsupported search destination"),
+    });
     for byte in query.trim().bytes() {
         match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -48,7 +67,7 @@ fn search_url(query: &str) -> String {
             _ => _ = write!(url, "%{byte:02X}"),
         }
     }
-    url
+    Ok((url, browser))
 }
 
 /// The OS may have accepted some or all of the action. Repeating it
@@ -161,8 +180,14 @@ mod tests {
                 key: "enter".into(),
             },
             Action::OpenSite {
-                site: skyhand_core::Site::Google,
-                browser: Some(skyhand_core::Browser::Chrome),
+                site: Site::Google,
+                browser: Some(Browser::Chrome),
+                query: None,
+            },
+            Action::OpenSite {
+                site: Site::YouTube,
+                browser: Some(Browser::Firefox),
+                query: Some("Mars moons".into()),
             },
         ] {
             let result = perform(&action, &Observation::default(), &|| anyhow::bail!("stop"));
@@ -201,14 +226,67 @@ mod tests {
 
     #[test]
     fn search_words_cannot_change_the_address() {
+        let web = |query: &str| {
+            browser_destination(&Action::WebSearch {
+                query: query.into(),
+            })
+            .unwrap()
+        };
         assert_eq!(
-            search_url(" events near me "),
-            "https://www.google.com/search?q=events+near+me"
+            web(" events near me "),
+            (
+                "https://www.google.com/search?q=events+near+me".into(),
+                None
+            )
         );
         assert_eq!(
-            search_url("a&b=#/?\"%é"),
+            web("a&b=#/?\"%é").0,
             "https://www.google.com/search?q=a%26b%3D%23%2F%3F%22%25%C3%A9"
         );
+    }
+
+    #[test]
+    fn local_sites_keep_the_selected_browser_and_use_only_supported_search_paths() {
+        let destination = |site, browser, query: Option<&str>| {
+            browser_destination(&Action::OpenSite {
+                site,
+                browser,
+                query: query.map(str::to_owned),
+            })
+        };
+        for browser in [
+            None,
+            Some(Browser::Chrome),
+            Some(Browser::Edge),
+            Some(Browser::Safari),
+            Some(Browser::Firefox),
+            Some(Browser::Brave),
+        ] {
+            for site in Site::ALL {
+                assert_eq!(
+                    destination(site, browser, None).unwrap(),
+                    (site.url().into(), browser)
+                );
+            }
+            assert_eq!(
+                destination(Site::YouTube, browser, Some("NASA + Mars&x=é#1")).unwrap(),
+                (
+                    "https://www.youtube.com/results?search_query=NASA+%2B+Mars%26x%3D%C3%A9%231"
+                        .into(),
+                    browser
+                )
+            );
+            assert_eq!(
+                destination(Site::Google, browser, Some("Mars moons")).unwrap(),
+                ("https://www.google.com/search?q=Mars+moons".into(), browser)
+            );
+        }
+        for site in [Site::Facebook, Site::GoogleNews, Site::Wikipedia] {
+            assert!(destination(site, None, Some("Mars")).is_err());
+        }
+        for invalid in [" ", "Mars\nVenus"] {
+            assert!(destination(Site::YouTube, None, Some(invalid)).is_err());
+        }
     }
 
     #[test]

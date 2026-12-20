@@ -224,3 +224,72 @@ fn a_lost_microphone_is_reported() {
     assert!(result.unwrap_err().to_string().contains("disconnected"));
     assert_eq!(heard, [Voice::Ready]);
 }
+
+/// Exercise the real recognizer and detector across several requests in one
+/// listening loop. Only the audio source is replaced. Never open the mic or
+/// dispatch a command, even if recognition is wrong.
+#[cfg(all(target_os = "macos", feature = "voice"))]
+#[test]
+#[ignore = "Requires installed speech models and the macOS Samantha voice"]
+fn macos_consecutive_voice_requests() -> Result<()> {
+    let phrases = [
+        "Open Calculator",
+        "Switch to Safari",
+        "Scroll down",
+        "Emergency stop",
+    ];
+    let dir = tempfile::tempdir()?;
+    let (tx, input) = mpsc::sync_channel(1024);
+    for (i, phrase) in phrases.iter().enumerate() {
+        let path = dir.path().join(format!("{i}.wav"));
+        let status = std::process::Command::new("/usr/bin/say")
+            .args(["-v", "Samantha", "-r", "165", "-o"])
+            .arg(&path)
+            .args(["--file-format=WAVE", "--data-format=LEI16@16000"])
+            .arg(format!("{phrase}."))
+            .status()?;
+        ensure!(status.success(), "Failed to synthesize {phrase}");
+        let wav = std::fs::read(path)?;
+        // macOS inserts a variable-length padding chunk before the PCM.
+        let start = wav.windows(4).position(|w| w == b"data").expect("WAV data");
+        let len = u32::from_le_bytes(wav[start + 4..start + 8].try_into()?) as usize;
+        let pcm = &wav[start + 8..][..len];
+        let mut audio = vec![0.; RATE / 2];
+        audio.extend(
+            pcm.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|s| i16::from_le_bytes(*s) as f32 / 32768.),
+        );
+        audio.resize(audio.len() + RATE, 0.);
+        for chunk in audio.chunks(1024) {
+            tx.try_send(Input::Sound(chunk.to_vec()))
+                .expect("sample queue");
+        }
+    }
+    let (recognizer, detector) = whisper::engine()?;
+    let stop = AtomicBool::new(false);
+    let mut heard = Vec::new();
+    let live = Live::new(
+        0.5,
+        windows(600),
+        |_| false,
+        |event| {
+            if let Voice::Phrase { words, .. } = event {
+                assert!(words.sure, "Uncertain recognition of {:?}", words.text);
+                heard.push(words.text.trim_end_matches(['.', '!']).to_ascii_lowercase());
+                stop.store(heard.len() == phrases.len(), Ordering::Release);
+            }
+        },
+    );
+    follow(
+        &stop,
+        RATE as u32,
+        (tx, input),
+        (recognizer, detector, HINT),
+        false,
+        live,
+    )?;
+    assert_eq!(heard, phrases.map(str::to_ascii_lowercase));
+    Ok(())
+}

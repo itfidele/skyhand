@@ -592,7 +592,7 @@ impl Panel {
             t.setting("OpenAI Fast mode", "Request faster responses at up to 2× the standard rate for interactive GPT-5.4 mini tasks with OpenAI pinned.").child(paid),
             #[cfg(target_os = "macos")]
             t.setting("Move the system pointer", "Use the selected cursor speed when a verified click needs mouse input.").child(pointer),
-            t.setting("Pause before input", "Extra time to watch each desktop action.").child(delays),
+            t.setting("Pause between steps", "The first action starts right away.").child(delays),
         ];
         let sharing = [
             t.setting("Share screen", "Send verified images up to once a second. Switch to your target within three seconds of starting.").child(screen),
@@ -600,7 +600,7 @@ impl Panel {
             t.setting("Include other windows", "Share verified windows on the main display that are open at launch. Requires macOS 14.2 or later.").child(desktop),
             t.setting("Share voice audio", "Send microphone audio while voice control is on, including background sound. Dictation stays local.").child(audio),
             t.setting("Live guidance", note).child(start),
-            line().child(t.small("Google may use free-tier inputs to improve its products. Live gives advice. Local voice commands can still act in Control. Say or type “Ask Live …” for guidance. Stop ends sharing.")),
+            line().child(t.small("Google may use free-tier inputs to improve its products. Live gives advice. Local voice commands can still act in Control. Say or type “Ask Live …” for guidance. Stop ends sharing.").min_w_0().flex_1()),
         ];
         col()
             .child(t.group("Computer control", interactive))

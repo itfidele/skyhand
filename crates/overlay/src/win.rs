@@ -28,6 +28,7 @@ struct Surface {
     lime: HBRUSH,
     navy: HBRUSH,
     edge: HPEN,
+    outline: HPEN,
     fine: HPEN,
     click: bool,
     ring: HPEN,
@@ -50,6 +51,7 @@ impl Drop for Surface {
                 self.lime,
                 self.navy,
                 self.edge,
+                self.outline,
                 self.fine,
                 self.ring,
                 self.font,
@@ -124,7 +126,7 @@ impl Surface {
                 (dc, bitmap)
             };
             let color = |[r, g, b]: [u8; 3]| u32::from_le_bytes([r, g, b, 0]);
-            let ink = if large { NAVY } else { color(super::INK) };
+            let ink = color(super::INK);
             let accent = color(scene.map_or(super::MINT, |s| s.accent));
             let surface = Self {
                 click,
@@ -136,11 +138,8 @@ impl Surface {
                 clear: CreateSolidBrush(CLEAR),
                 lime: CreateSolidBrush(accent),
                 navy: CreateSolidBrush(ink),
-                edge: CreatePen(
-                    PS_SOLID,
-                    px(if large { 6 } else { 2 }),
-                    if large { NAVY } else { 0xffffff },
-                ),
+                edge: CreatePen(PS_SOLID, px(2), 0xffffff),
+                outline: CreatePen(PS_SOLID, px(6), NAVY),
                 fine: CreatePen(PS_SOLID, px(1), ink),
                 ring: CreatePen(PS_SOLID, px(3), accent),
                 font: CreateFontW(
@@ -174,6 +173,7 @@ impl Surface {
                     surface.lime,
                     surface.navy,
                     surface.edge,
+                    surface.outline,
                     surface.fine,
                     surface.ring,
                     surface.font
@@ -197,6 +197,36 @@ impl Surface {
             SetBkMode(dc, TRANSPARENT as i32);
             Ok(surface)
         }
+    }
+
+    fn pointer(&self, x: i32, y: i32) -> Result<()> {
+        let dc = self.dc;
+        let px = |v: i32| (f64::from(v) * self.scale).round() as i32;
+        // SAFETY: the surface owns the DC, brushes and pens, and Polygon
+        // consumes each local point array before returning.
+        unsafe {
+            let point = |(dx, dy)| POINT {
+                x: x + px(dx),
+                y: y + px(dy),
+            };
+            SelectObject(dc, self.edge);
+            SelectObject(dc, self.navy);
+            let arrow = super::ARROW.map(point);
+            ensure!(
+                Polygon(dc, arrow.as_ptr(), arrow.len() as i32) != 0,
+                "Cannot draw pointer"
+            );
+            SelectObject(dc, self.fine);
+            SelectObject(dc, self.lime);
+            for (dx, dy, r) in super::STARS {
+                let star = super::star(dx, dy, r).map(point);
+                ensure!(
+                    Polygon(dc, star.as_ptr(), star.len() as i32) != 0,
+                    "Cannot draw sparkle"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn paint(&self, target: POINT, width: i32, caption: &[u16], pulse: Option<f64>) -> Result<()> {
@@ -254,26 +284,7 @@ impl Surface {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
-            let point = |(dx, dy)| POINT {
-                x: x + px(dx),
-                y: y + px(dy),
-            };
-            SelectObject(dc, self.edge);
-            SelectObject(dc, self.navy);
-            let arrow = super::ARROW.map(point);
-            ensure!(
-                Polygon(dc, arrow.as_ptr(), arrow.len() as i32) != 0,
-                "Cannot draw pointer"
-            );
-            SelectObject(dc, self.fine);
-            SelectObject(dc, self.lime);
-            for (dx, dy, r) in super::STARS {
-                let star = super::star(dx, dy, r).map(point);
-                ensure!(
-                    Polygon(dc, star.as_ptr(), star.len() as i32) != 0,
-                    "Cannot draw sparkle"
-                );
-            }
+            self.pointer(x, y)?;
             let dst = POINT { x: left, y: top };
             ensure!(
                 UpdateLayeredWindow(
@@ -391,7 +402,7 @@ pub(crate) fn draw(drawing: Visual, mut link: Link) -> Result<()> {
             FillRect(dc, &area, surface.clear) != 0,
             "Cannot clear overlay"
         );
-        for pen in [surface.edge, surface.ring] {
+        for pen in [surface.outline, surface.ring] {
             SelectObject(dc, pen);
             for stroke in &scene.strokes {
                 let points: Vec<_> = stroke.iter().map(|&[x, y]| POINT { x, y }).collect();
@@ -400,6 +411,9 @@ pub(crate) fn draw(drawing: Visual, mut link: Link) -> Result<()> {
                     "Cannot draw overlay"
                 );
             }
+        }
+        if let Some([x, y]) = scene.pointer {
+            surface.pointer(x, y)?;
         }
         let [x, y, w, h] = scene.label;
         if let Some(background) = scene.background {

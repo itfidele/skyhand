@@ -49,6 +49,18 @@ pub(super) fn response_format(obs: &Observation, goal: &str) -> Value {
         if obs.elements.iter().any(|e| !e.secure && !e.is_text_field()) {
             options.push(variant("click", &[("id", json!({"type":"integer"}))]));
         }
+        let links: Vec<_> = obs
+            .elements
+            .iter()
+            .filter(|e| e.is_link())
+            .map(|e| e.id)
+            .collect();
+        if !links.is_empty() {
+            options.push(variant(
+                "open_result",
+                &[("id", json!({"enum":links})), ("reason", string())],
+            ));
+        }
         options.extend([
             variant("key", &[("key", json!({"enum":["tab","shift+tab","escape","up","down","left","right","home","end","pageup","pagedown"]}))]),
             variant("scroll", &[("dy", json!({"type":"integer"}))]),

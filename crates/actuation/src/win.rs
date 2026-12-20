@@ -278,11 +278,9 @@ pub(super) fn dispatch(
     if let Action::OpenApp { name } = action {
         return activate::activate(name, check);
     }
-    if let Action::WebSearch { query } = action {
-        return activate::browse(&crate::search_url(query), None, check);
-    }
-    if let Action::OpenSite { site, browser } = action {
-        return activate::browse(site.url(), *browser, check);
+    if matches!(action, Action::WebSearch { .. } | Action::OpenSite { .. }) {
+        let (url, browser) = crate::browser_destination(action)?;
+        return activate::browse(&url, browser, check);
     }
     let a = Automation::new(&Policy::default())?;
     ensure!(

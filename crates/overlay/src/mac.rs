@@ -9,7 +9,7 @@ use objc2_app_kit::{
     NSStatusWindowLevel, NSWindowAnimationBehavior, NSWindowCollectionBehavior as Behavior,
     NSWindowSharingType, NSWindowStyleMask,
 };
-use objc2_core_graphics::CGMutablePath;
+use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{NSArray, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSValue};
 use objc2_quartz_core::{
     CAKeyframeAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATextLayer, CATransaction,
@@ -153,6 +153,57 @@ pub(super) fn launch(speed: f32) -> Result<()> {
     render(mark, true)
 }
 
+fn pointer_layer(
+    scale: f64,
+    right_edge: bool,
+    bottom_edge: bool,
+    navy: &CGColor,
+    mint: &CGColor,
+) -> Retained<CALayer> {
+    let white = NSColor::whiteColor().CGColor();
+    let tip = CALayer::new();
+    // Give the arrow and stars real bounds for compositing. The animated
+    // position always pins the arrow's tip, including at display edges.
+    let ax = if right_edge { 40. } else { 4. };
+    let ay = if bottom_edge { 12. } else { 32. };
+    tip.setBounds(frame(0., 0., 44., 44.));
+    tip.setAnchorPoint(NSPoint::new(ax / 44., ay / 44.));
+    tip.setContentsScale(scale);
+    tip.setShadowColor(Some(navy));
+    tip.setShadowOpacity(0.55);
+    tip.setShadowRadius(3.);
+    tip.setShadowOffset(NSSize::new(0., -1.));
+    let polygon = |points: &[(i32, i32)], sparkle: bool| {
+        let shape = CAShapeLayer::new();
+        shape.setFrame(tip.bounds());
+        shape.setContentsScale(scale);
+        let path = CGMutablePath::new();
+        for (index, &(dx, dy)) in points.iter().enumerate() {
+            let dx = ax + f64::from(if right_edge { -dx } else { dx });
+            let dy = ay + f64::from(if bottom_edge { dy } else { -dy });
+            // SAFETY: null is the identity transform and the path is owned here.
+            unsafe {
+                if index == 0 {
+                    CGMutablePath::move_to_point(Some(&path), std::ptr::null(), dx, dy);
+                } else {
+                    CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), dx, dy);
+                }
+            }
+        }
+        CGMutablePath::close_subpath(Some(&path));
+        shape.setPath(Some(&path));
+        shape.setFillColor(Some(if sparkle { mint } else { navy }));
+        shape.setStrokeColor(Some(if sparkle { navy } else { &white }));
+        shape.setLineWidth(if sparkle { 1. } else { 2. });
+        tip.addSublayer(&shape);
+    };
+    polygon(&super::ARROW, false);
+    for (x, y, r) in super::STARS {
+        polygon(&super::star(x, y, r), true);
+    }
+    tip
+}
+
 fn render(mut mark: Mark, launch: bool) -> Result<()> {
     autoreleasepool(|_| {
         let (panel, display, root) = surface(if launch {
@@ -175,7 +226,6 @@ fn render(mut mark: Mark, launch: bool) -> Result<()> {
         };
         let mint = color(super::MINT);
         let navy = color(super::INK);
-        let white = NSColor::whiteColor().CGColor();
         let pulse = CALayer::new();
         pulse.setFrame(frame(x - 11., y - 11., 22., 22.));
         pulse.setBorderColor(Some(&mint));
@@ -184,48 +234,13 @@ fn render(mut mark: Mark, launch: bool) -> Result<()> {
         pulse.setOpacity(0.);
         root.addSublayer(&pulse);
 
-        let tip = CALayer::new();
-        // Give the arrow and stars real bounds for compositing. The animated
-        // position always pins the arrow's tip, including at display edges.
-        let right_edge = w - x < 40.;
-        let bottom_edge = y < 32.;
-        let ax = if right_edge { 40. } else { 4. };
-        let ay = if bottom_edge { 12. } else { 32. };
-        tip.setBounds(frame(0., 0., 44., 44.));
-        tip.setAnchorPoint(NSPoint::new(ax / 44., ay / 44.));
-        tip.setContentsScale(display.backingScaleFactor());
-        tip.setShadowColor(Some(&navy));
-        tip.setShadowOpacity(0.55);
-        tip.setShadowRadius(3.);
-        tip.setShadowOffset(NSSize::new(0., -1.));
-        let polygon = |points: &[(i32, i32)], sparkle: bool| {
-            let shape = CAShapeLayer::new();
-            shape.setFrame(tip.bounds());
-            shape.setContentsScale(display.backingScaleFactor());
-            let path = CGMutablePath::new();
-            for (index, &(dx, dy)) in points.iter().enumerate() {
-                let dx = ax + f64::from(if right_edge { -dx } else { dx });
-                let dy = ay + f64::from(if bottom_edge { dy } else { -dy });
-                // SAFETY: null is the identity transform and the path is owned here.
-                unsafe {
-                    if index == 0 {
-                        CGMutablePath::move_to_point(Some(&path), std::ptr::null(), dx, dy);
-                    } else {
-                        CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), dx, dy);
-                    }
-                }
-            }
-            CGMutablePath::close_subpath(Some(&path));
-            shape.setPath(Some(&path));
-            shape.setFillColor(Some(if sparkle { &mint } else { &navy }));
-            shape.setStrokeColor(Some(if sparkle { &navy } else { &white }));
-            shape.setLineWidth(if sparkle { 1. } else { 2. });
-            tip.addSublayer(&shape);
-        };
-        polygon(&super::ARROW, false);
-        for (x, y, r) in super::STARS {
-            polygon(&super::star(x, y, r), true);
-        }
+        let tip = pointer_layer(
+            display.backingScaleFactor(),
+            w - x < 40.,
+            y < 32.,
+            &navy,
+            &mint,
+        );
         let motion = mark.motion(w as i32, h as i32, 1.);
         let animation = pointer_animation(&motion, h);
         let (sx, sy) = motion.point(0.);
@@ -343,6 +358,11 @@ fn paint(root: &CALayer, size: NSSize, scale: f64, scene: super::Scene) -> Resul
         line.setLineJoin(&NSString::from_str("round"));
         line.setLineCap(&NSString::from_str("round"));
         root.addSublayer(&line);
+    }
+    if let Some([x, y]) = scene.pointer {
+        let pointer = pointer_layer(scale, false, false, &color(super::INK), &color(super::MINT));
+        pointer.setPosition(NSPoint::new(f64::from(x), size.height - f64::from(y)));
+        root.addSublayer(&pointer);
     }
     let [left, top, width, height] = scene.label.map(f64::from);
     let padding = f64::from(scene.padding);
@@ -481,6 +501,7 @@ mod tests {
             // create an application, window or screen capture in this test.
             let sample = |width| crate::Scene {
                 strokes: Vec::new(),
+                pointer: Some([80, 70]),
                 label: [60, 140, width, 62],
                 lines: vec!["Washington, DC".into(), "1:44 AM".into()],
                 font_size: 20,
