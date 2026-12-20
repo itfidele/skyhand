@@ -153,7 +153,8 @@ fn shortcut(lower: &str) -> Option<&'static str> {
 }
 
 /// Whether a shortcut may run without approval when the user asked for it by
-/// name. Enter, space and delete can submit or remove something, so they wait.
+/// name. Enter, space and delete can submit or remove something, so for those
+/// the policy looks at the screen first.
 pub fn harmless(keys: &str) -> bool {
     matches!(
         keys,

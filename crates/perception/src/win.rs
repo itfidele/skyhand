@@ -226,6 +226,7 @@ fn tree(client: &Automation, obs: &mut Observation) -> Result<()> {
         while let Some(node) = queue.pop_front() {
             visited += 1;
             if visited > 640 || obs.elements.len() >= 180 {
+                obs.partial = true;
                 break;
             }
             if node.CurrentProcessId()? != client.pid {
@@ -265,6 +266,7 @@ fn tree(client: &Automation, obs: &mut Observation) -> Result<()> {
             let mut child = walker.GetFirstChildElement(&node);
             while let Ok(item) = child {
                 if queue.len() + visited >= 640 {
+                    obs.partial = true;
                     break;
                 }
                 child = walker.GetNextSiblingElement(&item);

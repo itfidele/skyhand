@@ -262,6 +262,7 @@ fn tree(root: &AXUIElement, obs: &mut Observation) {
     while let Some(node) = current {
         visited += 1;
         if visited > 640 || obs.elements.len() >= 180 {
+            obs.partial = true;
             break;
         }
         let role = ax_text(&node, "AXRole");
@@ -305,6 +306,7 @@ fn tree(root: &AXUIElement, obs: &mut Observation) {
                 // SAFETY: AXChildren is a CF array of CF objects. Each element
                 // is type checked before using any AXUIElement methods.
                 let children = unsafe { children.cast_unchecked::<CFType>() };
+                obs.partial |= children.len() > 640 - queue.len();
                 queue.extend(
                     children
                         .iter()

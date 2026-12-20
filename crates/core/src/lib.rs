@@ -1,3 +1,4 @@
+mod risk;
 pub mod safety;
 pub mod schedule;
 pub mod store;
@@ -44,6 +45,9 @@ pub struct Observation {
     pub width: u32,
     pub height: u32,
     pub elements: Vec<Element>,
+    /// The window has more controls than these.
+    #[serde(default)]
+    pub partial: bool,
     #[serde(skip)]
     pub png: Vec<u8>,
     pub fingerprint: u64,

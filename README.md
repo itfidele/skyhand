@@ -113,10 +113,13 @@ need a [model](#connect-a-model).
 
 > [!IMPORTANT]
 > **Control** requires **Input Monitoring**. Try it in a disposable document
-> first. Skyhand pauses for approval when it flags a sensitive action.
-> Check the app, window, and proposed action in **Task inbox** before choosing
-> **Approve once** or **Deny**. Supervise each task because these checks can
-> miss risky actions.
+> first. Skyhand clicks ordinary buttons and links, and presses Enter, without
+> asking. It waits for approval before it sends, deletes, pays, installs or
+> shares something, gives an app more access, or uses a control that it cannot
+> read. Check the app, window, and proposed action in **Task inbox** before
+> choosing **Approve once** or **Deny**. Supervise each task. Skyhand judges
+> controls by their names, so these checks can miss risky actions, above all in
+> languages other than English.
 
 ### Stop or take over
 
@@ -186,8 +189,9 @@ task.
 
 Naming a control is enough to click it, unless it looks sensitive. Skyhand still
 waits for you to approve actions such as **Send** or **Delete** on the screen, and
-so do Enter, Space, and Delete. Voice control hears any voice in the room,
-including sound from your speakers. Turn it off when you are not using it.
+Enter where it would send a message or submit a form. Voice control hears any
+voice in the room, including sound from your speakers. Turn it off when you are
+not using it.
 
 To dictate a longer task and review it first, click the microphone in **New
 task**. For spoken results, follow the [Kokoro setup guide](TTS.md). Results of

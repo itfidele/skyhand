@@ -173,68 +173,12 @@ fn guarded(app: &str) -> bool {
     .iter()
     .any(|s| app.contains(s))
 }
-/// Whether the app, its window or the control suggests an action that is hard to
-/// undo or visible to others.
-fn sensitive(obs: &Observation, label: &str) -> bool {
-    let risky = format!("{} {} {label}", obs.app, obs.title).to_lowercase();
-    [
-        "send",
-        "post",
-        "sign",
-        "share",
-        "submit",
-        "confirm",
-        "reply",
-        "publish",
-        "invite",
-        "order",
-        "subscribe",
-        "purchase",
-        "payment",
-        "pay",
-        "buy",
-        "checkout",
-        "place order",
-        "delete",
-        "trash",
-        "remove",
-        "erase",
-        "discard",
-        "reset",
-        "permission",
-        "security",
-        "allow",
-        "privacy",
-        "grant",
-        "install",
-        "accessibility",
-        "unlock",
-        "authorize",
-        "transfer",
-        "continue",
-        "agree",
-        "accept",
-        "enable",
-        "overwrite",
-        "replace",
-        "download",
-        "upload",
-        "empty",
-        "trust",
-        "save",
-        "run",
-        "approve",
-    ]
-    .iter()
-    .any(|s| risky.contains(s))
-}
 impl Policy {
     /// Whether the user's own words are enough for this click. It holds for a
-    /// control that the user named exactly, unless it looks sensitive. A click
-    /// that a model chose always goes through `authorize`.
+    /// control that the user named exactly, unless it looks sensitive.
     pub fn named(&self, id: u32, obs: &Observation) -> bool {
         obs.element(id)
-            .is_ok_and(|e| !e.label.trim().is_empty() && !sensitive(obs, &e.label))
+            .is_ok_and(|e| !e.label.trim().is_empty() && !risk::click(obs, e))
     }
     pub fn authorize(&self, action: &Action, obs: &Observation, mode: Mode) -> Result<Decision> {
         action.validate()?;
@@ -310,52 +254,21 @@ impl Policy {
         };
         let label = target.map_or("", |e| e.label.as_str());
         let role = target.map_or("", |e| e.role.as_str());
-        let sensitive = sensitive(obs, label);
         let ask = match action {
-            Action::Click { .. } => {
-                sensitive
-                    || !matches!(
-                        label.to_lowercase().as_str(),
-                        "dark"
-                            | "light"
-                            | "appearance"
-                            | "general"
-                            | "search"
-                            | "back"
-                            | "forward"
-                            | "cancel"
-                            | "close"
-                            | "desktop"
-                            | "downloads"
-                            | "documents"
-                    ) && !matches!(
-                        role,
-                        "AXTextField" | "AXSearchField" | "AXTextArea" | "AXRow" | "AXCell"
-                    )
-            }
-            Action::Key { key } => !matches!(
-                key.to_lowercase().as_str(),
-                "escape"
-                    | "esc"
-                    | "tab"
-                    | "up"
-                    | "down"
-                    | "left"
-                    | "right"
-                    | "cmd+l"
-                    | "ctrl+l"
-                    | "cmd+a"
-                    | "ctrl+a"
-            ),
+            // Text recognition can misread a name, and nothing confirms what is
+            // under it.
+            Action::Click { .. } => target.is_none_or(|e| role == "OCR" || risk::click(obs, e)),
+            Action::Key { key } => risk::key(obs, focus, key),
             Action::TypeText { text } => {
+                let text = text.to_lowercase();
                 ensure!(
-                    focus.is_some() && !text.to_lowercase().contains("javascript:"),
+                    focus.is_some() && !text.contains("javascript:"),
                     "No verified input or unsafe text"
                 );
-                sensitive
+                focus.is_none_or(|e| risk::typing(obs, e))
                     || ["file:", "data:", "shell:", "powershell", "sudo "]
                         .iter()
-                        .any(|p| text.to_lowercase().contains(p))
+                        .any(|p| text.contains(p))
             }
             _ => false,
         };
@@ -539,7 +452,7 @@ mod tests {
             "Delete",
             "Allow",
             "Grant Permission",
-            "Unlabelled",
+            "",
         ] {
             o.elements[0].label = label.into();
             let a = Action::Click { id: 1 };
