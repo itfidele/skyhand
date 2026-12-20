@@ -619,21 +619,52 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let panel = cx.add_window(|w, cx| Panel::init(w.window_handle(), cx));
+        // GPUI reports the test display and pointer in logical points. AX
+        // uses those points directly, while X11 and UIA use device pixels.
+        let (display, scale) = panel
+            .update(cx, |_, w, cx| {
+                let display = cx.primary_display().unwrap();
+                let scale = if cfg!(target_os = "macos") {
+                    1.
+                } else {
+                    w.scale_factor()
+                };
+                (display, scale)
+            })
+            .unwrap();
+        let screen = display.bounds().size;
+        let units = |points: u32| (points as f32 * scale).round() as u32;
+        let target = Region::window(&Observation {
+            width: (screen.width.as_f32() * scale).round() as u32,
+            height: (screen.height.as_f32() * scale).round() as u32,
+            window: 3,
+            frame: Some(WindowFrame {
+                x: units(100) as i32,
+                y: units(100) as i32,
+                w: units(600),
+                h: units(500),
+                display: display.id().into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
         for input in ["escape", "drag", "keyboard"] {
             panel
                 .update(cx, |s, _, cx| {
                     s.chat.selecting = true;
                     s.chat.region = None;
-                    let mut target = sample(1.).target;
-                    target.display_width = 1920;
-                    target.display_height = 1080;
                     s.open_picker(target, cx).unwrap();
                 })
                 .unwrap();
             cx.run_until_parked();
             let picker = panel
                 .update(cx, |s, _, _| {
-                    s.chat.selection.expect("Picker failed to open")
+                    s.chat.selection.unwrap_or_else(|| {
+                        panic!(
+                            "Picker failed to open for {input} at {scale}×: {}",
+                            s.status
+                        )
+                    })
                 })
                 .unwrap();
             let mut view = gpui::VisualTestContext::from_window(picker, cx);
@@ -653,11 +684,11 @@ mod tests {
             panel
                 .update(cx, |s, _, _| {
                     assert!(!s.chat.selecting && s.chat.selection.is_none(), "{input}");
-                    let picked = s.chat.region.map(|r| (r.x, r.y, r.width, r.height));
+                    let picked = s.chat.region.map(|r| [r.x, r.y, r.width, r.height]);
                     match input {
                         "escape" => assert!(picked.is_none()),
-                        "keyboard" => assert_eq!(picked, Some((258, 225, 300, 258))),
-                        _ => assert_eq!(picked, Some((160, 180, 95, 100))),
+                        "keyboard" => assert_eq!(picked, Some([258, 225, 300, 258].map(units))),
+                        _ => assert_eq!(picked, Some([160, 180, 95, 100].map(units))),
                     }
                 })
                 .unwrap();

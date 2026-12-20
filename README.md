@@ -23,7 +23,8 @@
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-Type `Where is the export button?` in the floating bar to highlight it.
+Click the Skyhand symbol at the top of your screen to type, or choose the
+microphone to speak. Try `Where is the export button?` to highlight it.
 Type `Click Export` to ask Skyhand to click it. The first time a request needs
 desktop control in a session, Skyhand asks you to allow it.
 
@@ -75,7 +76,7 @@ before opening the installer.
 1. Open an app with a visible control named **Search**, or open the
    [practice editor](docs/guide-practice.html) from a local checkout. Choose a
    window without private information and keep it in front.
-2. Launch Skyhand. Drag the Skyhand logo to move the bar out of the way.
+2. Launch Skyhand. Click the small Skyhand symbol or press **Ctrl Shift Space**.
    Type `Find Search` or, in the practice editor, `Find Grid`. Press **Enter**
    or choose **Send**. Standard tasks start without a countdown.
 3. Follow the permission prompt if Skyhand needs access to the window.
@@ -88,6 +89,11 @@ before opening the installer.
 Watch for **Magic Mouse**, Skyhand’s temporary pointer. It marks the target
 of a highlight or click, then fades. Your clicks pass through to the app.
 The system pointer has its own movement setting.
+
+A short answer can appear as text beside the relevant content. Skyhand can
+outline, circle, underline or point to a control while you read. The text
+and marks let clicks through. Click the symbol to read the full answer or
+ask a follow-up. See [on-screen answers](docs/interactive-sessions.md#on-screen-answers).
 
 Skyhand infers the kind of help you want from your words. Questions such as
 `Explain this document` are read-only. `Teach me Photoshop` asks for a
@@ -135,8 +141,8 @@ internet connection and sends its words to Google.
   to get a read-only answer, then choose **Continue** to resume the task.
 - Choose **More → End session** to end interactive work, guides, voice and
   Live. Scheduled work stays separate. With Skyhand running, **Ctrl Shift
-  Space** opens a session or ends the active one. Pressing **Escape twice**
-  within half a second also ends it. Change the shortcut in **More → Settings**.
+  Space** opens or folds the typing bar without ending the session. Press
+  **Escape twice** within half a second to end it. Change the shortcut in **More → Settings**.
   The listener requires permission to observe keys. The foreground app can
   also handle these shortcuts.
 - Use **Stop** on the bar to cancel active and pending work, including queued
@@ -161,8 +167,10 @@ Skyhand recognizes English locally with Whisper. In **More → Settings**,
 find **Voice input** and choose **Download model** (about 61 MB). You can
 also choose a microphone and adjust sensitivity there.
 
-Choose **Microphone** on the bar to start voice control. It keeps listening
-between commands and while you type. Use the same button to turn it off.
+Choose **Microphone** on the badge or typing bar to start voice control.
+It keeps listening between commands and while you type. Choose the white
+stop button beside **Listening** to turn it off. While a request is running,
+**Stop** cancels work too.
 Allow Microphone access when prompted. Desktop control still needs your
 permission. For a custom request, say “Computer” first.
 
@@ -296,7 +304,7 @@ These shortcuts work while Skyhand has focus.
 | Settings | `⌘ ,` | `Ctrl ,` |
 | Turn voice control on or off | `⌘ Shift V` | `Ctrl Shift V` |
 | Dictate a task | `⌘ Shift D` | `Ctrl Shift D` |
-| Show the floating bar | `⌘ Shift F` | `Ctrl Shift F` |
+| Toggle the typing bar | `⌘ Shift F` | `Ctrl Shift F` |
 | Quit | `⌘ Q` | `Ctrl Q` |
 
 ## Build from source
