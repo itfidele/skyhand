@@ -613,6 +613,16 @@ pub(crate) fn dispatch(
         Action::Key { key } => {
             let (code, flags) = shortcut(key)?;
             focused(&*live_app(obs)?)?;
+            if key == "cmd+w" && obs.app == "System Settings" {
+                // Recheck the named window at the final input gate, after
+                // the user may have spent time reviewing this exact shortcut.
+                let verify = || {
+                    check()?;
+                    skyhand_perception::verify_settings_window(obs)?;
+                    check()
+                };
+                return key_pair(code, flags, &[], &verify, before_pixel);
+            }
             key_pair(code, flags, &[], check, before_pixel)
         }
         Action::Scroll { dy } => {
@@ -848,6 +858,9 @@ mod tests {
 
     #[test]
     fn shortcuts_are_constrained() {
+        let (code, flags) = shortcut("cmd+w").unwrap();
+        assert_eq!(code, 13);
+        assert_eq!(flags, Flags::MaskCommand);
         let (code, flags) = shortcut("cmd+shift+t").unwrap();
         assert_eq!(code, 17);
         assert!(flags.contains(Flags::MaskCommand | Flags::MaskShift));

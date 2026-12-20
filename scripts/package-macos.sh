@@ -23,12 +23,17 @@ esac
 if [[ -n ${APPLE_CERTIFICATE_BASE64:-}${APPLE_CERTIFICATE_PASSWORD:-}${APPLE_ID:-}${APPLE_TEAM_ID:-}${APPLE_APP_SPECIFIC_PASSWORD:-} ]]; then
     signed=true
 fi
+preview_identity=${SKYHAND_PREVIEW_SIGN_IDENTITY:-}
 if $signed; then
+    [[ -z $preview_identity ]] || fail "Preview signing cannot be combined with release signing."
     : "${APPLE_CERTIFICATE_BASE64:?Missing Developer ID Application P12}"
     : "${APPLE_CERTIFICATE_PASSWORD:?Missing P12 password}"
     : "${APPLE_ID:?Missing Apple ID}"
     : "${APPLE_APP_SPECIFIC_PASSWORD:?Missing app-specific password}"
     [[ ${APPLE_TEAM_ID:-} =~ ^[A-Z0-9]{10}$ ]] || fail "Invalid APPLE_TEAM_ID"
+elif [[ -n $preview_identity ]]; then
+    [[ $preview_identity =~ ^[a-fA-F0-9]{40}$ ]] ||
+        fail "Use the 40-digit fingerprint of an Apple Development identity for local previews."
 else
     echo "Building an ad hoc preview without Developer ID or notarization."
 fi
@@ -64,6 +69,20 @@ done
 # because Homebrew no longer provides librsvg for Intel Macs.
 cp LICENSE "$bin/THIRD_PARTY_NOTICES.txt" packaging/macos/Skyhand.icns "$resources/"
 cp packaging/macos/Info.plist "$plist"
+# An isolated development binary must never replace the installed app's
+# privacy identity or share its background agent.
+case "$("$exe/skyhand-app" --bundle-id)" in
+    com.nexttek.skyhand)
+        [[ -z $preview_identity ]] || fail "Development signing requires an isolated preview."
+        ;;
+    com.nexttek.skyhand.preview)
+        [[ "$signed" == false && $1 == *-preview.* ]] || fail "Isolated previews are for local testing only."
+        plutil -replace CFBundleIdentifier -string com.nexttek.skyhand.preview "$plist"
+        plutil -replace CFBundleName -string "Skyhand Preview" "$plist"
+        plutil -replace CFBundleDisplayName -string "Skyhand Preview" "$plist"
+        ;;
+    *) fail "Unexpected Skyhand bundle identity" ;;
+esac
 plutil -replace CFBundleShortVersionString -string "$short_version" "$plist"
 plutil -replace CFBundleVersion -string "$2" "$plist"
 plutil -insert SkyhandVersion -string "$1" "$plist"
@@ -82,6 +101,13 @@ if $signed; then
         awk -v team="($APPLE_TEAM_ID)" '/"Developer ID Application:/ && index($0, team) { print $2 }')
     [[ $identity =~ ^[a-fA-F0-9]{40}$ ]] || fail "Expected one valid Developer ID Application identity for this team."
     sign=(--keychain "$keychain" --sign "$identity" --timestamp)
+elif [[ -n $preview_identity ]]; then
+    # Use one explicit development identity across local builds. Never silently
+    # fall back to a new ad hoc identity if a selected certificate is missing.
+    identity=$(security find-identity -v -p codesigning |
+        awk -v fingerprint="$preview_identity" '/"Apple Development:/ && toupper($2) == toupper(fingerprint) { print $2 }')
+    [[ $identity =~ ^[a-fA-F0-9]{40}$ ]] || fail "Expected one valid Apple Development identity for the preview."
+    sign=(--sign "$identity" --timestamp=none)
 fi
 
 for helper in skyhand skyhand-daemon; do

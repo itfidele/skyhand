@@ -16,6 +16,16 @@ Install Xcode Command Line Tools with `xcode-select --install`. Install CMake
 with `brew install cmake` if you use Homebrew. The supported deployment target
 is macOS 14 or later.
 
+For a local build with its own permissions and data, set
+`SKYHAND_ISOLATED_PREVIEW=1` and `SKYHAND_VERSION=0.2.7-preview.3` when
+building the release binaries. Use the same version with
+`scripts/package-macos.sh`. For repeat testing, set
+`SKYHAND_PREVIEW_SIGN_IDENTITY` when packaging to the 40-character fingerprint
+of an Apple Development identity from `security find-identity -v -p codesigning`.
+Use the same identity for each update. Without it, the package uses ad hoc
+signing and [macOS can require fresh privacy grants after each build](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+This option only works for isolated local previews. It cannot sign releases.
+
 ### Windows
 
 Use the x64 MSVC Rust toolchain. Install Visual Studio Build Tools with the

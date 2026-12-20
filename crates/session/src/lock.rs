@@ -32,9 +32,9 @@ pub fn monitor() -> Result<Arbiter> {
         skyhand_actuation::monitoring_permission(),
         "Input Monitoring is required for Control mode"
     );
-    let guard = GUARD
-        .get_or_init(|| {
-            let driver = Arbiter::default();
+    initialize(
+        &GUARD,
+        |driver| {
             let copy = driver.clone();
             // Keep the callback short. The system disables slow input taps.
             use skyhand_actuation::Input;
@@ -44,8 +44,24 @@ pub fn monitor() -> Result<Arbiter> {
                 Input::Button { index, down } => copy.mouse_button(index, down),
                 Input::Other => copy.interrupt(false),
             })
-            .map_err(|e| e.to_string())?;
+        },
+        || {
             std::thread::spawn(watch);
+        },
+    )
+}
+
+fn initialize(
+    guard: &OnceLock<Result<Guard, String>>,
+    install: impl FnOnce(&Arbiter) -> Result<()>,
+    start_watcher: impl FnOnce(),
+) -> Result<Arbiter> {
+    let guard = guard
+        .get_or_init(|| {
+            let driver = Arbiter::default();
+            #[cfg(not(target_os = "macos"))]
+            install(&driver).map_err(|e| e.to_string())?;
+            start_watcher();
             Ok(Guard {
                 driver,
                 saved: AtomicU64::new(0),
@@ -53,6 +69,10 @@ pub fn monitor() -> Result<Arbiter> {
         })
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // The macOS event tap can be lost independently of the process. A new
+    // task may restore it, but must retain every stop and the single watcher.
+    #[cfg(target_os = "macos")]
+    install(&guard.driver)?;
     Ok(guard.driver.clone())
 }
 
@@ -119,6 +139,27 @@ fn follow(guard: &Guard, db: &Store, poll: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tap_retry_uses_one_watcher_and_preserves_emergency_stops() {
+        let guard = OnceLock::new();
+        let watchers = AtomicU64::new(0);
+        let watch = || {
+            watchers.fetch_add(1, SeqCst);
+        };
+        let install = |driver: &Arbiter| {
+            driver.halt();
+            anyhow::bail!("Tap unavailable")
+        };
+        assert!(initialize(&guard, install, watch).is_err());
+        let first = initialize(&guard, |_| Ok(()), watch).unwrap();
+        assert!(first.halted());
+        first.halt();
+        let second = initialize(&guard, |_| Ok(()), watch).unwrap();
+        assert_eq!(second.halts(), 2);
+        assert_eq!(watchers.load(SeqCst), 1);
+    }
 
     #[test]
     fn processes_agree_and_a_new_press_is_never_lost() {

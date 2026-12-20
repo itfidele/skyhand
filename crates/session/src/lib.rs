@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use skyhand_actuation::{Missing, Partial};
+pub use skyhand_brains::commands::close_settings;
 use skyhand_brains::{Brain, Provider, Reply};
 use skyhand_core::{
     Action, AnswerShape, COMMANDS, Mode, Observation, Presentation, Task,
@@ -1347,6 +1348,19 @@ impl Session {
             self.task.summary = step.clone();
             return Ok(None);
         }
+        #[cfg(target_os = "macos")]
+        let closing_settings = close_settings(&self.task.goal);
+        #[cfg(target_os = "macos")]
+        if closing_settings {
+            ensure!(
+                self.id.is_some()
+                    && self.task.manual_resume
+                    && !self.task.unattended
+                    && !self.hosting
+                    && self.task.fallback.is_none(),
+                "Ask Skyhand directly to close the active System Settings window."
+            );
+        }
         self.log("Using built-in commands".into())?;
         if self.task.spoken {
             self.settle()?;
@@ -1362,7 +1376,14 @@ impl Session {
                         self.read(false)?;
                     }
                     let obs = self.last.as_ref().context("No active window")?;
-                    skyhand_brains::commands::next(&self.task, obs)
+                    let proposed = skyhand_brains::commands::next(&self.task, obs);
+                    #[cfg(target_os = "macos")]
+                    if closing_settings
+                        && matches!(&proposed, Ok(Action::Key { key }) if key == "cmd+w")
+                    {
+                        skyhand_perception::verify_settings_window(obs)?;
+                    }
+                    proposed
                 }
                 Err(error) => Err(error),
             };
@@ -2700,6 +2721,26 @@ done"#;
         driver.interrupt(true);
         assert!(s.read(false).is_err());
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn close_settings_requires_direct_submission_and_never_skips_review() {
+        let mut s = fixture();
+        s.task.goal = "Close settings".into();
+        s.task.mode = Mode::Control;
+        s.task.manual_resume = true;
+        assert!(s.commands().unwrap_err().to_string().contains("directly"));
+        assert!(s.task.steps.is_empty() && s.observations == 0);
+        s.id = Some(1);
+        let mut obs = s.last.take().unwrap();
+        obs.app = "System Settings".into();
+        assert!(!s.commanded(
+            &Action::Key {
+                key: "cmd+w".into()
+            },
+            &obs
+        ));
+    }
+
     #[test]
     fn only_the_users_own_commands_skip_the_click_approval() {
         let mut s = fixture();

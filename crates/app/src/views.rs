@@ -407,7 +407,7 @@ impl Panel {
             (
                 "mic",
                 "Microphone",
-                "Control your computer by voice and dictate tasks. Speech stays on this device.",
+                "Speak commands or dictate. Speech stays on this device.",
             ),
             (
                 "bell",
@@ -421,28 +421,47 @@ impl Panel {
             line()
                 .child(glyph(symbol, t.tint, 20.))
                 .child(t.setting(name, hint).flex_1().px_0().py_0().min_h_0())
-                .child(if self.scan.access[i] {
-                    row()
-                        .gap(px(4.))
-                        .text_color(t.muted)
-                        .child(glyph("check", t.good, 14.))
-                        .child("Allowed")
+                .child(
+                    if self.scan.access[i]
+                        && self.control_allowed()
+                        && self.agent_access.blocked_for(i)
+                    {
+                        t.button(("reconnect", i), "Reconnect")
+                            .on_click(run(cx, Cmd::ReconnectControl))
+                            .into_any_element()
+                    } else if self.scan.access[i] {
+                        row()
+                            .gap(px(4.))
+                            .text_color(t.muted)
+                            .child(glyph("check", t.good, 14.))
+                            .child("Allowed")
+                            .into_any_element()
+                    } else {
+                        t.button(
+                            ("permission", i),
+                            if cfg!(target_os = "linux") {
+                                "Show instructions"
+                            } else {
+                                "Open settings…"
+                            },
+                        )
+                        .on_click(run(cx, Cmd::Permission(i)))
                         .into_any_element()
-                } else {
-                    t.button(
-                        ("permission", i),
-                        if cfg!(target_os = "linux") {
-                            "Show instructions"
-                        } else {
-                            "Open settings…"
-                        },
-                    )
-                    .on_click(run(cx, Cmd::Permission(i)))
-                    .into_any_element()
-                })
+                    },
+                )
         })
         .collect();
-        col().child(t.group("", rows))
+        let enabled = self.prefs.remember_control;
+        col()
+            .child(t.group(
+                "",
+                vec![t.setting("Remember computer control",
+                "Let Skyhand click and type across apps. Sensitive actions still need approval.")
+                .child(t.switch("remember-control", "Remember computer control", enabled)
+                    .on_click(run(cx,if enabled {Cmd::ForgetControl} else {Cmd::SetupControl})))
+                .into_any_element()],
+            ))
+            .child(t.group("", rows))
     }
 
     fn brains(&self, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {

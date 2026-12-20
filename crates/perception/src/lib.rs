@@ -11,9 +11,10 @@ mod win;
 pub use linux::{front_frame, front_window, frontmost, observe, permissions, prepare};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Desktop, activate_existing, ax_attr, ax_bounds, ax_input_key, ax_label, ax_secure, ax_text,
-    ax_text_role, ax_window, ax_window_key, background, front_frame, front_window, frontmost,
-    observe, permissions, prepare,
+    Desktop, PermissionTarget, accessibility_permission, activate_existing, ax_attr, ax_bounds,
+    ax_input_key, ax_label, ax_secure, ax_text, ax_text_role, ax_window, ax_window_key, background,
+    front_frame, front_window, frontmost, observe, permission_target, permissions, prepare,
+    verify_settings_window,
 };
 #[cfg(windows)]
 pub use win::{

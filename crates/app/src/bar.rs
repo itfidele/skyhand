@@ -52,18 +52,31 @@ impl Panel {
             card.dismiss = true;
             let confirm = Cmd::Chat(Event::Confirm(prompt.clone()));
             match prompt {
-                Prompt::Control(text, _) => {
-                    let text = self
-                        .chat
-                        .clarification
-                        .as_ref()
-                        .map(|goal| format!("{goal} — {text}"))
-                        .unwrap_or_else(|| text.clone());
-                    card.title = "Allow control for this session?";
-                    card.text = format!(
-                        "“{text}”\nSkyhand can click and type for you. Move your mouse or type to pause."
-                    );
-                    card.actions.push(("Allow control", confirm));
+                Prompt::Control(..) | Prompt::EnableControl => {
+                    card.title = "Allow Skyhand to control your computer?";
+                    card.text = "Skyhand can click and type across apps. You can change this choice in More → Permissions.".into();
+                    if let Prompt::Control(text, _) = prompt {
+                        let goal = self
+                            .chat
+                            .clarification
+                            .as_ref()
+                            .map_or_else(|| text.clone(), |goal| format!("{goal} — {text}"));
+                        card.text = format!("“{goal}”\n{}", card.text);
+                    }
+                    card.actions
+                        .push(("Allow & remember", Cmd::RememberControl(prompt.clone())));
+                    card.actions.push(("Only this session", confirm));
+                }
+                Prompt::SettingUp => {
+                    let (title, body, step) = self.setup_status();
+                    card.title = title;
+                    card.text = body.into();
+                    if let Some(i) = step {
+                        card.actions.push(("Open settings", Cmd::Permission(i)));
+                    } else if self.agent_access.blocked() {
+                        card.actions.push(("Reconnect", Cmd::ReconnectControl));
+                    }
+                    card.actions.push(("Cancel", Cmd::Chat(Event::Dismiss)));
                 }
                 Prompt::Schedule(goal, rule) => {
                     card.title = "Run automatically when your computer is idle?";

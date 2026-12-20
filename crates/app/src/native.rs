@@ -1,8 +1,36 @@
 //! Tray callbacks post commands to a local channel. Only the foreground GPUI
 //! executor drains it, so native callbacks cannot reenter GPUI during a menu action.
 pub use platform::{
-    Tray, about, accent, approve_notification, extra_status, finish_menus, install, permission,
+    Tray, about, accent, approve_notification, extra_status, finish_menus, install,
 };
+
+#[cfg(target_os = "macos")]
+mod permissions;
+
+/// Schedule a native prompt without waiting for macOS or opening Settings.
+/// True means queued, not granted. Recheck access in the normal background
+/// scan. Request screen capture (0) only in response to an explicit choice.
+pub fn request_permission(index: usize) -> anyhow::Result<bool> {
+    if cfg!(test) {
+        return Ok(false);
+    }
+    #[cfg(target_os = "macos")]
+    return permissions::request(index);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = index;
+        Ok(false)
+    }
+}
+
+/// Explicit permission button, off the UI thread. If macOS already received
+/// a request, open the relevant settings pane without resetting any grants.
+pub fn permission(index: usize) -> anyhow::Result<()> {
+    if cfg!(test) || request_permission(index)? {
+        return Ok(());
+    }
+    platform::permission(index)
+}
 
 std::cfg_select! {
     target_os = "macos" => {
@@ -16,9 +44,6 @@ std::cfg_select! {
                 NSApplication, NSCellImagePosition, NSColor, NSColorSpace, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton,
                 NSStatusItem, NSVariableStatusItemLength,
             };
-            use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
-            use objc2_core_foundation::{CFBoolean, CFDictionary};
-            use objc2_core_graphics::{CGRequestListenEventAccess, CGRequestScreenCaptureAccess};
             use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
             use objc2_foundation::{MainThreadMarker, NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSSet, NSString, ns_string};
             use objc2_user_notifications::{
@@ -31,7 +56,7 @@ std::cfg_select! {
             use skyhand_core::PRODUCT;
             use std::{
                 cell::Cell, process::Command as Process, ptr::NonNull,
-                sync::{atomic::{AtomicBool, Ordering}, mpsc}, time::Duration,
+                sync::mpsc, time::Duration,
             };
 
             #[derive(Clone, Copy)]
@@ -346,56 +371,8 @@ std::cfg_select! {
                 )
             }
 
-            /// Ask for a permission again, for this build. macOS ties each one to the
-            /// signature of the app. Without a Developer ID that is one exact build, so
-            /// an update leaves an entry that System Settings shows as on but that no
-            /// longer matches. Turning it off and on does not repair it. Remove it first.
-            ///
-            /// Returns false if System Settings must be opened instead. That includes every
-            /// later time, because macOS may apply a new permission only after a
-            /// restart, and asking again would remove it.
-            fn renew(index: usize, service: &str) -> Result<bool> {
-                static ASKED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
-                if !bundled() || ASKED[index].swap(true, Ordering::SeqCst) {
-                    return Ok(false);
-                }
-                let id = NSBundle::mainBundle().bundleIdentifier().context("No bundle identifier")?;
-                let status = Process::new("/usr/bin/tccutil")
-                    .args(["reset", service, &id.to_string()])
-                    .status()?;
-                if !status.success() {
-                    return Ok(false);
-                }
-                match index {
-                    0 => {
-                        CGRequestScreenCaptureAccess();
-                    }
-                    1 => {
-                        // SAFETY: this option takes a Boolean, and both are immutable
-                        // system constants.
-                        unsafe {
-                            let ask = CFDictionary::from_slices(
-                                &[kAXTrustedCheckOptionPrompt],
-                                &[CFBoolean::new(true)],
-                            );
-                            AXIsProcessTrustedWithOptions(Some(ask.as_opaque()));
-                        }
-                    }
-                    _ => {
-                        CGRequestListenEventAccess();
-                    }
-                }
-                Ok(true)
-            }
-
             /// Call only in response to a user's permission button, off the UI thread.
             pub fn permission(index: usize) -> Result<()> {
-                // The system's own prompt leads to the right page of System Settings.
-                if let Some(service) = ["ScreenCapture", "Accessibility", "ListenEvent"].get(index)
-                    && renew(index, service)?
-                {
-                    return Ok(());
-                }
                 let pane = match index {
                     0 => "com.apple.preference.security?Privacy_ScreenCapture",
                     1 => "com.apple.preference.security?Privacy_Accessibility",

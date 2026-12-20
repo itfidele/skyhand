@@ -15,7 +15,15 @@ pub const PRODUCT: &str = "Skyhand";
 pub const COMMANDS: &str = "commands";
 /// Stands in for the app name when no app window is open.
 const DESKTOP: &str = "Desktop";
-pub const APP_ID: &str = "com.nexttek.skyhand";
+/// Keep a local macOS preview's OS grants, agent and saved settings
+/// independent from the installed app, including after a system relaunch.
+pub const APP_ID: &str = if cfg!(target_os = "macos")
+    && matches!(option_env!("SKYHAND_ISOLATED_PREVIEW"), Some(v) if matches!(v.as_bytes(), b"1"))
+{
+    "com.nexttek.skyhand.preview"
+} else {
+    "com.nexttek.skyhand"
+};
 /// Release builds set the published version, which can be ahead of the manifest.
 pub const VERSION: &str = match option_env!("SKYHAND_VERSION") {
     Some(version) => version,

@@ -46,6 +46,9 @@ fn prepare_home(root: &std::path::Path) -> Result<()> {
 #[serde(default)]
 pub struct Settings {
     pub local_only: bool,
+    /// The user explicitly chose to remember interactive control consent.
+    /// OS permissions, app restrictions and exact action approvals are separate.
+    pub remember_control: bool,
     pub consent: Vec<String>,
     pub order: Vec<String>,
     pub pinned: String,
@@ -81,6 +84,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             local_only: false,
+            remember_control: false,
             consent: vec![],
             order: vec![],
             pinned: COMMANDS.into(),
@@ -241,6 +245,25 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_is_opt_in_for_new_and_existing_profiles() -> Result<()> {
+        let db = Store::init(Connection::open_in_memory()?)?;
+        assert!(!db.settings()?.remember_control);
+        db.conn.execute(
+            "INSERT INTO settings(id,data) VALUES(1,?)",
+            [r#"{"voice":true}"#],
+        )?;
+        let mut old = db.settings()?;
+        assert!(!old.remember_control && old.voice);
+        for enabled in [true, false] {
+            old.remember_control = enabled;
+            db.save_settings(&old)?;
+            let saved = db.settings()?;
+            assert_eq!(saved.remember_control, enabled);
+            assert!(saved.voice && saved.consent.is_empty());
+        }
+        Ok(())
+    }
     #[test]
     fn checkpoints() {
         let db = Store::init(Connection::open_in_memory().unwrap()).unwrap();

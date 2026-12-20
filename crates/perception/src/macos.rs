@@ -18,15 +18,18 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGDisplayBounds, CGMainDisplayID, CGPreflightScreenCaptureAccess, CGRectContainsRect,
-    CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowLayer, kCGWindowOwnerPID,
+    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
 };
 use skyhand_core::{Element, Observation, Policy, WindowFrame};
 
-pub fn permissions() -> (bool, bool) {
+pub fn accessibility_permission() -> bool {
     // SAFETY: AXIsProcessTrusted has no preconditions and does not prompt.
-    (CGPreflightScreenCaptureAccess(), unsafe {
-        AXIsProcessTrusted()
-    })
+    unsafe { AXIsProcessTrusted() }
+}
+
+pub fn permissions() -> (bool, bool) {
+    (CGPreflightScreenCaptureAccess(), accessibility_permission())
 }
 
 /// Keep a helper process out of the Dock. Every Skyhand executable is in the app
@@ -116,16 +119,249 @@ fn focused_window<T>(read: impl FnOnce(u64, &AXUIElement) -> T) -> Result<T> {
     })
 }
 
-/// Ordinary visible windows, in front-to-back order. No titles or pixels.
-fn window_apps() -> Result<Vec<Retained<NSRunningApplication>>> {
+type WindowInfo = CFDictionary<CFString, CFType>;
+
+fn visible_windows() -> Option<CFRetained<CFArray<WindowInfo>>> {
     let windows = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
-    )
-    .context("Could not inspect running apps")?;
+    )?;
     // SAFETY: the window list is a front-to-back array of CF dictionaries with
     // string keys. Each value is type checked before use.
-    let windows = unsafe { windows.cast_unchecked::<CFDictionary<CFString, CFType>>() };
+    Some(unsafe { CFRetained::cast_unchecked(windows) })
+}
+
+/// The window a pending command referred to before opening System Settings.
+/// No AX handle, title, contents or screenshot is needed to remember it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionTarget {
+    pid: i32,
+    number: u32,
+}
+
+#[derive(PartialEq)]
+struct PermissionWindow {
+    target: PermissionTarget,
+    frame: CGRect,
+    behind_skyhand: bool,
+}
+
+impl PermissionWindow {
+    fn can_resume(&self, count_windows: impl FnOnce() -> Option<usize>) -> bool {
+        // prepare(true) can activate an app, but can't choose which of its
+        // windows will come forward. Let the user choose if there are several.
+        !self.behind_skyhand || count_windows() == Some(1)
+    }
+}
+
+impl PermissionTarget {
+    fn candidate(
+        active: i32,
+        skyhand_active: bool,
+        pid: i32,
+        number: u32,
+        bundle: &str,
+    ) -> Option<Self> {
+        if active <= 0 || pid <= 0 || number == 0 || (!skyhand_active && active != pid) {
+            return None;
+        }
+        let id = bundle.to_ascii_lowercase();
+        if id.is_empty()
+            || [
+                "com.apple.systempreferences",
+                "com.apple.systemsettings",
+                "com.apple.securityagent",
+                "com.apple.securityui",
+                "com.apple.loginwindow",
+                "com.apple.coreauthui",
+                "com.apple.localauthentication",
+                "com.apple.usernotificationcenter",
+                "com.apple.appkit.xpc.openandsavepanelservice",
+            ]
+            .iter()
+            .any(|blocked| id.starts_with(blocked))
+        {
+            return None;
+        }
+        Some(Self { pid, number })
+    }
+
+    /// Recheck after permission is granted, without activating any application.
+    /// Only inspect window identity, role and geometry, never user contents.
+    pub fn current(&self) -> bool {
+        autoreleasepool(|_| {
+            // SAFETY: this checks trust without prompting. The PID was verified
+            // by the WindowServer snapshot and AX messaging has a short timeout.
+            if !unsafe { AXIsProcessTrusted() } {
+                return false;
+            }
+            let Some(snapshot) = permission_window() else {
+                return false;
+            };
+            if snapshot.target != *self {
+                return false;
+            }
+            let app = unsafe { AXUIElement::new_application(self.pid) };
+            unsafe { app.set_messaging_timeout(0.1) };
+            if !snapshot
+                .can_resume(|| Some(ax_attr(&app, "AXWindows")?.downcast_ref::<CFArray>()?.len()))
+            {
+                return false;
+            }
+            let Some(window) = ax_window(&app) else {
+                return false;
+            };
+            owned_by(&window, self.pid)
+                && ax_bounds(&window)
+                    .is_some_and(|bounds| capture::same_frame(snapshot.frame, bounds))
+                && standard_window(&window)
+                && permission_window() == Some(snapshot)
+        })
+    }
+}
+
+fn standard_window(window: &AXUIElement) -> bool {
+    ax_text(window, "AXRole") == "AXWindow"
+        && ax_text(window, "AXSubrole") == "AXStandardWindow"
+        && ax_text(window, "AXMinimized") == "false"
+        && attribute(window, "AXModal").is_ok_and(|modal| {
+            modal.is_none_or(|v| v.downcast_ref::<CFBoolean>().is_some_and(|v| !v.as_bool()))
+        })
+        && attribute(window, "AXSheets").is_ok_and(|sheets| {
+            sheets.is_none_or(|v| v.downcast_ref::<CFArray>().is_some_and(|v| v.is_empty()))
+        })
+}
+
+fn system_settings(bundle: Option<&str>, executable: Option<&str>) -> bool {
+    bundle == Some("com.apple.systempreferences")
+        && executable
+            == Some("/System/Applications/System Settings.app/Contents/MacOS/System Settings")
+}
+
+/// Validate a direct close request without launching, activating, or sending
+/// input. A visible title, app name, or a control labeled "Close" isn't enough.
+pub fn verify_settings_window(obs: &Observation) -> Result<()> {
+    ensure!(
+        obs.app == "System Settings"
+            && obs.window != 0
+            && obs.frame.is_some()
+            && obs.region.is_none()
+            && !obs.secure
+            && !obs.elements.iter().any(|e| e.focused && e.secure),
+        "Bring the System Settings window to the front, then ask again."
+    );
+    autoreleasepool(|_| {
+        let app = front()?;
+        let pid = app.processIdentifier();
+        ensure!(
+            system_settings(
+                app.bundleIdentifier().map(|id| id.to_string()).as_deref(),
+                app.executableURL()
+                    .and_then(|url| url.path())
+                    .map(|s| s.to_string())
+                    .as_deref(),
+            ),
+            "The active app isn't macOS System Settings."
+        );
+        // SAFETY: front() provides a live, positive PID. Bound all AX requests.
+        let ax = unsafe { AXUIElement::new_application(pid) };
+        unsafe { ax.set_messaging_timeout(0.2) };
+        let element = |owner: &AXUIElement, key| {
+            ax_attr(owner, key).and_then(|v| v.downcast::<AXUIElement>().ok())
+        };
+        let window = element(&ax, "AXFocusedWindow").context("No focused Settings window")?;
+        ensure!(
+            owned_by(&window, pid)
+                && ax_window_key(pid, &window) == obs.window
+                && window_frame(&window) == obs.frame
+                && ax_text(&window, "AXTitle") == obs.title
+                && standard_window(&window),
+            "The Settings window changed or has a dialog open."
+        );
+        let close = element(&window, "AXCloseButton").context("No window close button")?;
+        ensure!(
+            owned_by(&close, pid)
+                && ax_text(&close, "AXSubrole") == "AXCloseButton"
+                && ax_text(&close, "AXEnabled") == "true"
+                && element(&ax, "AXFocusedUIElement").is_some_and(|el| !ax_secure(&el))
+                && element(&ax, "AXFocusedWindow").as_deref() == Some(&*window)
+                && front()?.processIdentifier() == pid,
+            "The Settings window can no longer be closed safely."
+        );
+        Ok(())
+    })
+}
+
+/// Snapshot before prompting. Works without Accessibility or Screen Recording.
+pub fn permission_target() -> Option<PermissionTarget> {
+    autoreleasepool(|_| permission_window().map(|snapshot| snapshot.target))
+}
+
+fn permission_window() -> Option<PermissionWindow> {
+    let active = front().ok()?;
+    let active_pid = active.processIdentifier();
+    let own = skyhand(&active);
+    for info in visible_windows()?.iter() {
+        // SAFETY: these system-provided keys are immutable.
+        let (layer, owner, number, alpha, bounds) = unsafe {
+            (
+                kCGWindowLayer,
+                kCGWindowOwnerPID,
+                kCGWindowNumber,
+                kCGWindowAlpha,
+                kCGWindowBounds,
+            )
+        };
+        let integer = |key: &CFString| info.get(key)?.downcast_ref::<CFNumber>()?.as_i32();
+        if integer(layer)? != 0 {
+            continue;
+        }
+        let pid = integer(owner)?;
+        let app = running(pid)?;
+        if skyhand(&app) {
+            continue;
+        }
+        // Never search farther down the stack past a dialog, an unknown
+        // owner, System Settings, or a different foreground application.
+        if app.activationPolicy() != NSApplicationActivationPolicy::Regular
+            || app.isHidden()
+            || app.isTerminated()
+            || info.get(alpha)?.downcast_ref::<CFNumber>()?.as_f64()? <= 0.
+        {
+            return None;
+        }
+        let target = PermissionTarget::candidate(
+            active_pid,
+            own,
+            pid,
+            integer(number)?.try_into().ok()?,
+            &app.bundleIdentifier()?.to_string(),
+        )?;
+        let mut frame = CGRect::default();
+        let dictionary = info.get(bounds)?;
+        // SAFETY: the dictionary is retained and frame stays valid through the call.
+        let valid = unsafe {
+            CGRectMakeWithDictionaryRepresentation(
+                Some(dictionary.downcast_ref::<CFDictionary>()?),
+                &mut frame,
+            )
+        };
+        return (valid
+            && frame.size.width > 0.
+            && frame.size.height > 0.
+            && front().ok()?.processIdentifier() == active_pid)
+            .then_some(PermissionWindow {
+                target,
+                frame,
+                behind_skyhand: own,
+            });
+    }
+    None
+}
+
+/// Ordinary visible windows, in front-to-back order. No titles or pixels.
+fn window_apps() -> Result<Vec<Retained<NSRunningApplication>>> {
+    let windows = visible_windows().context("Could not inspect running apps")?;
     let mut seen = std::collections::HashSet::new();
     Ok(windows
         .iter()
@@ -599,6 +835,72 @@ pub(super) fn observe_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_settings_requires_both_apple_identity_and_system_executable() {
+        let bundle = Some("com.apple.systempreferences");
+        let installed =
+            Some("/System/Applications/System Settings.app/Contents/MacOS/System Settings");
+        assert!(system_settings(bundle, installed));
+        assert!(!system_settings(bundle, None));
+        assert!(!system_settings(None, installed));
+        assert!(!system_settings(Some("other.systempreferences"), installed));
+        assert!(!system_settings(
+            bundle,
+            Some("/Applications/System Settings.app/Contents/MacOS/System Settings")
+        ));
+    }
+
+    #[test]
+    fn pending_permission_follows_only_the_same_app_and_window() {
+        let capture = |active, own, pid, window| {
+            PermissionTarget::candidate(active, own, pid, window, "com.example.editor")
+        };
+        let expected = capture(10, false, 10, 100).unwrap();
+        assert_eq!(capture(42, true, 10, 100).as_ref(), Some(&expected));
+        assert_eq!(capture(10, false, 10, 100).as_ref(), Some(&expected));
+        assert_ne!(capture(10, false, 10, 101).as_ref(), Some(&expected));
+        assert_ne!(capture(20, false, 20, 100).as_ref(), Some(&expected));
+        assert!(capture(42, false, 10, 100).is_none());
+        assert!(capture(42, true, 10, 0).is_none());
+        assert!(capture(0, true, 10, 100).is_none());
+    }
+
+    #[test]
+    fn behind_skyhand_only_a_single_window_can_be_restored_by_activating_the_app() {
+        let mut snapshot = PermissionWindow {
+            target: PermissionTarget {
+                pid: 11,
+                number: 150,
+            },
+            frame: CGRect::default(),
+            behind_skyhand: true,
+        };
+        assert!(!snapshot.can_resume(|| None));
+        assert!(!snapshot.can_resume(|| Some(0)));
+        assert!(!snapshot.can_resume(|| Some(2)));
+        assert!(snapshot.can_resume(|| Some(1)));
+        snapshot.behind_skyhand = false;
+        assert!(snapshot.can_resume(|| panic!("The user has already selected the window")));
+    }
+
+    #[test]
+    fn settings_and_system_dialogs_cannot_inherit_a_pending_request() {
+        for bundle in [
+            "",
+            "com.apple.systempreferences",
+            "com.apple.SystemSettings",
+            "com.apple.systempreferences.Privacy",
+            "com.apple.SecurityAgent",
+            "com.apple.CoreAuthUI",
+            "com.apple.loginwindow",
+            "com.apple.appkit.xpc.openAndSavePanelService",
+        ] {
+            for own in [false, true] {
+                assert!(PermissionTarget::candidate(12, own, 12, 100, bundle).is_none());
+            }
+        }
+    }
 
     #[test]
     fn existing_apps_require_an_exact_name_or_the_selected_browser_bundle() {

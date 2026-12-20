@@ -17,7 +17,7 @@ Submitting a request folds the bar into a status badge. The badge stays above or
 | More | Open Activity, Connections, Extensions, Settings or Permissions. Choose **End session** here to finish. |
 | Stop | Cancel active and pending work, including queued scheduled runs. |
 
-The bar chooses how to help from your words. `Explain this document` asks for a read-only answer. `Where is the export button?` requests a highlight. `Open Safari` or `Make the background blue` requests desktop control. The first control request in a session prompts for **Allow control**. Review the request before allowing it. Follow any operating-system permission prompts, or check **More → Permissions**.
+The bar chooses how to help from your words. `Explain this document` asks for a read-only answer. `Where is the export button?` requests a highlight. `Open Safari` or `Make the background blue` requests desktop control. Review the first control request. Choose **Allow & remember** to keep control enabled across sessions or **Only this session** for temporary access. Change this choice in **More → Permissions**. On macOS, enable Accessibility and Input Monitoring when asked, then return to the original app window. Skyhand checks for grants automatically and waits up to five minutes for that window. Cancelling, changing your draft, stopping or restarting discards the pending request. Sensitive actions still require their own review.
 
 Built-in commands handle simple instructions locally. Explanations and multi-step work can require a model. Automatic selection checks for local models first. Text-only models use the accessibility tree without screenshots. On Apple silicon, **Download & use** installs an optional local vision model. Both speech and vision downloads show the current file, transferred bytes, a percentage when the size is known, and **Cancel**. Local-only mode blocks downloads. Check **More → Connections** to choose a provider, limit Skyhand to built-in commands or review access. See [model setup](../README.md#connect-a-model).
 
@@ -76,6 +76,8 @@ Type `Do this every Monday` to draft a recurrence for the last goal, or include 
 | Emergency stop | Stops work and locks Skyhand across restarts until you choose **Turn back on**. See [platform shortcuts](../README.md#stop-or-take-over). |
 
 Global shortcuts require the app to be running and permission to observe keys. The listener is passive. Your foreground app can also handle the keys. On macOS, check Input Monitoring. X11 support requires a local session. Use the on-screen buttons if shortcuts conflict.
+
+After you grant macOS access, Skyhand checks both the app and its background agent. If they disagree, Skyhand tries to reconnect the idle agent once. You can retry in **More → Permissions → Reconnect**. Failed commands stay stopped. To close the frontmost System Settings window, ask “Close Settings” again and review the action. Skyhand will leave dialogs alone.
 
 ## Magic Mouse and tutorials
 

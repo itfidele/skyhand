@@ -1,4 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod access;
 mod answer;
 mod badge;
 mod bar;
@@ -233,6 +234,7 @@ struct Panel {
     filter: Entity<Field>,
     prefs: Settings,
     scan: Scan,
+    agent_access: access::AgentAccess,
     download: Option<downloads::Download>,
     status: String,
     jobs: Vec<Record>,
@@ -279,6 +281,10 @@ struct Panel {
 enum Cmd {
     Visit(Page),
     Permission(usize),
+    SetupControl,
+    ReconnectControl,
+    ForgetControl,
+    RememberControl(chat::Prompt),
     Refresh,
     Chat(chat::Event),
     Submit,
@@ -350,6 +356,7 @@ impl Panel {
             filter: cx.new(|cx| Field::new("Apps to block, separated by commas", false, cx)),
             prefs: Settings::default(),
             download: None,
+            agent_access: Default::default(),
             scan: Scan {
                 access: [false; 5],
                 brains: vec![],
@@ -393,6 +400,7 @@ impl Panel {
         cx.observe(&panel.task, |s, _, cx| s.draft_changed(cx))
             .detach();
         if cx.is_test() {
+            panel.agent_access.report(Some([true, true]));
             panel.status.clear();
             panel.checking = false;
             return panel;
@@ -441,6 +449,9 @@ impl Panel {
                 s.jobs = jobs;
                 s.status.clear();
                 s.refresh(cx);
+                if std::env::args().nth(1).as_deref() == Some("--setup-control") {
+                    s.offer_control(cx);
+                }
             },
         );
         cx.spawn(async move |this, cx| {
@@ -491,10 +502,16 @@ impl Panel {
         })
         .detach();
         cx.spawn(async move |this, cx| {
+            let mut repair = false;
             loop {
                 let status = cx
                     .background_executor()
                     .spawn(async move {
+                        if repair {
+                            // An agent may have become busy, or gained access,
+                            // since the last poll. Its next report is decisive.
+                            let _ = skyhand_daemon::restart_for_permissions();
+                        }
                         if let Ok(r) = request(Request::Status)
                             && !r.outdated()
                         {
@@ -509,7 +526,10 @@ impl Panel {
                         Ok(status)
                     })
                     .await;
-                let busy = this.update(cx, |s, cx| {
+                let poll = this.update(cx, |s, cx| {
+                    if repair {
+                        s.agent_access.finished_refresh();
+                    }
                     match status {
                         Ok(reply) => {
                             s.online = true;
@@ -521,9 +541,13 @@ impl Panel {
                             cx.notify()
                         }
                     }
-                    s.busy || s.tracking.is_some()
+                    (s.busy || s.tracking.is_some(), s.refresh_agent_if_needed())
                 });
-                let Ok(busy) = busy else { break };
+                let Ok((busy, next_repair)) = poll else { break };
+                repair = next_repair;
+                if repair {
+                    continue;
+                }
                 // Follow a running task closely and rest otherwise.
                 cx.background_executor()
                     .timer(Duration::from_millis(if busy { 150 } else { 650 }))
@@ -534,6 +558,7 @@ impl Panel {
         panel
     }
     fn sync(&mut self, status: Status, cx: &mut Context<Self>) {
+        self.agent_access.report(status.control_access);
         if status.locked && !self.locked {
             self.locked = true;
             self.cancel_local(cx);
@@ -774,6 +799,7 @@ impl Panel {
     /// main window. Losing that window ends sharing, even during setup.
     fn indicator_hidden(&mut self, cx: &mut Context<Self>) {
         self.stage.hidden = true;
+        self.cancel_setup();
         self.clear_answer();
         if !self.chat.selecting && self.mic.is_some() {
             self.end_listening(cx);
@@ -853,7 +879,7 @@ impl Panel {
         self.chat.limit = Some(mode);
         self.chat.prompt = None;
         if (self.busy || self.tracking.is_some())
-            && (mode != Mode::Control || self.chat.allow_control)
+            && (mode != Mode::Control || self.control_allowed())
         {
             self.send(Request::Switch(mode), cx);
         }
@@ -1133,7 +1159,7 @@ impl Panel {
     ) {
         let command = command.filter(|(_, mode)| {
             self.chat.limit.is_none_or(|limit| *mode <= limit)
-                && (*mode != Mode::Control || self.chat.allow_control)
+                && (*mode != Mode::Control || self.control_allowed())
         });
         self.heard = match &command {
             Some((goal, _)) => goal.clone(),
@@ -1203,6 +1229,7 @@ impl Panel {
                 window.focus(&self.task.focus_handle(cx), cx);
             }
             Cmd::Visit(page) => {
+                self.cancel_setup();
                 if page == Page::Tasks {
                     self.stage.expanded = true;
                 }
@@ -1231,11 +1258,13 @@ impl Panel {
                     self.refresh(cx);
                 }
             }
-            Cmd::Permission(i) => self.work(
-                cx,
-                move || native::permission(i),
-                |s, _, _| s.status = "Check again after changing permissions.".into(),
-            ),
+            Cmd::SetupControl => self.offer_control(cx),
+            Cmd::ReconnectControl => self.agent_access.retry(),
+            Cmd::ForgetControl => self.forget_control(cx),
+            Cmd::RememberControl(prompt) => self.confirm_control(prompt, true, cx),
+            Cmd::Permission(i) => {
+                self.work(cx, move || native::permission(i), |s, _, cx| s.refresh(cx))
+            }
             Cmd::Refresh => self.refresh(cx),
             Cmd::Chat(event) => self.chat_event(event, window, cx),
             // An old unlocked status poll must never undo a newer emergency.
@@ -1587,6 +1616,10 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--version" | "-V") => {
             println!("skyhand-app {}", skyhand_core::VERSION);
+            return Ok(());
+        }
+        Some("--bundle-id") => {
+            println!("{}", skyhand_core::APP_ID);
             return Ok(());
         }
         Some("__overlay") => return skyhand_overlay::serve(),
@@ -2174,8 +2207,14 @@ mod tests {
                 local: false,
             }];
             p.scan.access[1] = false;
-            if cfg!(target_os = "macos") {
-                p.scan.access[2] = false;
+            p.scan.access[2] = false;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let sent = say(p, "Open Google News.", cx);
+                assert!(!sent.iter().any(|s| s.starts_with("Start")));
+                assert!(matches!(p.chat.prompt, Some(chat::Prompt::Access(2))));
+                p.chat.prompt = None;
+                p.scan.access[2] = true;
             }
             for phrase in [
                 "Open Google News.",
@@ -2797,7 +2836,7 @@ mod tests {
                 Some(chat::Prompt::Control(_, false))
             ));
         });
-        click(cx, "Allow control");
+        click(cx, "Allow & remember");
         p.update(cx, |p, cx| {
             assert!(p.chat.allow_control && p.chat.region.is_none());
             assert!(p.task.read(cx).value().is_empty());
@@ -2993,7 +3032,7 @@ mod tests {
         });
         cx.simulate_input("Both, make the layout simpler");
         press_enter(cx);
-        click(cx, "Allow control");
+        click(cx, "Allow & remember");
         p.update(cx, |p, _| {
             let sent = p.sent.borrow();
             assert_eq!(sent.len(), 1);

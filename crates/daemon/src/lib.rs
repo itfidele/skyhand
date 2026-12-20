@@ -82,6 +82,12 @@ pub enum Request {
     Ping,
     /// End the agent so that a newer version can replace it. Refused mid-task.
     Quit,
+    /// The app sees a macOS grant the agent may not have picked up yet.
+    /// This is never a portable quit or an instruction to cancel work.
+    RestartForPermissions {
+        granted: [bool; 2],
+        version: String,
+    },
     Status,
     /// Interactive task from the bar. Mouse-only interruptions may resume after idle.
     Start {
@@ -216,6 +222,29 @@ pub struct Status {
     /// An emergency stop is on.
     #[serde(default)]
     pub locked: bool,
+    /// Accessibility and Input Monitoring as seen by this agent. Absent
+    /// on older agents and platforms without separate macOS privacy grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_access: Option<[bool; 2]>,
+}
+
+fn control_access() -> Option<[bool; 2]> {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        Some([
+            skyhand_perception::accessibility_permission(),
+            skyhand_actuation::monitoring_permission(),
+        ])
+    }
+    #[cfg(all(target_os = "macos", test))]
+    {
+        // Unit tests never probe the workstation's privacy settings.
+        Some([false, false])
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 impl Status {
     pub fn outdated(&self) -> bool {
@@ -263,6 +292,21 @@ pub fn request(req: Request) -> Result<Status> {
 /// Installer probe. Never starts a worker, stops a task, or creates a profile.
 /// A leftover socket or endpoint alone is not evidence of a running agent.
 pub fn quit_if_idle() -> Result<()> {
+    stop_idle_agent(Request::Quit)
+}
+
+/// Only the calling app can check the app process's own permissions. The
+/// agent checks its own grants and workload before exiting. Normal status
+/// polling will start a fresh agent from the same app bundle.
+pub fn restart_for_permissions() -> Result<()> {
+    let granted = control_access().context("Permission refresh is available on macOS only")?;
+    stop_idle_agent(Request::RestartForPermissions {
+        granted,
+        version: VERSION.into(),
+    })
+}
+
+fn stop_idle_agent(command: Request) -> Result<()> {
     let path = home_path()?.join("agent.lock");
     if !path.try_exists()? {
         return Ok(());
@@ -280,18 +324,32 @@ pub fn quit_if_idle() -> Result<()> {
     if stopped()? {
         return Ok(());
     }
-    let reply = request(Request::Quit);
+    let installer = matches!(command, Request::Quit);
+    let reply = request(command);
     if stopped()? {
         return Ok(());
     }
-    let status = reply.context("Close the previous Skyhand agent before updating")?;
+    let status = if installer {
+        reply.context("Close the previous Skyhand agent before updating")?
+    } else {
+        reply?
+    };
     ensure!(
         !status.jobs.iter().any(|job| job.state == "running"),
         "Wait for Skyhand to finish the current task"
     );
-    for _ in 0..40 {
+    // A successful quit is the last response on the old socket. A UI poll
+    // or login agent can already have started its replacement and taken the
+    // lock. Never send a second quit to that new process.
+    for attempt in 0..40 {
         thread::sleep(Duration::from_millis(50));
         if stopped()? {
+            return Ok(());
+        }
+        if !installer
+            && matches!(attempt, 2 | 39)
+            && request(Request::Ping).is_ok_and(|r| !r.outdated())
+        {
             return Ok(());
         }
     }
@@ -586,6 +644,37 @@ fn follow_up(
     ctl.set_hold(&active, Hold::No);
     Ok(())
 }
+/// Called while the IPC thread holds the worker's active-task lock.
+fn check_permission_restart(
+    db: &Store,
+    ctl: &Control,
+    granted: [bool; 2],
+    current: Option<[bool; 2]>,
+) -> Result<()> {
+    ensure!(
+        current.is_some_and(|access| granted
+            .into_iter()
+            .zip(access)
+            .any(|(ui, agent)| ui && !agent)),
+        "The agent already sees the available permissions"
+    );
+    let activity = ctl.session.activity();
+    ensure!(
+        !activity.capture && !activity.playback && matches!(ctl.held(), Hold::No),
+        "Wait for Skyhand to finish the current interaction"
+    );
+    // Check all work, including items not visible in the bounded status
+    // list. Paused plans and pending user reviews are durable in SQLite.
+    let pending: bool = db.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE state IN ('queued','running','approved','restart'))",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(!pending, "Wait for Skyhand to finish pending work");
+    ensure!(!db.locked()? && !lock::halted(), lock::EMERGENCY);
+    Ok(())
+}
+
 fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
     let mut submitted = None;
     let source = match &req {
@@ -610,6 +699,17 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
             return Ok(Status {
                 protocol: IPC_PROTOCOL,
                 version: VERSION.into(),
+                ..Default::default()
+            });
+        }
+        Request::RestartForPermissions { granted, version } => {
+            ensure!(version == VERSION, "The running agent version changed");
+            let current = control_access();
+            check_permission_restart(db, ctl, granted, current)?;
+            return Ok(Status {
+                protocol: IPC_PROTOCOL,
+                version: VERSION.into(),
+                control_access: current,
                 ..Default::default()
             });
         }
@@ -788,6 +888,12 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
             speech_ms,
         } => {
             ensure!(!db.locked()?, lock::EMERGENCY);
+            ensure!(
+                command
+                    .as_ref()
+                    .is_none_or(|(goal, _)| !skyhand_session::close_settings(goal)),
+                "Start a new request to close System Settings."
+            );
             let mut active = ctl.active.lock().unwrap();
             if let Some(task) = active.as_mut() {
                 ensure!(
@@ -923,8 +1029,29 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
         phase: ctl.session.phase(),
         activity: ctl.session.activity(),
         locked: db.locked()?,
+        control_access: control_access(),
     })
 }
+/// Keep the worker from claiming work between an idle check and exit. This
+/// also covers the interval after a task is saved but before its runner ends.
+fn exit_guard<'a>(
+    ctl: &'a Control,
+    request: &Request,
+) -> Result<Option<std::sync::MutexGuard<'a, Option<Active>>>> {
+    if !matches!(
+        request,
+        Request::Quit | Request::RestartForPermissions { .. }
+    ) {
+        return Ok(None);
+    }
+    let active = ctl.active.lock().unwrap();
+    ensure!(
+        active.is_none(),
+        "Wait for Skyhand to finish the current task"
+    );
+    Ok(Some(active))
+}
+
 fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -933,17 +1060,11 @@ fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Resul
     ensure!(line.ends_with('\n'), "Incomplete or oversized request");
     let (key, message): (String, Message) = serde_json::from_str(&line)?;
     ensure!(key == token, "Invalid capability");
-    let req = message.checked();
-    // Keep the worker from claiming queued work between the idle check and
-    // exit. A rejected request must leave the active task untouched.
-    let quit = matches!(req, Ok(Request::Quit)).then(|| ctl.active.lock().unwrap());
-    let result = if quit.as_deref().is_some_and(Option::is_some) {
-        Err(anyhow::anyhow!(
-            "Wait for Skyhand to finish the current task"
-        ))
-    } else {
-        req.and_then(|req| handle(db, ctl, req))
-    };
+    let mut quit = None;
+    let result = message.checked().and_then(|req| {
+        quit = exit_guard(ctl, &req)?;
+        handle(db, ctl, req)
+    });
     let status = result.unwrap_or_else(|e| Status {
         error: Some(e.to_string()),
         ..Default::default()
@@ -1303,6 +1424,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn permission_refresh_never_interrupts_the_worker_or_loses_the_idle_lock() {
+        let db = memory();
+        let (ctl, driver, id) = running(&db, report());
+        let req = Request::RestartForPermissions {
+            granted: [true, true],
+            version: VERSION.into(),
+        };
+        db.conn
+            .execute("UPDATE tasks SET state='done' WHERE id=?", [id])
+            .unwrap();
+        assert!(exit_guard(&ctl, &req).is_err());
+        assert!(!driver.stopped());
+        *ctl.active.lock().unwrap() = None;
+        let guard = exit_guard(&ctl, &req).unwrap();
+        assert!(guard.is_some());
+        assert!(ctl.active.try_lock().is_err());
+        drop(guard);
+        assert!(ctl.active.try_lock().is_ok());
+        assert!(exit_guard(&ctl, &Request::Status).unwrap().is_none());
+    }
+
+    #[test]
+    fn permission_health_is_additive_and_survives_normal_status_replies() {
+        let db = memory();
+        let ctl = Control::default();
+        for command in [
+            Request::Status,
+            Request::Listening(true),
+            Request::Start {
+                goal: "Open Chrome".into(),
+                mode: Mode::Control,
+                commands: true,
+                spoken: true,
+                speech_ms: 40,
+                fallback: None,
+                region: None,
+            },
+        ] {
+            let status = handle(&db, &ctl, command).unwrap();
+            assert_eq!(status.control_access, control_access());
+        }
+        let mut status = handle(&db, &ctl, Request::Ping).unwrap();
+        status.control_access = Some([true, false]);
+        let mut encoded = serde_json::to_value(status).unwrap();
+        assert_eq!(encoded["control_access"], serde_json::json!([true, false]));
+        encoded.as_object_mut().unwrap().remove("control_access");
+        let old: Status = serde_json::from_value(encoded).unwrap();
+        assert_eq!(old.control_access, None);
+        assert!(!old.outdated());
+    }
+
+    #[test]
+    fn permission_refresh_allows_durable_reviews_and_idle_listening_only() {
+        let db = memory();
+        let ctl = Control::default();
+        let refresh = || check_permission_restart(&db, &ctl, [true, true], Some([true, false]));
+        assert!(check_permission_restart(&db, &ctl, [true, false], Some([true, false])).is_err());
+        assert!(check_permission_restart(&db, &ctl, [false, true], Some([true, true])).is_err());
+        assert!(check_permission_restart(&db, &ctl, [true, false], Some([false, true])).is_ok());
+        assert!(check_permission_restart(&db, &ctl, [true, true], None).is_err());
+        ctl.session.microphone(true);
+        refresh().unwrap();
+        let id = db.enqueue(&report()).unwrap();
+        for state in [
+            "queued", "running", "approved", "restart", "paused", "approval", "question", "done",
+        ] {
+            db.conn
+                .execute("UPDATE tasks SET state=? WHERE id=?", (state, id))
+                .unwrap();
+            assert_eq!(
+                refresh().is_ok(),
+                matches!(state, "paused" | "approval" | "question" | "done"),
+                "{state}"
+            );
+            assert_eq!(db.get(id).unwrap().state, state);
+        }
+        for hold in [Hold::Paused(Instant::now()), Hold::Speaking(Instant::now())] {
+            ctl.set_hold(&None, hold);
+            assert!(refresh().is_err());
+        }
+        ctl.set_hold(&None, Hold::No);
+        for event in [Event::Observe, Event::Speak] {
+            let run = ctl.session.begin();
+            ctl.session.apply(run, event).unwrap();
+            assert!(refresh().is_err());
+            ctl.session.apply(run, Event::Finish).unwrap();
+        }
+        db.lock(true).unwrap();
+        assert!(refresh().is_err());
+        assert!(db.locked().unwrap());
+        assert!(ctl.session.activity().microphone);
+    }
+
+    #[test]
+    fn permission_refresh_checks_pending_work_outside_the_status_list() {
+        let db = memory();
+        let ctl = Control::default();
+        let queued = db.enqueue(&report()).unwrap();
+        for _ in 0..101 {
+            let id = db.enqueue(&report()).unwrap();
+            db.conn
+                .execute("UPDATE tasks SET state='paused' WHERE id=?", [id])
+                .unwrap();
+        }
+        assert!(!db.list().unwrap().iter().any(|r| r.id == queued));
+        assert!(check_permission_restart(&db, &ctl, [true, true], Some([false, false])).is_err());
+        assert_eq!(db.get(queued).unwrap().state, "queued");
+    }
+
+    #[test]
     fn legacy_agent_with_same_version_is_replaced_only_when_idle() {
         let db = memory();
         let ctl = Control::default();
@@ -1352,6 +1583,10 @@ mod tests {
         }
         for req in [
             Request::Unlock,
+            Request::RestartForPermissions {
+                granted: [true, true],
+                version: VERSION.into(),
+            },
             Request::Submit {
                 goal: "Find Search".into(),
                 mode: Mode::Guide,
@@ -2130,6 +2365,29 @@ mod tests {
             },
         );
         assert!(refused.err().unwrap().to_string().contains("whole command"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_system_settings_cannot_replace_a_command() {
+        let db = memory();
+        let mut task = stalled_launch();
+        task.active = COMMANDS.into();
+        task.brain = COMMANDS.into();
+        let (ctl, driver, id) = running(&db, task);
+        let target = Target::from(&db.get(id).unwrap());
+        for goal in ["Close Settings", "close the System Settings."] {
+            let command = Request::Replace {
+                target,
+                command: Some((goal.into(), Mode::Control)),
+                speech_ms: 10,
+            };
+            assert!(handle(&db, &ctl, command).is_err());
+        }
+        assert_eq!(db.get(id).unwrap().state, "running");
+        assert_eq!(db.list().unwrap().len(), 1);
+        assert!(!driver.stopped() && !driver.held());
+        assert!(matches!(ctl.held(), Hold::No));
     }
 
     #[test]

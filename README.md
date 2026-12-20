@@ -82,8 +82,7 @@ before opening the installer.
 3. Follow the permission prompt if Skyhand needs access to the window.
    Skyhand highlights the control without clicking. If the name differs,
    use the exact label in your app.
-4. To try input in the practice editor, type `Click Grid`. Review **Allow
-   control** and any operating-system prompt. The Grid button should toggle
+4. To try input in the practice editor, type `Click Grid`. Review the request and choose **Allow & remember** or **Only this session**. Follow any system prompts. The Grid button should toggle
    once. Open **More → Activity** to check the result.
 
 Watch for **Magic Mouse**, Skyhand’s temporary pointer. It moves in a
@@ -139,6 +138,23 @@ or click. Desktop input still requires the input monitor.
 > can trigger this separate approval. Labels can be misleading and checks
 > can miss sensitive actions, especially in languages other than English.
 > Supervise each task. Use **More → Permissions** to review system access.
+
+### Set up computer control
+
+Choose **Allow & remember** to let Skyhand click and type across apps for
+your interactive requests. This choice persists across restarts. Turn it off
+in **More → Permissions → Remember computer control**. **Only this session**
+expires when you end the session.
+
+On macOS, grant **Accessibility** and **Input Monitoring** to the copy of
+Skyhand you are running. Skyhand checks both permissions in the app and
+its background agent. If the agent still sees an old denial, Skyhand
+restarts it once when idle. If needed, choose **Reconnect** in
+**More → Permissions**. Return to the original window to continue a
+pending request. Failed commands are never replayed. If macOS requires
+a restart, reopen Skyhand and repeat the request. Screen Recording,
+microphone access, sharing with models and individual sensitive actions
+have separate permissions.
 
 ### Stop or take over
 

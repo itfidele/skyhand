@@ -10,6 +10,7 @@ pub(super) struct Chat {
     pub(super) target: Option<Target>,
     pub(super) draft: String,
     pub(super) allow_control: bool,
+    pub(super) setup: Option<access::Setup>,
     pub(super) limit: Option<Mode>,
     pub(super) prompt: Option<Prompt>,
     pub(super) clarification: Option<String>,
@@ -17,13 +18,15 @@ pub(super) struct Chat {
 #[derive(Clone, PartialEq)]
 pub(super) enum Prompt {
     Control(String, bool),
+    EnableControl,
+    SettingUp,
     Schedule(String, String),
     Access(usize),
     Speech,
     Connect,
 }
 
-use skyhand_brains::commands::{Route, implicit_click, route};
+use skyhand_brains::commands::{Route, close_settings, implicit_click, route};
 #[derive(Clone)]
 pub(super) enum Event {
     Frame,
@@ -82,6 +85,7 @@ impl Panel {
         }
         let began = self.chat.draft.is_empty();
         self.clear_answer();
+        self.cancel_setup();
         self.chat.submit_on_release = false;
         self.chat.draft = draft;
         self.chat.prompt = None;
@@ -220,6 +224,7 @@ impl Panel {
                 self.chat.prompt = None;
             }
             Event::Dismiss => {
+                self.chat.setup = None;
                 self.chat.clarification = None;
                 if self.chat.prompt.take().is_none() && !self.busy && self.subject().is_none() {
                     self.chat.thread = None;
@@ -232,28 +237,16 @@ impl Panel {
                 if self.locked || self.chat.prompt.as_ref() != Some(&prompt) {
                     return;
                 }
+                if matches!(prompt, Prompt::Control(..) | Prompt::EnableControl) {
+                    self.confirm_control(prompt, false, cx);
+                    return;
+                }
                 self.chat.prompt = None;
-                match prompt {
-                    Prompt::Control(text, voice) => {
-                        if self.subject().is_some()
-                            || (!voice && self.task.read(cx).value().trim() != text)
-                        {
-                            self.status =
-                                "The request changed. Please review it and send again.".into();
-                            return;
-                        }
-                        self.chat.allow_control = true;
-                        if self.message(&text, voice, self.voice_target(), cx) && !voice {
-                            self.clear_draft(cx);
-                        }
-                    }
-                    Prompt::Schedule(goal, rule) => {
-                        self.ask(Request::Schedule(goal, rule), cx, |s, _| {
-                            s.status = "Schedule added.".into()
-                        });
-                        self.clear_draft(cx);
-                    }
-                    _ => {}
+                if let Prompt::Schedule(goal, rule) = prompt {
+                    self.ask(Request::Schedule(goal, rule), cx, |s, _| {
+                        s.status = "Schedule added.".into()
+                    });
+                    self.clear_draft(cx);
                 }
             }
             Event::Resume(target) => {
@@ -341,6 +334,7 @@ impl Panel {
             Route::Stop => {
                 if voice {
                     self.cancel_requests();
+                    self.cancel_setup();
                     self.end_experience();
                     self.cancel_selection(cx);
                     self.chat.prompt = None;
@@ -358,6 +352,11 @@ impl Panel {
                 return true;
             }
             Route::Pause => {
+                if self.chat.setup.is_some() {
+                    self.cancel_setup();
+                    self.status = "Setup paused. Send your request when ready.".into();
+                    return true;
+                }
                 if self.subject().is_some() || self.tracking.is_some() {
                     self.heard = "Paused. Say “Continue”, “Stop”, or what to change.".into();
                     self.send(Request::Pause, cx);
@@ -374,6 +373,14 @@ impl Panel {
             return true;
         }
         if self.locked || self.chat.selecting {
+            return false;
+        }
+        // The microphone can hear macOS prompts and nearby conversation.
+        // Only the explicit buttons below may grant or remember consent.
+        if matches!(
+            self.chat.prompt,
+            Some(Prompt::SettingUp | Prompt::EnableControl | Prompt::Control(..))
+        ) {
             return false;
         }
         if self.overlay_command(text, voice, cx) {
@@ -549,6 +556,11 @@ impl Panel {
             let cmd = launch_correction
                 .map(|task| (task.goal, task.mode))
                 .or_else(|| replacement(text));
+            if cmd.as_ref().is_some_and(|(goal, _)| close_settings(goal)) {
+                self.status =
+                    "Finish this request first, then ask to close System Settings.".into();
+                return false;
+            }
             if cmd.is_none() && !explicit_follow {
                 self.status = "This local command is paused. Continue it or stop it first.".into();
                 return false;
@@ -607,26 +619,40 @@ impl Panel {
             return false;
         }
         let direct = commands && mode == Mode::Control && launch_action(&goal).is_some();
+        let closing_settings = close_settings(&goal);
+        if closing_settings && self.chat.region.is_some() {
+            self.status = "Remove the frame before closing System Settings.".into();
+            return false;
+        }
         if direct && self.chat.region.is_some() {
             self.status = "Remove the frame to open a browser outside it.".into();
             return false;
         }
-        if !direct && !self.scan.access[1] {
-            self.need_access(1);
-            return false;
-        }
         if mode == Mode::Control {
-            if !self.scan.access[2] && !(cfg!(target_os = "macos") && direct) {
-                self.need_access(2);
-                return false;
-            }
-            if !self.chat.allow_control {
+            if !self.control_allowed() {
                 self.chat.prompt = Some(Prompt::Control(text.into(), voice));
                 return false;
             }
+            // A direct browser launch has no focused field to inspect.
+            // Only macOS has a separate, input-free browser handoff.
+            #[cfg(not(target_os = "macos"))]
+            if direct && !self.scan.access[2] {
+                self.need_access(2);
+                return false;
+            }
+            if !direct
+                && (!self.scan.access[1] || !self.scan.access[2] || !self.agent_access.ready())
+            {
+                self.begin_setup(Some((text.to_owned(), voice)), cx);
+                return false;
+            }
+        } else if !self.scan.access[1] {
+            self.need_access(1);
+            return false;
         }
         let fallback =
-            (commands && !direct && self.ready() && !implicit_click(&goal)).then_some(mode);
+            (commands && !direct && !closing_settings && self.ready() && !implicit_click(&goal))
+                .then_some(mode);
         self.chat.clarification = None;
         self.heard = goal.clone();
         let region = self.chat.region.take();
