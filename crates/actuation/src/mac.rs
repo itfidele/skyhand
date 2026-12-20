@@ -291,6 +291,41 @@ fn pointer() -> Result<CGPoint> {
     )))
 }
 
+/// Preview the wheel location in desktop points. Dispatch resolves it again
+/// at full precision after the overlay has appeared.
+pub fn scroll_point(obs: &Observation) -> Result<(i32, i32)> {
+    prepare_scroll(obs, |p| Ok((p.x.round() as i32, p.y.round() as i32)))
+}
+
+/// Prepare the preview or wheel event without sending input. Verify the hit
+/// and foreground window again before returning it to the caller.
+fn prepare_scroll<T>(obs: &Observation, prepare: impl FnOnce(CGPoint) -> Result<T>) -> Result<T> {
+    ensure!(!obs.secure, "Protected input is active");
+    let app = live_app(obs)?;
+    let win = ax_window(&app).context("No focused window")?;
+    let in_window = |point| {
+        hit_test(point).is_ok_and(|hit| {
+            hit == win
+                || ax_attr(&hit, "AXWindow")
+                    .as_deref()
+                    .and_then(|w| w.downcast_ref::<AXUIElement>())
+                    == Some(&*win)
+        })
+    };
+    let mut point = pointer()?;
+    if !in_window(point) {
+        let frame = ax_bounds(&win).context("Window bounds unavailable")?;
+        point = CGPoint::new(
+            frame.origin.x + frame.size.width / 2.,
+            frame.origin.y + frame.size.height / 2.,
+        );
+    }
+    let result = prepare(point)?;
+    ensure!(in_window(point), "Cannot verify the scroll target");
+    live_app(obs)?;
+    Ok(result)
+}
+
 fn released_at(expected: CGPoint) -> Result<()> {
     let state = CGEventSourceStateID::CombinedSessionState;
     ensure!(
@@ -626,33 +661,14 @@ pub(crate) fn dispatch(
             key_pair(code, flags, &[], check, before_pixel)
         }
         Action::Scroll { dy } => {
-            // Scroll over the focused window, never an unrelated background app.
-            let app = live_app(obs)?;
-            let win = ax_window(&app).context("No focused window")?;
-            let in_window = |point| {
-                hit_test(point).is_ok_and(|hit| {
-                    hit == win
-                        || ax_attr(&hit, "AXWindow")
-                            .as_deref()
-                            .and_then(|w| w.downcast_ref::<AXUIElement>())
-                            == Some(&*win)
-                })
-            };
-            let mut point = pointer()?;
-            if !in_window(point) {
-                let frame = ax_bounds(&win).context("Window bounds unavailable")?;
-                point = CGPoint::new(
-                    frame.origin.x + frame.size.width / 2.,
-                    frame.origin.y + frame.size.height / 2.,
-                );
-            }
             // Set the wheel event's position without moving the user's cursor.
-            let event =
-                CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, -*dy, 0, 0)
-                    .context("Cannot create scroll event")?;
-            CGEvent::set_location(Some(&event), point);
-            ensure!(in_window(point), "Cannot verify the scroll target");
-            live_app(obs)?;
+            let event = prepare_scroll(obs, |point| {
+                let event =
+                    CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, -*dy, 0, 0)
+                        .context("Cannot create scroll event")?;
+                CGEvent::set_location(Some(&event), point);
+                Ok(event)
+            })?;
             gate(check, before_pixel)?;
             post(&event);
             Ok(())
@@ -664,6 +680,18 @@ pub(crate) fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_scroll_preview_fails_before_desktop_access() {
+        let obs = Observation {
+            secure: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            scroll_point(&obs).unwrap_err().to_string(),
+            "Protected input is active"
+        );
+    }
 
     #[test]
     fn browser_handoff_rejects_non_browser_input_and_checks_stop() {

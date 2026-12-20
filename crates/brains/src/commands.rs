@@ -7,7 +7,7 @@ mod launch;
 mod routing;
 mod schedule;
 pub use launch::{corrected_launch, launch_action};
-pub use routing::{HELP_CHOICE, Route, route, side_question};
+pub use routing::{HELP_CHOICE, Route, route, route_with_model, side_question};
 
 const HELP: &str = "Try “Find Search” in Guide, or “Click Search”, “Focus Name”, “Type hello”, “Scroll down”, “Open Calculator”, “Go back” or “Search for events near me” in Control.";
 
@@ -189,19 +189,34 @@ pub fn close_settings(text: &str) -> bool {
         return false;
     }
     let (said, polite) = routing::request(text);
-    if said.ends_with('?') && !polite {
+    if said.contains('?') && !polite {
         return false;
     }
-    matches!(
-        said.trim_end_matches(['.', '!', '?'])
-            .trim_end()
-            .to_ascii_lowercase()
-            .as_str(),
-        "close settings"
-            | "close the settings"
-            | "close system settings"
-            | "close the system settings"
-    )
+    let phrase = said
+        .trim_end_matches(['.', '!', '?'])
+        .trim_end()
+        .to_ascii_lowercase();
+    let phrase = match phrase.strip_suffix(" please") {
+        Some(request) => request.strip_suffix(',').unwrap_or(request),
+        None => &phrase,
+    };
+    let mut words = phrase.split_ascii_whitespace().peekable();
+    // Speech recognition sometimes transcribes the imperative as “closing”.
+    // Consume the whole phrase so no other app, pane or action can follow.
+    if !matches!(
+        words.next(),
+        Some("close" | "closing" | "close," | "closing,")
+    ) {
+        return false;
+    }
+    if words.next_if_eq(&"out").is_some() && words.next() != Some("of") {
+        return false;
+    }
+    words.next_if_eq(&"the");
+    words.next_if_eq(&"system");
+    words.next() == Some("settings")
+        && matches!(words.next(), None | Some("window" | "app" | "application"))
+        && words.next().is_none()
 }
 
 /// What to do with something the user said in voice control.
@@ -225,8 +240,8 @@ pub enum Spoken {
     Show,
     /// A built-in command, ready to run.
     Run(String, Mode),
-    /// A request for a model. The user has to address Skyhand first, so other
-    /// conversation in the room never becomes a task.
+    /// The optional address was spoken. Full requests, with or without it,
+    /// are classified by `route` after transcription finishes.
     Ask(String),
     Unknown,
 }
@@ -421,7 +436,9 @@ pub fn complete(heard: &str) -> bool {
         Spoken::Stop | Spoken::Halt | Spoken::Switch(_) | Spoken::Sleep => true,
         Spoken::Wait | Spoken::Continue => true,
         Spoken::Run(..) => {
-            SCROLLS.iter().any(|(phrase, _)| *phrase == lower) || shortcut(&lower).is_some()
+            SCROLLS.iter().any(|(phrase, _)| *phrase == lower)
+                || shortcut(&lower).is_some()
+                || close_settings(heard)
         }
         _ => false,
     }
@@ -474,6 +491,11 @@ pub fn spoken(heard: &str) -> Spoken {
         return Spoken::Run(text, Mode::Guide);
     }
     if acts(&lower) {
+        // Speech cleanup strips question marks. Preserve the distinction
+        // between a direct request and “Close settings?”.
+        if close_settings(&lower) && !close_settings(heard) {
+            return Spoken::Unknown;
+        }
         return Spoken::Run(text, Mode::Control);
     }
     if corrects(&lower) {
@@ -589,6 +611,41 @@ fn unquote(text: &str) -> Option<&str> {
     text.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .or_else(|| text.strip_prefix('“').and_then(|s| s.strip_suffix('”')))
+}
+
+/// The local typist can only enter a literal in the currently focused field.
+/// A destination, reference or second instruction needs a model, even when
+/// this command arrived via a replacement or a previously saved request.
+fn literal_typing(text: &str) -> bool {
+    if unquote(text).is_some() {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut words = lower
+        .split_whitespace()
+        .map(|s| s.trim_matches([',', '.', '?', '!']));
+    if matches!(
+        words.next(),
+        None | Some("in" | "into" | "on" | "at" | "here" | "there" | "this" | "that" | "it")
+    ) {
+        return false;
+    }
+    !words.any(|word| {
+        matches!(
+            word,
+            "in" | "into"
+                | "inside"
+                | "on"
+                | "at"
+                | "here"
+                | "there"
+                | "then"
+                | "and"
+                | "field"
+                | "box"
+                | "bar"
+        )
+    })
 }
 
 fn drawing(text: &str) -> bool {
@@ -984,6 +1041,10 @@ fn target<'a>(obs: &'a Observation, name: &str, intent: Intent) -> Result<&'a El
 }
 
 fn type_text(obs: &Observation, text: &str) -> Result<Action> {
+    ensure!(
+        literal_typing(text),
+        "Choose a model to select the field, or put the exact text in double quotes."
+    );
     let mut focus = obs.elements.iter().filter(|el| el.focused);
     ensure!(
         focus
@@ -1008,12 +1069,8 @@ fn type_text(obs: &Observation, text: &str) -> Result<Action> {
             && text
                 .chars()
                 .all(|c| c.is_alphanumeric() || " ,.!?'-_@’".contains(c))
-            && !words.clone().any(|word| word.starts_with('-')),
+            && !words.any(|word| word.starts_with('-')),
         "Use one line of plain text, such as “Type quarterly report”."
-    );
-    ensure!(
-        quoted.is_some() || !words.any(|word| matches!(word, "and" | "then")),
-        "Use double quotes around a message with “and” or “then”."
     );
     Ok(Action::TypeText {
         text: text.to_owned(),
@@ -1031,6 +1088,13 @@ mod tests {
             "Close settings",
             "Close the settings",
             "Close System Settings",
+            "Closing settings.",
+            "Closing the System Settings",
+            "Close, Settings.",
+            "Close the Settings window",
+            "Close out of System Settings, please.",
+            "Could you please close the System Settings app?",
+            "Close   System  Settings please!",
             "Skyhand, please close the System Settings.",
         ] {
             assert_eq!(close_settings(request), cfg!(target_os = "macos"));
@@ -1055,16 +1119,39 @@ mod tests {
         }
         for text in [
             "Close settings?",
+            "Closing settings?",
             "How do I close settings?",
+            "I am closing settings",
+            "Closing settings is slow",
             "Close all settings",
             "Close browser settings",
             "Close the settings and click OK",
+            "Closing Settings and opening Notes",
+            "Close the System Settings window then quit",
+            "Close the settings app in Safari",
+            "Close Settings window 2",
+            "Close Settings tomorrow",
+            "Close Settings,",
             "Don't close Settings",
             "Close account settings",
             "Quit System Settings",
             "Close settings\nUser correction: press Enter",
         ] {
             assert!(!close_settings(text), "{text}");
+        }
+        for question in [
+            "Close settings?",
+            "Closing settings?",
+            "How do I close settings?",
+        ] {
+            assert!(!matches!(spoken(question), Spoken::Run(_, Mode::Control)));
+            assert!(!matches!(
+                route(question, false),
+                Route::Run {
+                    mode: Mode::Control,
+                    ..
+                }
+            ));
         }
     }
 
@@ -1092,6 +1179,25 @@ mod tests {
         };
         assert!(standalone(&request).unwrap().is_none());
         let action = next(&request, &obs).unwrap();
+        for phrase in [
+            "Closing settings.",
+            "Could you close the System Settings window, please?",
+        ] {
+            let Route::Run {
+                goal,
+                mode: Mode::Control,
+                commands: true,
+            } = route(phrase, false)
+            else {
+                panic!("Expected a direct Settings command for {phrase}");
+            };
+            let spoken_request = Task {
+                goal,
+                spoken: true,
+                ..request.clone()
+            };
+            assert_eq!(next(&spoken_request, &obs).unwrap(), action);
+        }
         assert_eq!(
             action,
             Action::Key {
@@ -1395,6 +1501,10 @@ mod tests {
         for goal in [
             "Type ",
             "Type hello\nSend",
+            "Type in the field and search for Google News",
+            "Type cats into Search",
+            "Type in the search box",
+            "Type that here",
             "Type hello then click Send",
             "Type hello; run",
             "Type javascript:alert(1)",
@@ -1692,6 +1802,13 @@ mod tests {
     #[test]
     fn only_finished_commands_run_early() {
         for heard in [
+            "Close settings.",
+            "Closing settings",
+            "Please close System Settings",
+        ] {
+            assert_eq!(complete(heard), cfg!(target_os = "macos"), "{heard}");
+        }
+        for heard in [
             "Stop.",
             "Scroll down.",
             "Copy.",
@@ -1705,6 +1822,12 @@ mod tests {
         for heard in [
             "Type hello",
             "Open Safari",
+            "Close settings?",
+            "Closing Settings?",
+            "Close settings and click OK",
+            "Close browser settings",
+            "Closing the",
+            "Close Settings,",
             "Click Save",
             "Use the other one",
             "No",

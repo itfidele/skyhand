@@ -59,7 +59,7 @@ fn copy(
     loop {
         let n = src.read(&mut block)?;
         if n == 0 {
-            return Ok((bytes, format!("{:x}", digest.finalize())));
+            return Ok((bytes, hex::encode(digest.finalize())));
         }
         bytes += n as u64;
         ensure!(bytes <= limit, "Download exceeded size limit");
@@ -242,7 +242,7 @@ mod tests {
         let second = Asset {
             label: "Second",
             name: "two",
-            digest: &format!("{:x}", Sha256::digest(&data)),
+            digest: &hex::encode(Sha256::digest(&data)),
             limit: 120_000,
             ..FIRST
         };

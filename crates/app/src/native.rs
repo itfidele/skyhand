@@ -7,6 +7,14 @@ pub use platform::{
 #[cfg(target_os = "macos")]
 mod permissions;
 
+/// Read the microphone grant without opening a device or requesting access.
+pub fn microphone_allowed() -> bool {
+    #[cfg(target_os = "macos")]
+    return platform::microphone_allowed();
+    #[cfg(not(target_os = "macos"))]
+    true
+}
+
 /// Schedule a native prompt without waiting for macOS or opening Settings.
 /// True means queued, not granted. Recheck access in the normal background
 /// scan. Request screen capture (0) only in response to an explicit choice.
@@ -342,6 +350,10 @@ std::cfg_select! {
                 unsafe { AVMediaTypeAudio.map(|ty| AVCaptureDevice::authorizationStatusForMediaType(ty)) }
             }
 
+            pub(super) fn microphone_allowed() -> bool {
+                mic_status() == Some(AVAuthorizationStatus::Authorized)
+            }
+
             fn notification_status() -> Option<UNAuthorizationStatus> {
                 // Calling currentNotificationCenter from an unbundled cargo binary
                 // may raise an Objective-C exception before an error can be reported.
@@ -363,7 +375,7 @@ std::cfg_select! {
             /// Call from the background executor. Does not ask for permissions.
             pub fn extra_status() -> (bool, bool) {
                 (
-                    mic_status() == Some(AVAuthorizationStatus::Authorized),
+                    microphone_allowed(),
                     matches!(
                         notification_status(),
                         Some(UNAuthorizationStatus::Authorized | UNAuthorizationStatus::Provisional)

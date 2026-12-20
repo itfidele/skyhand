@@ -18,7 +18,10 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -358,13 +361,78 @@ fn stop_idle_agent(command: Request) -> Result<()> {
     bail!("Skyhand agent is still running")
 }
 
+/// The regular macOS bar is the lifetime owner of interactive control. Only
+/// users who have configured autonomous work need a separate process.
+pub fn start_for_app() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        ensure!(!APP_QUITTING.load(Ordering::Acquire), "Skyhand is closing");
+        let db = Store::open()?;
+        if !db.settings()?.login && db.schedules()?.is_empty() {
+            return start_agent(true);
+        }
+    }
+    start()
+}
+
+#[cfg(target_os = "macos")]
+static APP_AGENT: Mutex<Option<Control>> = Mutex::new(None);
+#[cfg(target_os = "macos")]
+static APP_QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// Called once when the application quits, never when its bar loses focus.
+/// Never signal an independent agent or launch a replacement on the way out.
+pub fn stop_for_app() {
+    #[cfg(target_os = "macos")]
+    {
+        APP_QUITTING.store(true, Ordering::Release);
+        let Some(ctl) = APP_AGENT.lock().unwrap().clone() else {
+            return;
+        };
+        ctl.shutdown();
+        // Give the session time to reap local model children. A stalled
+        // peer or a busy database must not keep the application open.
+        for _ in 0..40 {
+            if APP_AGENT.lock().unwrap().is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 pub fn start() -> Result<()> {
+    start_agent(false)
+}
+
+fn start_agent(foreground: bool) -> Result<()> {
     if let Ok(status) = request(Request::Ping) {
         if !status.needs_restart()? {
             return Ok(());
         }
         quit_if_idle()?;
     }
+    if foreground {
+        thread::Builder::new()
+            .name("Skyhand interactive agent".into())
+            .spawn(|| {
+                let _ = serve_agent(true);
+            })?;
+    } else {
+        spawn_agent()?;
+    }
+    // A concurrent launcher may have won the profile lock. Use the
+    // compatible owner in either case, without unlinking its socket.
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(60));
+        if request(Request::Ping).is_ok_and(|s| !s.outdated()) {
+            return Ok(());
+        }
+    }
+    bail!("Skyhand agent failed to start")
+}
+
+fn spawn_agent() -> Result<()> {
     let exe = std::env::current_exe()?;
     let daemon = exe.with_file_name(format!("skyhand-daemon{}", std::env::consts::EXE_SUFFIX));
     let binary = if exe.file_stem().is_some_and(|n| n == "skyhand") {
@@ -381,16 +449,12 @@ pub fn start() -> Result<()> {
     thread::spawn(move || {
         let _ = child.wait();
     });
-    for _ in 0..60 {
-        thread::sleep(Duration::from_millis(60));
-        if request(Request::Ping).is_ok_and(|s| !s.outdated()) {
-            return Ok(());
-        }
-    }
-    bail!("Background agent failed to start")
+    Ok(())
 }
 #[derive(Clone, Default)]
 struct Control {
+    foreground: bool,
+    closing: Arc<AtomicBool>,
     active: Arc<Mutex<Option<Active>>>,
     ui: Arc<Mutex<Option<Instant>>>,
     session: Controller,
@@ -407,6 +471,21 @@ enum Hold {
     Paused(Instant),
 }
 impl Control {
+    fn closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+    fn shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
+        let mut active = self.active.lock().unwrap();
+        if let Some(task) = active.as_mut() {
+            task.change = None;
+            task.retired = true;
+            task.driver.interrupt(true);
+        }
+        self.session.microphone(false);
+        self.session.stop();
+        self.set_hold(&active, Hold::No);
+    }
     fn held(&self) -> Hold {
         *self.hold.lock().unwrap()
     }
@@ -568,6 +647,12 @@ fn follow_up(
     let record = target.current(db)?;
     correctable(&record.task)?;
     ensure!(can_follow(&record), "This task no longer accepts changes.");
+    // A polite imperative can look like a side question. Do not append
+    // this command to a plan, discard an approval, or ask a model to run it.
+    ensure!(
+        !skyhand_session::close_settings(&text),
+        "Start a new request to close System Settings."
+    );
     ensure!(
         active.is_some() == (record.state == "running"),
         "This task is no longer running."
@@ -855,6 +940,16 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
         } => {
             ensure!(!db.locked()?, lock::EMERGENCY);
             let (manual_resume, region, focus_ms, resume_window) = source;
+            if mode == Mode::Control && skyhand_session::close_settings(&goal) {
+                ensure!(
+                    manual_resume && commands && region.is_none() && fallback.is_none(),
+                    "Ask Skyhand directly to close the active System Settings window."
+                );
+                ensure!(
+                    !matches!(ctl.held(), Hold::Paused(_)),
+                    "Finish the paused interaction before closing System Settings."
+                );
+            }
             ensure!(
                 region.is_none()
                     || mode != Mode::Control
@@ -970,7 +1065,10 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                     task.held = task.driver.generation();
                 }
             }
-            if matches!(record.state.as_str(), "running" | "paused") {
+            // next_task already requires an explicit Continue after a side
+            // answer. Composing there must not hold up unrelated new commands.
+            if record.state == "running" || record.state == "paused" && record.task.answer.is_none()
+            {
                 ctl.set_hold(&active, Hold::Paused(Instant::now()));
             }
         }
@@ -1054,6 +1152,10 @@ fn exit_guard<'a>(
     ) {
         return Ok(None);
     }
+    ensure!(
+        !ctl.foreground,
+        "Quit the Skyhand app before restarting its interactive agent."
+    );
     let active = ctl.active.lock().unwrap();
     ensure!(
         active.is_none(),
@@ -1063,8 +1165,9 @@ fn exit_guard<'a>(
 }
 
 fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let limit = ctl.foreground.then_some(Duration::from_millis(250));
+    stream.set_read_timeout(Some(limit.unwrap_or(Duration::from_secs(1))))?;
+    stream.set_write_timeout(Some(limit.unwrap_or(Duration::from_secs(3))))?;
     let mut line = String::new();
     BufReader::new((&stream).take(32768)).read_line(&mut line)?;
     ensure!(line.ends_with('\n'), "Incomplete or oversized request");
@@ -1072,6 +1175,7 @@ fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Resul
     ensure!(key == token, "Invalid capability");
     let mut quit = None;
     let result = message.checked().and_then(|req| {
+        ensure!(!ctl.closing(), "Skyhand is closing");
         quit = exit_guard(ctl, &req)?;
         handle(db, ctl, req)
     });
@@ -1080,7 +1184,7 @@ fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Resul
         ..Default::default()
     });
     stream.write_all(&serde_json::to_vec(&status)?)?;
-    if quit.is_some() && status.error.is_none() {
+    if !ctl.foreground && quit.is_some() && status.error.is_none() {
         std::process::exit(0)
     }
     Ok(())
@@ -1147,6 +1251,9 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
         .and_then(|_| session.verify_resume_window());
     {
         let mut active = ctl.active.lock().unwrap();
+        if ctl.closing() {
+            return Ok(());
+        }
         if db.conn.execute(
             "UPDATE tasks SET state='running' WHERE id=? AND state=? AND updated=?
              AND (state NOT IN ('approved','paused') OR updated>(unixepoch('subsec')-86400)*1000)",
@@ -1317,9 +1424,12 @@ fn next_task(db: &Store, idle: f64, threshold: u64) -> Result<Option<Record>> {
 
 fn worker(ctl: Control) -> Result<()> {
     let db = Store::open()?;
-    loop {
+    while !ctl.closing() {
         let prefs = db.settings()?;
+        #[cfg(not(test))]
         let idle = skyhand_actuation::idle_seconds();
+        #[cfg(test)]
+        let idle = 0.;
         let ready = match ctl.held() {
             Hold::No => next_task(&db, idle, prefs.idle)?,
             _ => None,
@@ -1341,6 +1451,7 @@ fn worker(ctl: Control) -> Result<()> {
         }
         ctl.wait(Duration::from_millis(350));
     }
+    Ok(())
 }
 pub fn serve() -> Result<()> {
     // The app starts the agent from a macOS worker thread, where signals are
@@ -1352,6 +1463,12 @@ pub fn serve() -> Result<()> {
         libc::sigaddset(&mut stop, libc::SIGTERM);
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &stop, std::ptr::null_mut());
     }
+    #[cfg(target_os = "macos")]
+    skyhand_perception::background();
+    serve_agent(false)
+}
+
+fn serve_agent(foreground: bool) -> Result<()> {
     let root = home()?;
     let lock = OpenOptions::new()
         .create(true)
@@ -1359,8 +1476,6 @@ pub fn serve() -> Result<()> {
         .write(true)
         .open(root.join("agent.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("Agent already running")?;
-    #[cfg(target_os = "macos")]
-    skyhand_perception::background();
     let db = Store::open()?;
     recover(&db)?;
     #[cfg(unix)]
@@ -1389,16 +1504,32 @@ pub fn serve() -> Result<()> {
         (listener, token)
     };
     let watchdog_db = Store::open()?;
-    let ctl = Control::default();
+    let ctl = Control {
+        foreground,
+        ..Default::default()
+    };
+    if foreground {
+        listener.set_nonblocking(true)?;
+        #[cfg(target_os = "macos")]
+        {
+            let mut owner = APP_AGENT.lock().unwrap();
+            ensure!(!APP_QUITTING.load(Ordering::Acquire), "Skyhand is closing");
+            *owner = Some(ctl.clone());
+        }
+    }
     let child = ctl.clone();
     let work = thread::spawn(move || worker(child));
     let watchdog = ctl.clone();
-    thread::spawn(move || {
+    let monitor = thread::spawn(move || {
         let db = watchdog_db;
         let mut last = Instant::now() - Duration::from_secs(5);
         let mut halted = false;
-        loop {
+        while !watchdog.closing() {
             if work.is_finished() {
+                if watchdog.foreground {
+                    watchdog.shutdown();
+                    break;
+                }
                 std::process::exit(1)
             }
             {
@@ -1417,10 +1548,11 @@ pub fn serve() -> Result<()> {
                 }
             }
             if last.elapsed() > Duration::from_secs(3) {
-                let app = skyhand_perception::frontmost()
-                    .map(|(_, name)| name)
-                    .unwrap_or_default();
-                let _ = db.tick(&app);
+                let _ = db.tick_with_app(|| {
+                    skyhand_perception::frontmost()
+                        .map(|(_, name)| name)
+                        .unwrap_or_default()
+                });
                 let _ = expire(&db);
                 // Work that comes due during an emergency stop must not all
                 // start at once when the user turns control back on.
@@ -1435,15 +1567,118 @@ pub fn serve() -> Result<()> {
             }
             thread::sleep(Duration::from_millis(40));
         }
+        let _ = work.join();
     });
-    for stream in listener.incoming() {
-        incoming(stream?, &secret, &db, &ctl).ok();
+    if !foreground {
+        for stream in listener.incoming() {
+            incoming(stream?, &secret, &db, &ctl).ok();
+        }
+        return Ok(());
+    }
+
+    // Wake immediately for a new request. Bound idle waits so closing the
+    // bar needs neither a synthetic IPC command nor a process signal.
+    while !ctl.closing() && !monitor.is_finished() {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut socket = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: the listener owns this fd throughout the call and
+            // socket supplies exactly one writable pollfd.
+            if unsafe { libc::poll(&mut socket, 1, 80) } == 0 {
+                continue;
+            }
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stream.set_nonblocking(false).is_ok() && !ctl.closing() {
+                    incoming(stream, &secret, &db, &ctl).ok();
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                #[cfg(not(unix))]
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    drop(listener);
+    ctl.shutdown();
+    // Do not replay a partially executed command on the next visible launch.
+    // Preserve scheduled definitions and durable questions/approvals.
+    let _ = db.conn.execute(
+        "UPDATE tasks SET state='stopped' WHERE state='running'
+         OR (state IN ('queued','restart','approved') AND COALESCE(json_extract(data,'$.unattended'),0)=0)",
+        [],
+    );
+    let _ = monitor.join();
+    #[cfg(target_os = "macos")]
+    {
+        *APP_AGENT.lock().unwrap() = None;
     }
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn foreground_agent_is_owned_by_the_bar() {
+        const FLAG: &str = "SKYHAND_TEST_FOREGROUND_HOME";
+        let Some(profile) = std::env::var_os(FLAG) else {
+            // Never change process-wide settings alongside parallel tests.
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let profile = temp.path().join("agent");
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::foreground_agent_is_owned_by_the_bar"])
+                .env("SKYHAND_HOME", &profile)
+                .env(FLAG, profile)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        assert_eq!(std::env::var_os("SKYHAND_HOME"), Some(profile));
+        let db = Store::open().unwrap();
+        let other = thread::spawn(start_for_app);
+        start_for_app().unwrap();
+        other.join().unwrap().unwrap();
+        assert!(APP_AGENT.lock().unwrap().is_some());
+        assert!(!request(Request::Status).unwrap().outdated());
+        assert!(quit_if_idle().is_err());
+        assert!(restart_for_permissions().is_err());
+        assert!(
+            request(Request::Listening(true))
+                .unwrap()
+                .activity
+                .microphone
+        );
+        request(Request::Schedule("fixture".into(), "0 0 31 2 *".into())).unwrap();
+        stop_for_app();
+        assert!(APP_AGENT.lock().unwrap().is_none());
+        assert!(request(Request::Ping).is_err());
+        assert!(start_for_app().is_err());
+        assert_eq!(db.schedules().unwrap().len(), 1);
+        quit_if_idle().unwrap();
+    }
+
+    #[test]
+    fn closing_the_bar_interrupts_input_and_releases_the_speech_hold() {
+        let db = memory();
+        let (ctl, driver, _) = running(&db, report());
+        handle(&db, &ctl, Request::Listening(true)).unwrap();
+        handle(&db, &ctl, Request::Hold).unwrap();
+        ctl.shutdown();
+        assert!(ctl.closing() && driver.stopped());
+        assert!(!ctl.session.activity().microphone);
+        assert!(matches!(ctl.held(), Hold::No));
+    }
 
     #[test]
     fn permission_refresh_never_interrupts_the_worker_or_loses_the_idle_lock() {
@@ -2441,6 +2676,116 @@ mod tests {
             },
         );
         assert!(refused.err().unwrap().to_string().contains("whole command"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_settings_close_cannot_change_a_plan_or_replace_a_side_question() {
+        let db = memory();
+        let ctl = Control::default();
+        let id = db.enqueue(&report()).unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='paused'", [])
+            .unwrap();
+        let target = Target::from(&db.get(id).unwrap());
+        for request in [
+            Request::Interrupt {
+                target,
+                text: "Close Settings".into(),
+            },
+            Request::Question {
+                target,
+                text: "Could you close System Settings?".into(),
+            },
+            Request::Framed {
+                target,
+                text: "Close the settings.".into(),
+                region: frame(),
+                side: false,
+            },
+        ] {
+            assert!(handle(&db, &ctl, request).is_err());
+            assert_eq!(target.current(&db).unwrap().state, "paused");
+        }
+        let text = "How do I close System Settings?";
+        handle(
+            &db,
+            &ctl,
+            Request::Question {
+                target,
+                text: text.into(),
+            },
+        )
+        .unwrap();
+        let original = db.get(id).unwrap();
+        assert_eq!(original.task.goal, report().goal);
+        assert_eq!(original.task.query.as_deref(), Some(text));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_fresh_settings_command_leaves_the_answered_task_paused() {
+        for spoken in [false, true] {
+            let db = memory();
+            let ctl = Control::default();
+            let answer = "I couldn’t answer that question.";
+            let id = db
+                .enqueue(&Task {
+                    answer: Some(answer.into()),
+                    summary: answer.into(),
+                    mode: Mode::Control,
+                    ..report()
+                })
+                .unwrap();
+            db.conn
+                .execute("UPDATE tasks SET state='paused'", [])
+                .unwrap();
+            let target = Target::from(&db.get(id).unwrap());
+            let start = |commands, fallback, region| Request::Start {
+                goal: "Close settings".into(),
+                mode: Mode::Control,
+                commands,
+                spoken,
+                speech_ms: 0,
+                fallback,
+                region,
+                resume_window: None,
+            };
+            assert!(handle(&db, &ctl, start(false, None, None)).is_err());
+            assert!(handle(&db, &ctl, start(true, Some(Mode::Control), None)).is_err());
+            assert!(handle(&db, &ctl, start(true, None, Some(frame()))).is_err());
+            handle(
+                &db,
+                &ctl,
+                if spoken {
+                    Request::Hold
+                } else {
+                    Request::Compose(target)
+                },
+            )
+            .unwrap();
+            let submitted = handle(&db, &ctl, start(true, None, None))
+                .unwrap()
+                .submitted
+                .unwrap();
+            assert!(matches!(ctl.held(), Hold::No));
+            let command = next_task(&db, 3600., 60).unwrap().unwrap();
+            assert_eq!(command.id, submitted);
+            assert_ne!(command.id, id);
+            assert_eq!(command.task.brain, COMMANDS);
+            assert!(command.task.manual_resume && command.task.answer.is_none());
+            assert_eq!(command.task.spoken, spoken);
+            let original = target.current(&db).unwrap();
+            assert_eq!(original.state, "paused");
+            assert_eq!(original.task.answer.as_deref(), Some(answer));
+            assert_eq!(original.task.goal, report().goal);
+
+            // An explicit pause is different from an old answer.
+            handle(&db, &ctl, Request::Pause).unwrap();
+            assert!(handle(&db, &ctl, start(true, None, None)).is_err());
+            assert!(matches!(ctl.held(), Hold::Paused(_)));
+            assert_eq!(db.list().unwrap().len(), 2);
+        }
     }
 
     #[test]

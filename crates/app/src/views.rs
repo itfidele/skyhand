@@ -99,6 +99,11 @@ fn task_details(task: &Job) -> String {
     parts.join("  ·  ")
 }
 pub(super) fn summary(task: &Job) -> &str {
+    // Older builds saved native loader diagnostics, including temporary file
+    // paths, as the full result. Keep those in the record, out of the bar.
+    if task.summary.starts_with("dlopen(") && task.summary.contains("libllama.dylib") {
+        return "Skyhand couldn’t load its local model. Choose another model in Connections or update Skyhand.";
+    }
     if task.summary.is_empty() || skyhand_core::response::check(&task.summary).is_ok() {
         &task.summary
     } else {
@@ -243,7 +248,7 @@ impl Panel {
             ("skill", "Extensions", Cmd::Visit(Page::Skills)),
             ("shield", "Permissions", Cmd::Visit(Page::Permissions)),
             ("settings", "Settings", Cmd::Visit(Page::Settings)),
-            ("cross", "End session", Cmd::Exit),
+            ("cross", "Stop and hide", Cmd::Exit),
         ];
         col()
             .gap(px(3.))
@@ -258,7 +263,7 @@ impl Panel {
                     .hover(move |s| s.bg(t.fill))
                     .child(glyph(
                         symbol,
-                        if name == "End session" {
+                        if matches!(cmd, Cmd::Exit) {
                             t.bad
                         } else {
                             t.muted
@@ -407,7 +412,7 @@ impl Panel {
             (
                 "mic",
                 "Microphone",
-                "Speak commands or dictate. Speech stays on this device.",
+                "Leave voice control on to resume listening when you reopen Skyhand. Dictation stays off.",
             ),
             (
                 "bell",
@@ -422,7 +427,9 @@ impl Panel {
                 .child(glyph(symbol, t.tint, 20.))
                 .child(t.setting(name, hint).flex_1().px_0().py_0().min_h_0())
                 .child(
-                    if self.scan.access[i]
+                    if !self.prefs_loaded || self.checking && !self.scan.access[i] && i == 4 {
+                        t.small("Checking…").into_any_element()
+                    } else if self.scan.access[i]
                         && self.control_allowed()
                         && self.agent_access.blocked_for(i)
                     {
@@ -548,7 +555,7 @@ impl Panel {
                         "No models found"
                     },
                     if self.can_download_model() {
-                        "SmolVLM · About 563 MB"
+                        "Qwen3-VL · About 2.3 GB"
                     } else {
                         "Start a local model server, then choose Detect again."
                     },
@@ -1400,6 +1407,16 @@ pub(super) fn newest(words: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_saved_model_load_error_does_not_fill_the_bar_with_paths() {
+        let job = Job {
+            summary: "dlopen(/private/tmp/test/libllama.dylib, 0x0005): different Team IDs".into(),
+            ..Default::default()
+        };
+        assert!(summary(&job).contains("local model"));
+        assert!(!summary(&job).contains("/private"));
+        assert!(job.summary.starts_with("dlopen("));
+    }
     #[test]
     fn live_words_keep_their_end() {
         assert_eq!(newest(""), "Listening…");

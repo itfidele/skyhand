@@ -15,7 +15,9 @@ pub enum Input {
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::{handoff_browser, idle_seconds, matches_app, monitor, monitoring_permission};
+pub use mac::{
+    handoff_browser, idle_seconds, matches_app, monitor, monitoring_permission, scroll_point,
+};
 
 #[cfg(windows)]
 mod win;

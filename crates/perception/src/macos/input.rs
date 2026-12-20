@@ -1,9 +1,13 @@
 //! AXFocusedUIElement is the app's first responder. Some applications omit
 //! AXFocused on that control or expose it outside a truncated children list.
-use super::{attribute, ax_bounds, ax_secure, ax_text, label, owned_by};
-use anyhow::{Result, ensure};
+use super::{
+    attribute, ax_bounds, ax_secure, ax_text, ax_window, ax_window_key, checked_name, frontmost,
+    is_secure, label, owned_by, window_frame,
+};
+use anyhow::{Context, Result, ensure};
+use objc2::rc::autoreleasepool;
 use objc2_application_services::AXUIElement;
-use objc2_core_foundation::CFBoolean;
+use objc2_core_foundation::{CFBoolean, CFString, CGRect};
 use objc2_core_graphics::CGRectIntersectsRect;
 use skyhand_core::{Element, Observation};
 
@@ -17,15 +21,25 @@ pub fn ax_text_role(role: &str) -> bool {
 /// Verify ownership even for a field that was reached directly, outside the
 /// tree. An explicit read-only or disabled response overrides the role.
 pub fn ax_input_key(pid: i32, win: &AXUIElement, field: &AXUIElement) -> Option<u64> {
-    if !owned_by(field, pid) || !ax_text_role(&ax_text(field, "AXRole")) || ax_secure(field) {
+    if !owned_by(field, pid) {
         return None;
     }
+    let role = ax_text(field, "AXRole");
+    if !ax_text_role(&role) || is_secure(field, &role) {
+        return None;
+    }
+    input_bounds(win, field)?;
+    Some(crate::window_key(pid as u32, field))
+}
+
+/// Called only after checking the role and security of the responder.
+fn input_bounds(win: &AXUIElement, field: &AXUIElement) -> Option<CGRect> {
     let owner = match attribute(field, "AXWindow").ok()? {
         Some(win) => win,
         None => attribute(field, "AXTopLevelUIElement").ok()??,
     };
-    if owner.downcast_ref::<AXUIElement>()? != win
-        || !CGRectIntersectsRect(ax_bounds(win)?, ax_bounds(field)?)
+    let bounds = ax_bounds(field)?;
+    if owner.downcast_ref::<AXUIElement>()? != win || !CGRectIntersectsRect(ax_bounds(win)?, bounds)
     {
         return None;
     }
@@ -36,7 +50,77 @@ pub fn ax_input_key(pid: i32, win: &AXUIElement, field: &AXUIElement) -> Option<
             return None;
         }
     }
-    Some(crate::window_key(pid as u32, field))
+    Some(bounds)
+}
+
+/// Compare UTF-16 units directly. The regular AX label is trimmed, combines
+/// several attributes and stops at 180 characters, so it cannot prove a match.
+fn exact_value(value: &CFString, text: &str) -> bool {
+    let length = value.length();
+    length as usize == text.encode_utf16().count()
+        && (0..length)
+            // SAFETY: every index is within the immutable CFString.
+            .map(|i| unsafe { value.character_at_index(i) })
+            .eq(text.encode_utf16())
+}
+
+pub(crate) fn focused_value_matches(
+    obs: &Observation,
+    expected: &Element,
+    text: &str,
+) -> Result<bool> {
+    const CHANGED: &str = "The focused field changed before submission";
+    let key = obs.focused_control.context("Missing input identity")?;
+    autoreleasepool(|_| {
+        let (pid, app) = frontmost()?;
+        ensure!(app == obs.app, CHANGED);
+        // SAFETY: this is the frontmost app's PID and a bounded timeout
+        // on a newly created handle owned here.
+        let ax = unsafe { AXUIElement::new_application(pid) };
+        unsafe { ax.set_messaging_timeout(0.2) };
+        let win = ax_window(&ax).context(CHANGED)?;
+        ensure!(ax_window_key(pid, &win) == obs.window, CHANGED);
+        let current = || -> Result<_> {
+            ensure!(
+                frontmost()?.0 == pid
+                    && ax_window(&ax).as_deref() == Some(&*win)
+                    && window_frame(&win) == obs.frame
+                    && ax_text(&win, "AXTitle") == obs.title,
+                CHANGED
+            );
+            let field = attribute(&ax, "AXFocusedUIElement")?
+                .and_then(|v| v.downcast::<AXUIElement>().ok())
+                .context(CHANGED)?;
+            ensure!(
+                owned_by(&field, pid)
+                    && crate::window_key(pid as u32, &*field) == key
+                    && ax_text(&field, "AXRole") == expected.role
+                    && !is_secure(&field, &expected.role),
+                CHANGED
+            );
+            let rect = input_bounds(&win, &field).context(CHANGED)?;
+            ensure!(
+                (
+                    rect.origin.x.round() as i32,
+                    rect.origin.y.round() as i32,
+                    rect.size.width.round() as u32,
+                    rect.size.height.round() as u32
+                ) == (expected.x, expected.y, expected.w, expected.h),
+                CHANGED
+            );
+            Ok(field)
+        };
+        let field = current()?;
+        let matches = exact_value(
+            attribute(&field, "AXValue")?
+                .as_deref()
+                .and_then(|value| value.downcast_ref::<CFString>())
+                .context("The focused field does not expose its text")?,
+            text,
+        );
+        ensure!(current()? == field, CHANGED);
+        Ok(matches)
+    })
 }
 
 pub(super) fn confirm(
@@ -54,16 +138,21 @@ pub(super) fn confirm(
         obs.secure = true;
         return Ok(());
     };
-    if ax_secure(field) {
+    let role = ax_text(field, "AXRole");
+    let Some(name) = checked_name(field, &role) else {
         obs.secure = true;
         return Ok(());
-    }
+    };
     if before.is_some_and(|old| old != field) {
         return Ok(());
     }
-    let Some(key) = ax_input_key(pid, win, field) else {
+    if !ax_text_role(&role) || !owned_by(field, pid) {
+        return Ok(());
+    }
+    let Some(rect) = input_bounds(win, field) else {
         return Ok(());
     };
+    let key = crate::window_key(pid as u32, field);
     if before.is_none() {
         // During activation the window can arrive before its responder.
         // Require a second matching read before accepting late focus.
@@ -78,13 +167,9 @@ pub(super) fn confirm(
             "Input changed during inspection"
         );
     }
-    let Some(rect) = ax_bounds(field) else {
-        return Ok(());
-    };
-    let role = ax_text(field, "AXRole");
     let responder = Element {
         id: 0,
-        label: label(field, &role),
+        label: label(field, &role, name),
         role,
         x: rect.origin.x.round() as i32,
         y: rect.origin.y.round() as i32,
@@ -145,6 +230,22 @@ fn reconcile(obs: &mut Observation, key: u64, mut responder: Element) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_submission_requires_the_exact_unicode_value() {
+        let text = format!("{} Café 🗞️", "x".repeat(190));
+        assert!(exact_value(&CFString::from_str(&text), &text));
+        for different in [
+            text[..180].to_string(),
+            format!("{text} "),
+            format!(" {text}"),
+            text.to_lowercase(),
+            text.replace('é', "e\u{301}"),
+            format!("{text} [extra]"),
+        ] {
+            assert!(!exact_value(&CFString::from_str(&different), &text));
+        }
+    }
 
     fn search() -> Element {
         Element {

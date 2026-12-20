@@ -6,7 +6,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSPanel, NSScreen,
-    NSWindowCollectionBehavior as Behavior, NSWindowSharingType, NSWindowStyleMask,
+    NSStatusWindowLevel, NSWindowAnimationBehavior, NSWindowCollectionBehavior as Behavior,
+    NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_graphics::CGMutablePath;
 use objc2_foundation::{NSArray, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSValue};
@@ -27,12 +28,71 @@ fn animate(duration: f64, changes: impl FnOnce()) {
     NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(duration));
 }
 
-fn surface() -> Result<(Retained<NSPanel>, Retained<NSScreen>, Retained<CALayer>)> {
+enum Destination<'a> {
+    Primary,
+    Action(&'a mut Mark),
+    Launch(&'a mut Mark),
+}
+
+/// AX points are relative to the primary display's top left. AppKit screen
+/// frames use the bottom left. Both use points even with mixed Retina scales.
+fn offset(primary: NSRect, screen: NSRect, window: super::WindowFrame) -> Option<(i32, i32)> {
+    let left = screen.origin.x - primary.origin.x;
+    let top = primary.origin.y + primary.size.height - screen.origin.y - screen.size.height;
+    let x = f64::from(window.x) - left;
+    let y = f64::from(window.y) - top;
+    ((window.display != 0) == (screen == primary)
+        && window.w > 0
+        && window.h > 0
+        && x >= 0.
+        && y >= 0.
+        && x + f64::from(window.w) <= screen.size.width
+        && y + f64::from(window.h) <= screen.size.height)
+        .then_some((left.round() as i32, top.round() as i32))
+}
+
+fn screen(mtm: MainThreadMarker, destination: Destination<'_>) -> Result<Retained<NSScreen>> {
+    let screens = NSScreen::screens(mtm);
+    let primary = screens.firstObject().context("no display")?;
+    match destination {
+        Destination::Primary => Ok(primary),
+        Destination::Launch(mark) => {
+            let display = NSScreen::mainScreen(mtm).unwrap_or(primary);
+            let bounds = display.frame();
+            let area = display.visibleFrame();
+            let top = bounds.origin.y + bounds.size.height - area.origin.y - area.size.height;
+            mark.x = (area.origin.x - bounds.origin.x + area.size.width / 2.).round() as i32;
+            mark.y = (top + 120.).round() as i32;
+            mark.previous = Some((mark.x - 48, mark.y - 60));
+            Ok(display)
+        }
+        Destination::Action(mark) => {
+            let Some(window) = mark.frame else {
+                return Ok(primary);
+            };
+            for display in screens.iter() {
+                if let Some((dx, dy)) = offset(primary.frame(), display.frame(), window) {
+                    mark.x = mark.x.saturating_sub(dx);
+                    mark.y = mark.y.saturating_sub(dy);
+                    mark.previous = mark
+                        .previous
+                        .map(|(x, y)| (x.saturating_sub(dx), y.saturating_sub(dy)));
+                    return Ok(display);
+                }
+            }
+            anyhow::bail!("Keep the action window on one display")
+        }
+    }
+}
+
+fn surface(
+    destination: Destination<'_>,
+) -> Result<(Retained<NSPanel>, Retained<NSScreen>, Retained<CALayer>)> {
     let mtm = MainThreadMarker::new().context("overlay needs main thread")?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.finishLaunching();
-    let display = NSScreen::screens(mtm).firstObject().context("no display")?;
+    let display = screen(mtm, destination)?;
     let bounds = display.frame();
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
@@ -46,14 +106,18 @@ fn surface() -> Result<(Retained<NSPanel>, Retained<NSScreen>, Retained<CALayer>
     panel.setHasShadow(false);
     panel.setIgnoresMouseEvents(true);
     panel.setHidesOnDeactivate(false);
-    panel.setLevel(25);
+    panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    panel.setExcludedFromWindowsMenu(true);
+    panel.setLevel(NSStatusWindowLevel + 1);
     panel.setSharingType(NSWindowSharingType::None);
     panel.setCollectionBehavior(
         Behavior::CanJoinAllSpaces
+            | Behavior::CanJoinAllApplications
             | Behavior::FullScreenAuxiliary
             | Behavior::IgnoresCycle
             | Behavior::Stationary,
     );
+    panel.setFrame_display(bounds, false);
 
     let content = panel.contentView().context("no panel content")?;
     content.setWantsLayer(true);
@@ -80,15 +144,29 @@ fn pointer_animation(motion: &super::motion::Motion, height: f64) -> Retained<CA
 }
 
 pub(crate) fn present(mark: Mark) -> Result<()> {
+    render(mark, false)
+}
+
+pub(super) fn launch(speed: f32) -> Result<()> {
+    let mut mark = Mark::new(0, 0, None, speed);
+    mark.verify = false;
+    render(mark, true)
+}
+
+fn render(mut mark: Mark, launch: bool) -> Result<()> {
     autoreleasepool(|_| {
-        let (panel, display, root) = surface()?;
+        let (panel, display, root) = surface(if launch {
+            Destination::Launch(&mut mark)
+        } else {
+            Destination::Action(&mut mark)
+        })?;
         let w = display.frame().size.width;
         let h = display.frame().size.height;
         let x = f64::from(mark.x);
         let y = h - f64::from(mark.y);
         ensure!(
-            (0.0..=w).contains(&x) && (0.0..=h).contains(&y),
-            "target outside primary display"
+            (0.0..w).contains(&x) && (0.0..h).contains(&f64::from(mark.y)),
+            "target outside display"
         );
 
         let color = |rgb: [u8; 3]| {
@@ -107,11 +185,27 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         root.addSublayer(&pulse);
 
         let tip = CALayer::new();
+        // Give the arrow and stars real bounds for compositing. The animated
+        // position always pins the arrow's tip, including at display edges.
+        let right_edge = w - x < 40.;
+        let bottom_edge = y < 32.;
+        let ax = if right_edge { 40. } else { 4. };
+        let ay = if bottom_edge { 12. } else { 32. };
+        tip.setBounds(frame(0., 0., 44., 44.));
+        tip.setAnchorPoint(NSPoint::new(ax / 44., ay / 44.));
+        tip.setContentsScale(display.backingScaleFactor());
+        tip.setShadowColor(Some(&navy));
+        tip.setShadowOpacity(0.55);
+        tip.setShadowRadius(3.);
+        tip.setShadowOffset(NSSize::new(0., -1.));
         let polygon = |points: &[(i32, i32)], sparkle: bool| {
             let shape = CAShapeLayer::new();
+            shape.setFrame(tip.bounds());
+            shape.setContentsScale(display.backingScaleFactor());
             let path = CGMutablePath::new();
             for (index, &(dx, dy)) in points.iter().enumerate() {
-                let (dx, dy) = (f64::from(dx), -f64::from(dy));
+                let dx = ax + f64::from(if right_edge { -dx } else { dx });
+                let dy = ay + f64::from(if bottom_edge { dy } else { -dy });
                 // SAFETY: null is the identity transform and the path is owned here.
                 unsafe {
                     if index == 0 {
@@ -183,13 +277,17 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
             tip.setPosition(NSPoint::new(x, y));
             tip.addAnimation_forKey(&animation, Some(&NSString::from_str("position")));
         });
+        ensure!(
+            panel.isVisible() && panel.isOnActiveSpace(),
+            "Skyhand pointer is not visible"
+        );
+        arrived()?;
         animate(0.09, || {
             pulse.setOpacity(1.);
             if !mark.caption.is_empty() {
                 label.setOpacity(1.);
             }
         });
-        arrived()?;
         let cycles = if mark.click { 1 } else { 3 };
         let period = mark.dwell() / f64::from(cycles);
         for _ in 0..cycles {
@@ -301,7 +399,7 @@ fn paint(root: &CALayer, size: NSSize, scale: f64, scene: super::Scene) -> Resul
 
 pub(crate) fn draw(drawing: Visual, mut link: Link) -> Result<()> {
     autoreleasepool(|_| {
-        let (panel, display, root) = surface()?;
+        let (panel, display, root) = surface(Destination::Primary)?;
         let size = display.frame().size;
         let scene = drawing.layout(size.width as i32, size.height as i32, 1.)?;
         paint(&root, size, display.backingScaleFactor(), scene)?;
@@ -322,6 +420,36 @@ pub(crate) fn draw(drawing: Visual, mut link: Link) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_locations_follow_the_whole_window_on_one_screen() {
+        let primary = frame(0., 0., 1440., 900.);
+        let left = frame(-1920., -100., 1920., 1080.);
+        let above = frame(0., 900., 1280., 800.);
+        let mut window = crate::WindowFrame {
+            x: 80,
+            y: 32,
+            w: 640,
+            h: 440,
+            display: 1,
+        };
+        assert_eq!(offset(primary, primary, window), Some((0, 0)));
+        assert_eq!(offset(primary, left, window), None);
+        // Secondary AX frames have a zero display ID. Point coordinates
+        // stay signed and are translated only by the native renderer.
+        window.display = 0;
+        window.x = -1800;
+        window.y = -48;
+        assert_eq!(offset(primary, left, window), Some((-1920, -80)));
+        assert_eq!(offset(primary, primary, window), None);
+        window.x = 450;
+        window.y = -600;
+        assert_eq!(offset(primary, above, window), Some((0, -800)));
+        window.x = -180;
+        window.y = 180;
+        assert_eq!(offset(primary, left, window), None);
+        assert_eq!(offset(primary, primary, window), None);
+    }
 
     #[test]
     fn native_keyframes_place_the_tip_on_the_verified_control() {

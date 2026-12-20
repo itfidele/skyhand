@@ -254,6 +254,18 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn pointer(&self) -> Option<skyhand_core::Pointer> {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let root = self.display.root().root;
+        let reply = self.display.conn.query_pointer(root).ok()?.reply().ok()?;
+        if !reply.same_screen {
+            return None;
+        }
+        let (x, y) = (reply.root_x.into(), reply.root_y.into());
+        self.display.hit(&self.window, (x, y)).ok()?;
+        crate::pointer::locate(&self.obs, x, y)
+    }
+
     async fn refresh(expected: &Observation) -> Result<Self> {
         let snapshot = Self::read(&Policy::default(), false, None).await?;
         ensure!(
@@ -371,12 +383,47 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
     observe_selected(pixels, policy, None)
 }
 
+pub(super) fn focused_value_matches(
+    obs: &Observation,
+    expected: &Element,
+    text: &str,
+) -> Result<bool> {
+    const TEXT: &str = "org.a11y.atspi.Text";
+    run(async {
+        // Resolve the exact XID, process and AT-SPI object from the verified
+        // tree. A role, accessibility name or matching rectangle alone is not
+        // enough to read an input.
+        let target = Target::resolve(obs, expected.id).await?;
+        ensure!(
+            target.snapshot.obs.window == obs.window
+                && target.snapshot.obs.frame == obs.frame
+                && target.editable()
+                && target.supports(TEXT).await?,
+            "No readable field"
+        );
+        let field = target.interface(TEXT).await?;
+        target.verify(true).await?;
+        let count: i32 = field.get_property("CharacterCount").await?;
+        if count != text.chars().count() as i32 {
+            return Ok(false);
+        }
+        let matched = field
+            .call::<_, _, String>("GetText", &(0i32, count))
+            .await?
+            == text;
+        target.verify(true).await?;
+        Ok(matched && field.get_property::<i32>("CharacterCount").await? == count)
+    })
+}
+
 pub(super) fn observe_selected(
     pixels: bool,
     policy: &Policy,
     region: Option<skyhand_core::Region>,
 ) -> Result<Observation> {
-    let obs = run(Snapshot::read(policy, pixels, region))?.obs;
+    let mut snapshot = run(Snapshot::read(policy, pixels, region))?;
+    snapshot.obs.pointer = snapshot.pointer();
+    let obs = snapshot.obs;
     if pixels {
         // Finish the first AT-SPI runtime before starting a fresh inspection.
         crate::recheck_capture(&obs, policy)?;

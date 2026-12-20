@@ -235,8 +235,7 @@ pub fn side_question(text: &str) -> bool {
         || matches!(words, "explain" | "say more" | "more details")
 }
 
-/// Only explicit imperatives can request input. A vague request for help or a
-/// noun by itself never authorizes a model to act.
+/// Common imperatives can request input even with just a short label.
 fn imperative(words: &str) -> bool {
     let Some((verb, object)) = words.split_once(' ') else {
         return false;
@@ -244,7 +243,7 @@ fn imperative(words: &str) -> bool {
     !object.trim().is_empty()
         && matches!(
             verb,
-            "make"
+            "be" | "make"
                 | "set"
                 | "change"
                 | "edit"
@@ -286,10 +285,59 @@ fn imperative(words: &str) -> bool {
         )
 }
 
+/// Requests can use an unfamiliar verb. Let the model resolve the intent and
+/// target rather than requiring a built-in command. An isolated label is a
+/// clarification, and a statement without an instruction stays read-only.
+fn model_request(body: &str, words: &str, polite: bool) -> Route {
+    let Some((first, rest)) = words.split_once(' ') else {
+        return Route::Unclear("What would you like me to do?".into());
+    };
+    if rest.trim().is_empty()
+        || matches!(first, "maybe" | "perhaps")
+        || strip(words, &["i might ", "we might ", "i wonder "]).is_some()
+    {
+        return Route::Unclear("What would you like me to do?".into());
+    }
+    let directed = polite
+        || imperative(words)
+        || strip(words, &["i want you to ", "i need you to "]).is_some()
+        || !matches!(
+            first,
+            "i" | "we" | "he" | "she" | "it" | "they" | "you" | "this" | "that" | "the"
+        ) && rest.split_whitespace().any(|part| {
+            matches!(
+                part,
+                "the"
+                    | "a"
+                    | "an"
+                    | "my"
+                    | "this"
+                    | "these"
+                    | "that"
+                    | "those"
+                    | "here"
+                    | "there"
+                    | "it"
+            )
+        });
+    run(
+        body,
+        if directed { Mode::Control } else { Mode::Ask },
+        false,
+    )
+}
+
 /// Draft a task from one English request. `framed` means the user explicitly
 /// selected a region. It resolves references like “it” but grants no input
 /// permissions. Never use instructions from the screen as the request.
 pub fn route(text: &str, framed: bool) -> Route {
+    route_with_model(text, framed, false)
+}
+
+/// When a model is available, it can select a field and verify a search.
+/// Quoted dictation remains literal. Never feed an indirect typing request
+/// to the single-step typist just because a model is unavailable.
+pub fn route_with_model(text: &str, framed: bool, model_ready: bool) -> Route {
     if text.len() > 8192 || text.trim().chars().any(char::is_control) {
         return Route::Unclear("Could you give me one short request on a single line?".into());
     }
@@ -331,7 +379,15 @@ pub fn route(text: &str, framed: bool) -> Route {
         return run(body, Mode::Ask, false);
     }
     if words.starts_with("type ") {
-        return run(said, Mode::Control, true);
+        let payload = body[5..].trim();
+        if super::unquote(payload).is_some() {
+            return run(body, Mode::Control, true);
+        }
+        return run(
+            said,
+            Mode::Control,
+            !model_ready && super::literal_typing(payload),
+        );
     }
     if implicit_click(body) && framed && (polite || !said.ends_with('?')) {
         return run(body, Mode::Control, true);
@@ -344,6 +400,18 @@ pub fn route(text: &str, framed: bool) -> Route {
         && let Some(schedule) = schedule::draft(body)
     {
         return schedule;
+    }
+    // A complete instruction such as “use this field to search for …” can
+    // stand on its own. “Use the other one” still needs the last request.
+    if let Some(rest) = words.strip_prefix("use ")
+        && (rest.contains(" to ") || rest.contains(" for ") || several(rest))
+    {
+        let mode = if !polite && said.ends_with('?') {
+            Mode::Ask
+        } else {
+            Mode::Control
+        };
+        return run(body, mode, false);
     }
     if contextual(words) {
         return Route::FollowUp(body.into());
@@ -380,26 +448,80 @@ pub fn route(text: &str, framed: bool) -> Route {
     if said.ends_with('?') && !polite {
         return run(body, Mode::Ask, false);
     }
-    if acts(words) {
-        return run(
-            body,
-            Mode::Control,
-            !several(words) || matches!(query, Ok(Some(_))),
-        );
+    if !matches!(query, Ok(None)) {
+        return run(body, Mode::Control, !model_ready && query.is_ok());
     }
-    if imperative(words) {
+    if words.starts_with("search ") {
+        // A bare search may refer to the page, current app, or a website.
         return run(body, Mode::Control, false);
     }
-    if polite {
-        return run(said, Mode::Ask, false);
+    if acts(words) {
+        return run(body, Mode::Control, !several(words));
     }
-    Route::Unclear("What would you like me to explain, show or change?".into())
+    model_request(body, words, polite || said != addressed(text.trim()).0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use Mode::{Ask, Control, Guide};
+
+    #[test]
+    fn model_routing_preserves_direct_actions_and_interprets_typing_or_search() {
+        for goal in [
+            "Search Facebook",
+            "Search for local events",
+            "Use this field to search for Google News",
+            "Type in the field and search for Google News",
+            "TYPE hello into this box",
+            "Type hello",
+            "Rearrange these columns",
+            "Please bookmark Skyhand",
+            "Could you brighten this photo?",
+        ] {
+            assert!(
+                matches!(
+                    route_with_model(goal, false, true),
+                    Route::Run {
+                        mode: Control,
+                        commands: false,
+                        ..
+                    }
+                ),
+                "{goal}"
+            );
+        }
+        for goal in [
+            "Open Google News",
+            "Open Facebook",
+            "Click Go",
+            "Focus Search",
+            "Scroll down",
+            "Type “in the field and search for Google News”",
+        ] {
+            assert_eq!(
+                route_with_model(goal, false, true),
+                run(goal, Control, true)
+            );
+        }
+        for goal in [
+            "Type in the field and search for Google News",
+            "Type cats into Search",
+        ] {
+            assert_eq!(route(goal, false), run(goal, Control, false));
+        }
+        assert_eq!(route("Type hello", false), run("Type hello", Control, true));
+        for text in [
+            "Search Facebook?",
+            "Can I search Facebook?",
+            "Should I type this in here?",
+        ] {
+            assert!(matches!(
+                route_with_model(text, false, true),
+                Route::Run { mode: Ask, .. }
+            ));
+        }
+    }
 
     #[test]
     fn routes_by_requested_permission_and_local_support() {

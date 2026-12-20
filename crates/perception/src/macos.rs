@@ -3,6 +3,7 @@ mod desktop;
 mod input;
 mod vision;
 pub use desktop::Desktop;
+pub(crate) use input::focused_value_matches;
 pub use input::{ax_input_key, ax_text_role};
 use std::ptr::NonNull;
 
@@ -17,11 +18,11 @@ use objc2_core_foundation::{
     CGSize, Type,
 };
 use objc2_core_graphics::{
-    CGDisplayBounds, CGMainDisplayID, CGPreflightScreenCaptureAccess, CGRectContainsRect,
+    CGDisplayBounds, CGEvent, CGMainDisplayID, CGPreflightScreenCaptureAccess, CGRectContainsRect,
     CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
     kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
 };
-use skyhand_core::{Element, Observation, Policy, WindowFrame};
+use skyhand_core::{Element, Observation, Pointer, Policy, WindowFrame};
 
 pub fn accessibility_permission() -> bool {
     // SAFETY: AXIsProcessTrusted has no preconditions and does not prompt.
@@ -32,12 +33,13 @@ pub fn permissions() -> (bool, bool) {
     (CGPreflightScreenCaptureAccess(), accessibility_permission())
 }
 
-/// Keep a helper process out of the Dock. Every Skyhand executable is in the app
-/// bundle, so macOS shows a second Skyhand icon once a helper uses the window
-/// server. Never call this in the app itself.
+/// The daemon and CLI have no UI event loop. Register them as background-only
+/// before contacting the window server so macOS doesn't track them as extra
+/// accessory apps. The bar and pointer run in separate UI processes and must
+/// never call this.
 pub fn background() {
     use objc2_application_services::{
-        TransformProcessType, kCurrentProcess, kProcessTransformToUIElementApplication,
+        TransformProcessType, kCurrentProcess, kProcessTransformToBackgroundApplication,
     };
     let current = [0, kCurrentProcess];
     // SAFETY: a process serial number is two 32-bit integers, high half first,
@@ -46,7 +48,7 @@ pub fn background() {
     let _ = unsafe {
         TransformProcessType(
             current.as_ptr().cast(),
-            kProcessTransformToUIElementApplication,
+            kProcessTransformToBackgroundApplication,
         )
     };
 }
@@ -278,6 +280,23 @@ fn settings_window_number(pid: i32, bounds: CGRect) -> Option<u32> {
 /// input. A visible title, app name, or a control labeled "Close" isn't enough.
 /// Return a local identity for the verified process and WindowServer window.
 pub fn verify_settings_window(obs: &Observation) -> Result<u64> {
+    settings_window(obs, |identity, _| identity)
+}
+
+/// Only the native window's own close control supplies the visual target.
+/// Its position never determines where input is sent.
+pub fn settings_close_point(obs: &Observation) -> Result<(i32, i32)> {
+    settings_window(obs, |_, close| ax_bounds(close))?
+        .map(|rect| {
+            (
+                (rect.origin.x + rect.size.width / 2.).round() as i32,
+                (rect.origin.y + rect.size.height / 2.).round() as i32,
+            )
+        })
+        .context("No visible Settings close button")
+}
+
+fn settings_window<T>(obs: &Observation, read: impl FnOnce(u64, &AXUIElement) -> T) -> Result<T> {
     ensure!(
         obs.app == "System Settings"
             && obs.window != 0
@@ -328,7 +347,7 @@ pub fn verify_settings_window(obs: &Observation) -> Result<u64> {
                 && front()?.processIdentifier() == pid,
             "The Settings window can no longer be closed safely."
         );
-        Ok(crate::window_key(pid as u32, number))
+        Ok(read(crate::window_key(pid as u32, number), &close))
     })
 }
 
@@ -434,6 +453,15 @@ pub fn activate_existing(
         let before = front().ok().map(|app| app.processIdentifier());
         let candidates = window_apps()?;
         let mut matching = candidates.iter().filter(|app| {
+            if bundle == Some("com.apple.systempreferences") {
+                return system_settings(
+                    app.bundleIdentifier().map(|s| s.to_string()).as_deref(),
+                    app.executableURL()
+                        .and_then(|url| url.path())
+                        .map(|s| s.to_string())
+                        .as_deref(),
+                );
+            }
             app_matches(
                 name,
                 bundle,
@@ -565,33 +593,43 @@ pub fn ax_text(el: &AXUIElement, key: &str) -> String {
 
 pub fn ax_secure(el: &AXUIElement) -> bool {
     let role = ax_text(el, "AXRole");
-    role.is_empty() || is_secure(el, &role)
+    is_secure(el, &role)
 }
 
 fn is_secure(el: &AXUIElement, role: &str) -> bool {
+    checked_name(el, role).is_none()
+}
+
+/// Text controls already need their accessible names checked for protected
+/// fields. Keep that result for the label instead of making the same AX
+/// requests again for every text node. Non-text names are read only on demand.
+fn checked_name(el: &AXUIElement, role: &str) -> Option<String> {
     // A normal text field and a secure one can share the same role. Do not
     // read AXValue when its subrole was unavailable because inspection failed.
-    let protected = match attribute(el, "AXSubrole") {
-        Ok(None) => false,
-        Ok(Some(value)) => value
-            .downcast_ref::<CFString>()
-            .is_none_or(|s| s.to_string().contains("Secure")),
-        Err(_) => true,
-    };
-    if role.contains("Secure") || protected {
-        return true;
+    if role.is_empty()
+        || role.contains("Secure")
+        || attribute(el, "AXSubrole").ok()?.is_some_and(|value| {
+            value
+                .downcast_ref::<CFString>()
+                .is_none_or(|s| s.to_string().contains("Secure"))
+        })
+    {
+        return None;
     }
-    (role.contains("Text") || ax_text_role(role))
-        && [
+    let mut name = String::new();
+    if role.contains("Text") || ax_text_role(role) {
+        for key in [
             "AXTitle",
             "AXDescription",
             "AXPlaceholderValue",
             "AXIdentifier",
-        ]
-        .into_iter()
-        .any(|a| {
-            let field = ax_text(el, a).to_lowercase();
-            [
+        ] {
+            let Some(value) = attribute(el, key).ok()? else {
+                continue;
+            };
+            let value = value.downcast_ref::<CFString>()?.to_string();
+            let field = value.to_lowercase();
+            if [
                 "password",
                 "passcode",
                 "passphrase",
@@ -600,22 +638,32 @@ fn is_secure(el: &AXUIElement, role: &str) -> bool {
             ]
             .iter()
             .any(|s| field.contains(s))
-        })
+            {
+                return None;
+            }
+            if key != "AXIdentifier" && name.is_empty() {
+                name = value.trim().chars().take(180).collect();
+            }
+        }
+    }
+    Some(name)
 }
 
 pub fn ax_label(el: &AXUIElement) -> String {
-    if ax_secure(el) {
-        return String::new();
-    }
-    label(el, &ax_text(el, "AXRole"))
+    let role = ax_text(el, "AXRole");
+    checked_name(el, &role)
+        .map(|name| label(el, &role, name))
+        .unwrap_or_default()
 }
 
-fn label(el: &AXUIElement, role: &str) -> String {
-    let name = ["AXTitle", "AXDescription", "AXPlaceholderValue"]
-        .into_iter()
-        .map(|a| ax_text(el, a))
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
+fn label(el: &AXUIElement, role: &str, mut name: String) -> String {
+    if !role.contains("Text") && !ax_text_role(role) {
+        name = ["AXTitle", "AXDescription", "AXPlaceholderValue"]
+            .into_iter()
+            .map(|a| ax_text(el, a))
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+    }
     let value = if matches!(
         role,
         "AXStaticText"
@@ -715,6 +763,75 @@ fn owned_by(node: &AXUIElement, pid: i32) -> bool {
     result == AXError::Success && owner == pid
 }
 
+/// A floating panel or a different app can cover part of the active window.
+/// Verify the hit without reading its AXValue or adding any new labels.
+fn pointer(obs: &Observation, pid: i32, win: &AXUIElement) -> Option<Pointer> {
+    let point = CGEvent::location(Some(&*CGEvent::new(None)?));
+    if !point.x.is_finite() || !point.y.is_finite() {
+        return None;
+    }
+    let mut pointer = crate::pointer::locate(obs, point.x.floor() as i32, point.y.floor() as i32)?;
+    // SAFETY: the system-wide handle is owned here, and the output slot
+    // remains live throughout the synchronous AX hit test.
+    let mut raw = std::ptr::null();
+    let status = unsafe {
+        AXUIElement::new_system_wide().copy_element_at_position(
+            point.x as f32,
+            point.y as f32,
+            NonNull::from(&mut raw),
+        )
+    };
+    if status != AXError::Success {
+        return None;
+    }
+    // SAFETY: the AX Copy rule transfers a +1 reference on success.
+    let mut hit = unsafe { CFRetained::from_raw(NonNull::new(raw.cast_mut())?) };
+    if !owned_by(&hit, pid)
+        || (&*hit != win && ax_attr(&hit, "AXWindow")?.downcast_ref::<AXUIElement>()? != win)
+    {
+        return None;
+    }
+    let mut role = ax_text(&hit, "AXRole");
+    if is_secure(&hit, &role) {
+        return None;
+    }
+    if let Some(id) = pointer.target.take() {
+        let el = obs.element(id).ok()?;
+        // AX can report the label inside a field or button. Never advertise a
+        // covered target from geometry unless the native hit agrees.
+        for _ in 0..4 {
+            if &*hit == win {
+                break;
+            }
+            if role == el.role
+                && ax_bounds(&hit).is_some_and(|r| {
+                    (
+                        r.origin.x.round() as i32,
+                        r.origin.y.round() as i32,
+                        r.size.width.round() as u32,
+                        r.size.height.round() as u32,
+                    ) == (el.x, el.y, el.w, el.h)
+                })
+            {
+                pointer.target = Some(id);
+                break;
+            }
+            let Some(parent) = ax_attr(&hit, "AXParent").and_then(|p| p.downcast().ok()) else {
+                break;
+            };
+            if !owned_by(&parent, pid) {
+                return None;
+            }
+            role = ax_text(&parent, "AXRole");
+            if is_secure(&parent, &role) {
+                return None;
+            }
+            hit = parent;
+        }
+    }
+    Some(pointer)
+}
+
 fn tree(root: &AXUIElement, obs: &mut Observation, owner: Option<i32>) {
     let mut queue = std::collections::VecDeque::new();
     let mut current = Some(root.retain());
@@ -730,17 +847,16 @@ fn tree(root: &AXUIElement, obs: &mut Observation, owner: Option<i32>) {
         }
         let role = ax_text(&node, "AXRole");
         if !role.is_empty() {
-            let secure = is_secure(&node, &role);
+            let name = checked_name(&node, &role);
+            let secure = name.is_none();
             let focused = ax_text(&node, "AXFocused") == "true";
             if secure && focused {
                 obs.secure = true;
             }
             if let Some(rect) = ax_bounds(&node) {
-                let label = if secure {
-                    String::new()
-                } else {
-                    label(&node, &role)
-                };
+                let label = name
+                    .map(|name| label(&node, &role, name))
+                    .unwrap_or_default();
                 if focused
                     || secure
                     || !label.is_empty()
@@ -781,6 +897,21 @@ pub(super) fn observe_selected(
     pixels: bool,
     policy: &Policy,
     region: Option<skyhand_core::Region>,
+) -> Result<Observation> {
+    inspect(pixels, policy, region, true)
+}
+
+/// The safety recheck for a screenshot needs the current tree, not another
+/// pointer sample. Only the outer observation will be shown to the model.
+pub(super) fn recheck(policy: &Policy) -> Result<Observation> {
+    inspect(false, policy, None, false)
+}
+
+fn inspect(
+    pixels: bool,
+    policy: &Policy,
+    region: Option<skyhand_core::Region>,
+    sample_pointer: bool,
 ) -> Result<Observation> {
     autoreleasepool(|_| {
         let (pid, app) = frontmost()?;
@@ -861,6 +992,9 @@ pub(super) fn observe_selected(
             obs.png = crate::mark_png(&obs, &mut rgba, w, h)?;
         } else {
             obs.fingerprint = crate::fingerprint(&obs, &[]);
+        }
+        if sample_pointer {
+            obs.pointer = pointer(&obs, pid, &win);
         }
         ensure!(
             frontmost()?.0 == pid

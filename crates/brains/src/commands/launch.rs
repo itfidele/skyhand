@@ -19,18 +19,20 @@ fn browser(name: &str) -> Option<Browser> {
 }
 
 fn site(name: &str) -> Option<Site> {
-    match name {
-        "google" | "google search" => Some(Site::Google),
-        "google news" => Some(Site::GoogleNews),
-        _ => {
-            let host = name.strip_prefix("https://").unwrap_or(name);
-            match host.strip_suffix('/').unwrap_or(host) {
-                "google.com" | "www.google.com" => Some(Site::Google),
-                "news.google.com" => Some(Site::GoogleNews),
-                _ => None,
-            }
-        }
+    if name == "google search" {
+        return Some(Site::Google);
     }
+    let address = name.strip_prefix("https://").unwrap_or(name);
+    let host = address.strip_suffix('/').unwrap_or(address);
+    Site::ALL.into_iter().find(|site| {
+        let canonical = site
+            .url()
+            .trim_start_matches("https://")
+            .trim_end_matches('/');
+        name.eq_ignore_ascii_case(site.name())
+            || host == canonical
+            || canonical.strip_prefix("www.") == Some(host)
+    })
 }
 
 fn words(text: &str) -> Option<String> {
@@ -164,6 +166,10 @@ mod tests {
         use Browser::*;
         use Site::*;
         for (text, site, browser) in [
+            ("Open Facebook.", Facebook, None),
+            ("Please open Facebook in Chrome", Facebook, Some(Chrome)),
+            ("Visit https://www.wikipedia.org/", Wikipedia, None),
+            ("go to youtube.com", YouTube, None),
             ("open google in any browser", Google, None),
             ("Open Google News in any browser", GoogleNews, None),
             ("Please open Google.", Google, None),
@@ -235,6 +241,10 @@ mod tests {
             "open Google and click Pay",
             "open Google then type hello",
             "open google.com.evil.example",
+            "open facebook.com.evil.example",
+            "open https://www.facebook.com/login",
+            "open facebook and send a message",
+            "search Facebook",
             "open https://google.com/private",
             "open bank.com",
             "open Chrome --incognito",
@@ -258,9 +268,20 @@ mod tests {
 
     #[test]
     fn unsupported_destinations_cannot_be_opened_as_apps() {
+        let search = Task {
+            goal: "Search for Facebook".into(),
+            mode: Mode::Control,
+            ..Default::default()
+        };
+        assert!(
+            matches!(standalone(&search).unwrap(), Some(Action::WebSearch { query }) if query == "Facebook")
+        );
         for goal in [
             "open Google News in Tor",
             "open google.com.evil.example",
+            "open facebook.com.evil.example",
+            "open https://www.facebook.com/login",
+            "open facebook and send a message",
             "open https://google.com/private",
             "open bank.com",
             "open Chrome --incognito",

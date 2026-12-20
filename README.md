@@ -18,7 +18,7 @@
   <a href="https://skyhand.nexttek.io">Website</a> ·
   <a href="#installation">Install</a> ·
   <a href="#first-task">First task</a> ·
-  <a href="docs/interactive-sessions.md">Sessions</a> ·
+  <a href="docs/interactive-sessions.md">Voice and typing</a> ·
   <a href="#build-from-source">Build from source</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
@@ -29,13 +29,19 @@ Type `Click Export` to ask Skyhand to click it. The first time a request needs
 desktop control, choose **Allow & remember**. Skyhand remembers your choice
 across restarts until you turn it off in **More → Permissions**.
 
+If you quit with voice control on, Skyhand resumes listening when you
+reopen the app and the microphone is available. Hide the bar to pause
+the microphone. Turn it off before quitting to keep it off next time.
+Previous requests stay in **More → Activity**. You can start a new command
+right away or interrupt work in progress with a follow-up.
+
 **Built-in commands work offline.** Start without an account, API key or model
 download. Add on-device dictation to speak your commands, or connect a local
 or cloud model for multi-step tasks.
 
 These instructions describe the current source. If your release has a
 different interface, [build from source](#build-from-source) to try the
-floating bar and [interactive sessions](docs/interactive-sessions.md).
+floating bar and [voice commands](docs/interactive-sessions.md).
 
 ## Installation
 
@@ -120,14 +126,18 @@ The local parser requires a unique match.
 | `Type quarterly report` | Enter plain text in the focused field. |
 | `Scroll down` or `Scroll up one page` | Scroll the active window. |
 | `Open Calculator` | Bring the app forward or launch it if installed. |
+| `Open Facebook` | Open the Facebook homepage in your default browser. |
 | `Open Google News in Chrome` | Open Google News directly in Google Chrome. |
 | `Open Google in any browser` | Use your default browser. |
 | `Search for events near me` | Open a Google search in your default browser. |
 
 `Open` and `Search for` work without another app open. A search needs an
 internet connection and sends its words to Google. Direct requests for
-Google, Google News or a supported browser need no model. On macOS these
-specific interactive launches can use Launch Services with your Control
+Facebook, Google, Google News, Wikipedia, YouTube or a supported browser
+need no model. Skyhand uses fixed homepage addresses for these sites.
+When an app is missing, the local model can suggest a web search or ask
+what you meant. Review the suggested lookup before the name leaves your Mac.
+The fixed sites and browsers can use macOS Launch Services with your Control
 consent even without Accessibility or Input Monitoring. They cannot type
 or click. Desktop input still requires the input monitor.
 
@@ -148,9 +158,10 @@ in **More → Permissions → Remember computer control**. Choose **Not now**
 to leave control off.
 
 On macOS, grant **Accessibility** and **Input Monitoring** to the copy of
-Skyhand you are running. Skyhand checks both permissions in the app and
-its background agent. If the agent still sees an old denial, Skyhand
-restarts it once when idle. If needed, choose **Reconnect** in
+Skyhand you are running. For interactive use, Skyhand runs the controller
+inside the open app. Quitting the app stops that controller. If you use
+a separate background agent for login or schedules, Skyhand also checks
+its permissions and tries one idle restart if they differ. Choose **Reconnect** in
 **More → Permissions**. Return to the original window to continue a
 pending request. Failed commands are never replayed. If macOS requires
 a restart, reopen Skyhand and repeat the request. Screen Recording,
@@ -165,10 +176,10 @@ have separate permissions.
   you to review the window and choose **Continue**. Typing in the bar while
   a model works pauses the task and ties the draft to it. Ask a side question
   to get a read-only answer, then choose **Continue** to resume the task.
-- Choose **More → End session** to end interactive work, guides, voice and
-  Live. Scheduled work stays separate. With Skyhand running, **Ctrl Shift
-  Space** opens or folds the typing bar without ending the session. Press
-  **Escape twice** within half a second to end it. Change the shortcut in **More → Settings**.
+- Choose **More → Stop and hide** to stop interactive work, guides, voice and
+  Live. Scheduled work stays separate. **Ctrl Shift Space** opens or folds the
+  typing bar. Press **Escape twice** within half a second to stop and hide
+  Skyhand during a request. Change the shortcut in **More → Settings**.
   The listener requires permission to observe keys. The foreground app can
   also handle these shortcuts.
 - Use **Stop** on the bar to cancel active and pending work, including queued
@@ -178,8 +189,8 @@ have separate permissions.
 
 The **emergency stop** also refuses new work across restarts until you choose
 **Turn back on**. Say “Emergency stop” with voice control on or use your
-platform shortcut. The shortcut works once a task has run since the background
-agent started. On macOS it also needs Input Monitoring.
+platform shortcut. The shortcut works once a task has run since the controller
+started. On macOS it also needs Input Monitoring.
 
 | macOS | Windows | Linux |
 | --- | --- | --- |
@@ -198,7 +209,9 @@ It keeps listening between commands and while you type. Choose the white
 stop button beside **Listening** to turn it off. While a request is running,
 **Stop** cancels work too.
 Allow Microphone access when prompted. Desktop control still needs your
-permission. For a custom request, say “Computer” first.
+permission. Speak naturally or type the same request. “Computer” is optional.
+While listening, nearby conversations and speaker audio can be interpreted
+as requests. Turn the microphone off when you do not want voice control.
 
 | Say | Result |
 | --- | --- |
@@ -208,7 +221,8 @@ permission. For a custom request, say “Computer” first.
 | “Type hello”, “Press Escape” | Enter text or press a key. |
 | “Go back”, “New tab”, “Next tab”, “Copy”, “Paste”, “Undo” | Use a common shortcut. |
 | “Search for events near me” | Search the web. |
-| “Computer, explain this document” | Ask a question using an available model. |
+| “Type in the field and search for Google News” | Use the indicated search field, check the typed value, then submit the search. |
+| “Explain this document” | Ask a question using an available model. |
 | “What can I click?” | List the controls in the window. |
 | “Next step”, “Previous step”, “Clear annotations” | Navigate or dismiss a tutorial. |
 | “Make the background navy and the text white” | Restyle tutorial captions. |
@@ -240,7 +254,7 @@ requests to the single-step parser.
 | Connection | Setup |
 | --- | --- |
 | Local server | Start Ollama, LM Studio, llama.cpp, vLLM, or Jan with a compatible model. Text-only models receive accessible controls without screenshots. |
-| Built-in vision model | On Apple silicon, choose **Download & use** for SmolVLM (about 563 MB). Skyhand shows progress for each file and verifies it before use. Inference runs offline through a private local socket. |
+| Built-in vision model | On Apple silicon, choose **Download & use** for Qwen3-VL (about 2.3 GB). Skyhand shows progress for each file and verifies it before use. Inference runs offline through a private local socket. Existing SmolVLM installations still work until you choose to upgrade. |
 | Codex or Claude Code | Use an existing authenticated CLI installation. |
 | Anthropic, OpenAI, Gemini, or OpenRouter | Select a provider, enter its API key, and choose **Save key**. Skyhand stores the key in the operating system's credential store. |
 
@@ -292,7 +306,10 @@ cannot be saved as a schedule. For custom triggers and removal, open
 **More → Settings → Manage schedules**.
 
 Schedules allow unattended desktop control. The background agent can run
-work while the bar is closed. Review results in **More → Activity**. Enable
+work while the bar is closed. On macOS, if you add your first schedule
+while using the in-app controller, reopen Skyhand to start the separate
+agent. Allow background activity for unattended work. Review results in
+**More → Activity**. Enable
 **Start at login** in **Settings** if you want the agent to start with your
 computer.
 
@@ -385,6 +402,7 @@ input disabled by default.
 
 | Problem | What to try |
 | --- | --- |
+| macOS keeps asking for permission after reopening | Quit Skyhand. Eject old installers and keep backup apps compressed as ZIP files. Open `/Applications/Skyhand.app` and check **More → Permissions**. A different locally signed build can require new grants. |
 | Skyhand cannot find a control | Check Accessibility, switch to the target window, and use the exact control name. Add `button` or `field` to distinguish similar names. |
 | Control pauses immediately | Check Input Monitoring. Return to the target window, review the task and choose **Continue**. |
 | A model is missing | Start its server and choose **Detect again** in **More → Connections**. You can keep using built-in commands. |

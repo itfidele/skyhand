@@ -270,6 +270,13 @@ fn chord(keys: &str) -> String {
     parts.join("+")
 }
 /// Enter may search, start a line, press the default button or send a message.
+pub(crate) fn search_field(el: &Element) -> bool {
+    let label = name(el);
+    !has(&label, MESSAGE)
+        && !has(&label, PRIVATE)
+        && (el.role == "AXSearchField" || has(&label, SEARCH))
+}
+
 fn enter(obs: &Observation, el: &Element) -> bool {
     if window(obs) {
         return true;

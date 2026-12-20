@@ -5,7 +5,7 @@ use skyhand_core::{Element, Observation, Policy, WindowFrame};
 use std::{collections::VecDeque, path::Path, sync::mpsc, time::Duration};
 use windows::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{HWND, POINT, RECT},
         Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
         System::{
@@ -21,15 +21,16 @@ use windows::{
         UI::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTogglePattern,
-                ToggleState_Off, ToggleState_On, UIA_EditControlTypeId, UIA_TogglePatternId,
+                IUIAutomationValuePattern, ToggleState_Off, ToggleState_On, UIA_EditControlTypeId,
+                UIA_TogglePatternId, UIA_ValuePatternId,
             },
             HiDpi::{
                 DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
                 SetThreadDpiAwarenessContext,
             },
             WindowsAndMessaging::{
-                GW_HWNDNEXT, GetSystemMetrics, GetWindow, IsIconic, SM_CXSCREEN, SM_CYSCREEN,
-                SetForegroundWindow,
+                GA_ROOT, GW_HWNDNEXT, GetAncestor, GetCursorPos, GetSystemMetrics, GetWindow,
+                IsIconic, SM_CXSCREEN, SM_CYSCREEN, SetForegroundWindow, WindowFromPoint,
             },
         },
     },
@@ -292,6 +293,103 @@ pub fn uia_role(el: &IUIAutomationElement) -> Result<String> {
     }
 }
 
+/// Virtual browser fields often share a window handle. Use the UIA runtime
+/// ID for the focused field only. It stays local and expires with the control.
+fn runtime_key(el: &IUIAutomationElement, pid: i32) -> Option<u64> {
+    use windows::Win32::System::{
+        Com::SAFEARRAY,
+        Ole::{
+            SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
+            SafeArrayGetLBound, SafeArrayGetUBound,
+        },
+    };
+    struct RuntimeId(*mut SAFEARRAY);
+    impl Drop for RuntimeId {
+        fn drop(&mut self) {
+            // SAFETY: GetRuntimeId transferred this non-null array to us.
+            unsafe {
+                let _ = SafeArrayDestroy(self.0);
+            }
+        }
+    }
+    // SAFETY: UIA supplies a one-dimensional array of i32 IDs. Check its
+    // dimensions and element size before copying into each live output slot.
+    unsafe {
+        let raw = el.GetRuntimeId().ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let id = RuntimeId(raw);
+        if SafeArrayGetDim(id.0) != 1 || SafeArrayGetElemsize(id.0) != 4 {
+            return None;
+        }
+        let lo = SafeArrayGetLBound(id.0, 1).ok()?;
+        let hi = SafeArrayGetUBound(id.0, 1).ok()?;
+        if lo > hi || hi.abs_diff(lo) >= 128 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for index in lo..=hi {
+            let mut value = 0i32;
+            SafeArrayGetElement(id.0, &index, std::ptr::addr_of_mut!(value).cast()).ok()?;
+            parts.push(value);
+        }
+        Some(crate::window_key(pid as u32, parts))
+    }
+}
+
+pub(super) fn focused_value_matches(
+    obs: &Observation,
+    expected: &Element,
+    text: &str,
+) -> Result<bool> {
+    const CHANGED: &str = "The focused field changed before submission";
+    let key = obs.focused_control.context("Missing input identity")?;
+    let client = Automation::new(&Policy::default())?;
+    ensure!(
+        crate::window_key(client.pid as u32, client.hwnd.0 as usize) == obs.window
+            && client.app == obs.app
+            && client.title == obs.title,
+        CHANGED
+    );
+    // SAFETY: this client owns the UIA apartment. focused() rejects foreign
+    // and password controls before obtaining the current value pattern.
+    unsafe {
+        let current = || -> Result<_> {
+            let field = client.focused()?;
+            let b = field.CurrentBoundingRectangle()?;
+            ensure!(
+                window_frame(client.hwnd) == obs.frame
+                    && runtime_key(&field, client.pid) == Some(key)
+                    && field.CurrentControlType()? == UIA_EditControlTypeId
+                    && field.CurrentIsEnabled()?.as_bool()
+                    && !field.CurrentIsOffscreen()?.as_bool()
+                    && (
+                        b.left,
+                        b.top,
+                        b.right.abs_diff(b.left),
+                        b.bottom.abs_diff(b.top)
+                    ) == (expected.x, expected.y, expected.w, expected.h),
+                CHANGED
+            );
+            Ok(field)
+        };
+        let field = current()?;
+        let pattern = field.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)?;
+        ensure!(!pattern.CurrentIsReadOnly()?.as_bool(), "Read-only input");
+        let matched = pattern
+            .CurrentValue()?
+            .iter()
+            .copied()
+            .eq(text.encode_utf16());
+        ensure!(
+            client.uia.CompareElements(&field, &current()?)?.as_bool(),
+            CHANGED
+        );
+        Ok(matched)
+    }
+}
+
 fn tree(client: &Automation, obs: &mut Observation) -> Result<()> {
     // SAFETY: the walker is scoped to the verified window and the creating
     // COM apartment. UIA may return stale elements, handled as errors.
@@ -327,6 +425,9 @@ fn tree(client: &Automation, obs: &mut Observation) -> Result<()> {
                     let label = uia_label(&node)?;
                     let focused = node.CurrentHasKeyboardFocus()?.as_bool();
                     let role = uia_role(&node)?;
+                    if focused && role == "AXTextField" {
+                        obs.focused_control = runtime_key(&node, client.pid);
+                    }
                     if !label.is_empty() || focused || role == "AXTextField" {
                         obs.elements.push(Element {
                             id: obs.elements.len() as u32 + 1,
@@ -482,6 +583,22 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
     observe_selected(pixels, policy, None)
 }
 
+fn pointer(client: &Automation, obs: &Observation) -> Option<skyhand_core::Pointer> {
+    let mut point = POINT::default();
+    // SAFETY: point is writable, and the verified client retains its live
+    // UIA apartment and physical-pixel DPI context throughout the hit test.
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+        let pointer = crate::pointer::locate(obs, point.x, point.y)?;
+        if GetAncestor(WindowFromPoint(point), GA_ROOT) != client.hwnd {
+            return None;
+        }
+        let hit = client.uia.ElementFromPoint(point).ok()?;
+        uia_safe(&hit, client.pid).ok()?;
+        Some(pointer)
+    }
+}
+
 pub(super) fn observe_selected(
     pixels: bool,
     policy: &Policy,
@@ -516,6 +633,7 @@ pub(super) fn observe_selected(
     } else {
         obs.fingerprint = crate::fingerprint(&obs, &[]);
     }
+    obs.pointer = pointer(&client, &obs);
     client.focused()?;
     Ok(obs)
 }

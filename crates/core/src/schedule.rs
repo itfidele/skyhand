@@ -62,15 +62,10 @@ fn files(path: &str) -> Result<BTreeSet<String>> {
         .collect())
 }
 impl Store {
-    fn schema(&self) -> Result<()> {
-        self.conn.execute_batch("CREATE TABLE IF NOT EXISTS schedules(id INTEGER PRIMARY KEY AUTOINCREMENT,goal TEXT,expr TEXT,seen TEXT)")?;
-        Ok(())
-    }
     pub fn schedules(&self) -> Result<Vec<(i64, String, String)>> {
-        self.schema()?;
         let mut stmt = self
             .conn
-            .prepare("SELECT id,goal,expr FROM schedules ORDER BY id DESC")?;
+            .prepare_cached("SELECT id,goal,expr FROM schedules ORDER BY id DESC")?;
         Ok(stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?)
@@ -89,7 +84,6 @@ impl Store {
             due(expr, Local::now())?;
             String::new()
         };
-        self.schema()?;
         self.conn.execute(
             "INSERT INTO schedules(goal,expr,seen) VALUES(?,?,?)",
             (goal, expr, seen),
@@ -97,15 +91,19 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
     pub fn unschedule(&self, id: i64) -> Result<()> {
-        self.schema()?;
         self.conn
             .execute("DELETE FROM schedules WHERE id=?", [id])?;
         Ok(())
     }
     pub fn tick(&self, app: &str) -> Result<()> {
+        self.tick_with_app(|| app.to_owned())
+    }
+    /// Resolve the foreground app at most once, and only for an app trigger.
+    pub fn tick_with_app(&self, app: impl FnOnce() -> String) -> Result<()> {
         self.at(app, Local::now())
     }
-    fn at(&self, app: &str, t: DateTime<Local>) -> Result<()> {
+    fn at(&self, app: impl FnOnce() -> String, t: DateTime<Local>) -> Result<()> {
+        let app = std::cell::LazyCell::new(app);
         for (id, goal, expr) in self.schedules()? {
             let seen: String =
                 self.conn
@@ -123,7 +121,7 @@ impl Store {
                 }
                 (
                     app.to_string(),
-                    !seen.is_empty() && name.eq_ignore_ascii_case(app),
+                    !seen.is_empty() && name.eq_ignore_ascii_case(&app),
                 )
             } else {
                 if !due(&expr, t)? {
@@ -158,14 +156,21 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     #[test]
+    fn only_app_triggers_look_up_the_foreground_application() {
+        let db = Store::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        db.tick_with_app(|| panic!("no schedules")).unwrap();
+        db.schedule("clock", "time:08:00").unwrap();
+        db.tick_with_app(|| panic!("only timed schedules")).unwrap();
+    }
+    #[test]
     fn weekdays_dedup_and_app() {
         let db = Store::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
         let t = Local.with_ymd_and_hms(2026, 12, 17, 8, 0, 22).unwrap();
         db.schedule("move", "0 8 * * 1-5").unwrap();
         db.schedule("test", "app:Finder").unwrap();
-        db.at("Mail", t).unwrap();
-        db.at("Finder", t).unwrap();
-        db.at("Finder", t).unwrap();
+        db.at(|| "Mail".into(), t).unwrap();
+        db.at(|| "Finder".into(), t).unwrap();
+        db.at(|| "Finder".into(), t).unwrap();
         assert_eq!(db.list().unwrap().len(), 2);
         assert!(!due("0 8 * * 1-5", t + chrono::Duration::days(2)).unwrap());
         assert!(due("time:08:00", t).unwrap());

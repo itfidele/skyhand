@@ -59,7 +59,11 @@ impl Panel {
         builtin::SUPPORTED
             && !self.prefs.local_only
             && self.download.is_none()
-            && !self.scan.brains.iter().any(|p| p.id == "builtin")
+            && !self
+                .scan
+                .brains
+                .iter()
+                .any(|p| p.id == "builtin" && p.model == "Qwen3-VL-2B-Instruct")
     }
 
     pub(super) fn cancel_download(&mut self) {

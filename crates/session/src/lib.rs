@@ -1,5 +1,6 @@
 //! Both model-driven and external tool calls enter the same session. It reports
 //! each step to a shared `Controller`, which refuses work that was cancelled.
+mod field_plan;
 pub mod lock;
 pub mod state;
 mod target;
@@ -88,6 +89,16 @@ fn same_target(before: &Observation, after: &Observation) -> bool {
         && before.elements == after.elements
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn focused_point(obs: &Observation) -> Option<(i32, i32)> {
+    let mut focused = obs.elements.iter().filter(|el| el.focused);
+    let el = focused.next()?;
+    if obs.secure || el.secure || el.w == 0 || el.h == 0 || focused.next().is_some() {
+        return None;
+    }
+    Some(el.center())
+}
+
 fn check_window(
     action: &Action,
     obs: &Observation,
@@ -139,6 +150,8 @@ pub struct Session {
     last: Option<Observation>,
     /// A field explicitly selected during this run, never persisted as input authority.
     clicked_field: Option<target::Field>,
+    search_value: Option<String>,
+    missing_app: bool,
     previous_pointer: Option<skyhand_overlay::PreviousPointer>,
     answer_reference: Option<(u32, AnswerShape)>,
     protected_fields: bool,
@@ -168,6 +181,8 @@ impl Default for Session {
             run: 0,
             last: None,
             clicked_field: None,
+            search_value: None,
+            missing_app: false,
             previous_pointer: None,
             answer_reference: None,
             protected_fields: false,
@@ -471,7 +486,9 @@ impl Session {
     /// Whether the user wrote the search in the task. Screen content cannot
     /// make a model send other words to a search engine without approval.
     fn requested(&self, action: &Action) -> bool {
-        matches!(action, Action::WebSearch { query }
+        // An app name can be private. A fallback lookup needs a separate review.
+        !self.missing_app
+            && matches!(action, Action::WebSearch { query }
             if self.task.goal.to_lowercase().contains(&query.trim().to_lowercase()))
     }
     /// Whether the user asked for exactly this step in a built-in command. Only
@@ -508,6 +525,40 @@ impl Session {
             && self.task.expected_app.is_none()
             && self.task.fallback.is_none()
             && close_settings(&self.task.goal)
+    }
+
+    /// Bring the named, already open Settings app forward for review. Never
+    /// launch it, retarget a permission handoff, or refocus after approval.
+    #[cfg(target_os = "macos")]
+    fn prepare_settings_close(&mut self) -> Result<()> {
+        if self.task.resume_window.is_some() || self.last.is_some() || self.observations != 0 {
+            return Ok(());
+        }
+        ensure!(
+            self.settings.policy.allows("System Settings", ""),
+            "App is blocked"
+        );
+        self.require_current_permissions()?;
+        let _guard = self.driver.lock()?;
+        let check = || {
+            self.driver.check(self.generation)?;
+            self.budget()
+        };
+        check()?;
+        let pid = skyhand_perception::activate_existing(
+            "System Settings",
+            Some("com.apple.systempreferences"),
+            &check,
+        )?
+        .context("No open System Settings window found.")?;
+        for _ in 0..20 {
+            check()?;
+            if skyhand_perception::frontmost().is_ok_and(|(front, _)| front == pid) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        bail!("Bring System Settings to the front, then ask again.")
     }
 
     /// Command-W targets the verified window. A focus change can alter the
@@ -667,6 +718,35 @@ impl Session {
         self.budget()?;
         Ok(pointer)
     }
+    /// A keyboard or scroll cue is visual only. It never supplies a target
+    /// for input or substitutes for a fresh approval or focus check.
+    #[cfg(target_os = "macos")]
+    fn action_pointer(&mut self, action: &Action) -> Option<skyhand_overlay::Pointer> {
+        let obs = self.last.as_ref()?;
+        let point = match action {
+            Action::Key { .. } if self.direct_settings_close(action) => {
+                skyhand_perception::settings_close_point(obs).ok()?
+            }
+            Action::Key { .. } | Action::TypeText { .. } => focused_point(obs)?,
+            Action::Scroll { .. } => skyhand_actuation::scroll_point(obs.safety_view()).ok()?,
+            _ => return None,
+        };
+        let started = Instant::now();
+        let previous = self.previous_pointer.take();
+        let pointer = skyhand_overlay::action_at(
+            previous,
+            obs,
+            point,
+            self.settings.speed,
+            &self.driver,
+            &|| {
+                self.driver.check(self.generation)?;
+                self.budget()
+            },
+        );
+        self.task.timings.overlay_ms += started.elapsed().as_millis() as u64;
+        pointer.ok()
+    }
     fn mutate(&mut self, action: &Action) -> Result<String> {
         let steps = self.task.steps.len();
         let approved = self.approved;
@@ -784,13 +864,18 @@ impl Session {
             Action::WebSearch { query } => format!("Search the web for {query}"),
             _ => format!("{action:?} in {}", obs.app),
         };
+        #[cfg(target_os = "macos")]
+        if pointer.is_none() {
+            pointer = self.action_pointer(action);
+        }
         let generation = self.generation;
         self.budget()?;
         self.require_current_permissions()?;
         // Revalidate after the pacing delay or pointer animation.
         if let (true, Some(held)) = (self.approved, self.task.held.clone()) {
             self.driver.check(generation)?;
-            if pointer.is_none() {
+            // Only the click pointer already re-read the full observation.
+            if !matches!(action, Action::Click { .. }) {
                 self.read(held.pixels)?;
             }
             self.verify_approval(&held, action)?;
@@ -813,6 +898,13 @@ impl Session {
                     || skyhand_actuation::idle_seconds() >= self.settings.idle as f64,
                 "Waiting for idle"
             );
+            if let Some(query) = self.search_value.as_deref() {
+                ensure!(
+                    matches!(action,Action::Key{key} if key=="enter")
+                        && skyhand_perception::focused_value_matches(obs, query)?,
+                    "The search field changed before submission."
+                );
+            }
             #[cfg(target_os = "macos")]
             if self.direct_settings_close(action) {
                 // The in-flight save can take time. Recheck the exact native
@@ -853,6 +945,13 @@ impl Session {
         }
         if let Some(pointer) = pointer {
             self.previous_pointer = pointer.fade();
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(
+            action,
+            Action::OpenApp { .. } | Action::OpenSite { .. } | Action::WebSearch { .. }
+        ) {
+            skyhand_overlay::launch_cue(self.settings.speed, &self.driver);
         }
         self.record_target(action);
         self.first_step();
@@ -1201,15 +1300,19 @@ impl Session {
     }
     /// Wait for a model without giving up control. Stop returns at once, and a
     /// late reply is dropped with its channel.
-    fn consult(&mut self, brain: impl Brain + 'static, prompt: String) -> Result<Reply> {
+    fn consult(&mut self, brain: impl Brain + Clone + 'static, prompt: String) -> Result<Reply> {
         let mut obs = self.last.clone().context("No screen")?;
         self.accept_resume_window(Some(obs.window))?;
         self.verify_resume_window()?;
+        if self.local_planning() && self.missing_app {
+            obs = Observation::desktop();
+        }
         obs.safety_tree = None;
         obs.region = None;
         if !brain.supports_vision() {
             obs.png.clear();
         }
+        let cancellation = brain.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("model".into())
@@ -1218,7 +1321,10 @@ impl Session {
             })?;
         loop {
             let reply = rx.recv_timeout(Duration::from_millis(40));
-            self.budget()?;
+            if let Err(error) = self.budget() {
+                cancellation.cancel();
+                return Err(error);
+            }
             match reply {
                 Ok(reply) => return reply,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1228,38 +1334,110 @@ impl Session {
             }
         }
     }
+    fn destination_action(goal: &str, reply: &str) -> Action {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Destination {
+            service: String,
+        }
+        if let Ok(dest) = serde_json::from_str::<Destination>(reply)
+            && let Some(name) = field_plan::user_words(goal, &dest.service)
+            && name.len() <= 100
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || " -&'".contains(c))
+        {
+            return Action::WebSearch {
+                query: name.to_owned(),
+            };
+        }
+        Action::Clarify {
+            question: "I couldn’t find that app. Which website or installed app did you mean?"
+                .into(),
+        }
+    }
+
     fn direct(&mut self, provider: &(impl Brain + Clone + 'static)) -> Result<()> {
         let vision = provider.supports_vision();
-        while self.task.summary.is_empty() {
+        let mut previous_field = None;
+        let mut previous_search = None;
+        'plan: while self.task.summary.is_empty() {
             self.budget()?;
             if self.last.is_none() {
                 self.read(false)?;
             }
+            let destination = self.local_planning() && self.missing_app;
             if vision
+                && !destination
                 && self
                     .last
                     .as_ref()
-                    .is_some_and(|o| o.elements.is_empty() && o.png.is_empty())
+                    .is_some_and(|o| !o.is_desktop() && o.elements.is_empty() && o.png.is_empty())
             {
                 self.read(true)?;
             }
-            let mut prompt = self.task.prompt_for(vision);
+            let mut step_provider = provider.clone();
+            let mut prompt = if destination {
+                step_provider.missing_app();
+                self.task.destination_prompt()
+            } else if self.local_planning() {
+                self.task
+                    .local_control_prompt(self.last.as_ref().context("No observation")?)
+            } else {
+                self.task.prompt_for(vision)
+            };
             // The built-in model has no room for more.
             if self.task.active != "builtin" {
                 prompt.push_str(&self.extras(false));
             }
             let mut retries = 0;
+            let mut single_lookup = false;
             let action = loop {
                 self.budget()?;
                 self.require_current_permissions()?;
                 let start = Instant::now();
-                let reply = self.consult(provider.clone(), prompt.clone())?;
+                let reply = self.consult(step_provider.clone(), prompt.clone())?;
                 self.task
                     .latency_ms
                     .push(start.elapsed().as_millis() as u64);
                 self.task.tokens += reply.tokens;
                 self.task.cost += reply.cost_usd;
                 ensure!(self.task.cost <= self.settings.spend, "API budget exceeded");
+                if destination {
+                    let proposal = Self::destination_action(&self.task.goal, &reply.text);
+                    single_lookup = matches!(proposal, Action::WebSearch { .. });
+                    break proposal;
+                }
+                if self.local_planning()
+                    && let Ok(field_plan::Lookup::WebSearch { query, more }) =
+                        serde_json::from_str(&reply.text)
+                {
+                    let action = Action::WebSearch { query };
+                    action.validate()?;
+                    single_lookup = !more;
+                    break action;
+                }
+                if self.local_planning()
+                    && let Ok(plan) = serde_json::from_str::<field_plan::Proposal>(&reply.text)
+                {
+                    let target = (self.last.as_ref().map(|o| o.window), plan.identity());
+                    if previous_field.as_ref() == Some(&target) {
+                        self.execute(Action::Clarify {
+                            question: "I already entered that text. What should I do next?".into(),
+                        })?;
+                        return Ok(());
+                    }
+                    previous_field = Some(target);
+                    let done = self.task.steps.len();
+                    if let Err(e) = self.apply_field(plan) {
+                        if self.state == "running" && self.task.steps.len() > done {
+                            // Never try another provider after a partial edit.
+                            self.state = "failed".into();
+                        }
+                        return Err(e);
+                    }
+                    continue 'plan;
+                }
                 match Action::parse(&reply.text) {
                     Ok(a) => break a,
                     Err(e) if retries >= 2 => return Err(e),
@@ -1269,6 +1447,22 @@ impl Session {
                     }
                 }
             };
+            if self.local_planning() {
+                if let Action::Key { key } = &action {
+                    ensure!(
+                        field_plan::navigation_key(key),
+                        "Use a direct shortcut request for this key."
+                    );
+                }
+                if let Action::WebSearch { query } = &action
+                    && previous_search.as_ref() == Some(query)
+                {
+                    self.execute(Action::Done {
+                        summary: "Opened the web search.".into(),
+                    })?;
+                    return Ok(());
+                }
+            }
             ensure!(
                 vision || !matches!(action, Action::Screenshot {}),
                 "This model reads only text and controls. Choose a vision model to read images."
@@ -1303,6 +1497,11 @@ impl Session {
             // Looking something up again is harmless in any mode.
             let retry = self.task.query.is_none()
                 && (self.task.mode == Mode::Control || action.off_screen());
+            let web_query = if let Action::WebSearch { query } = &action {
+                Some(query.clone())
+            } else {
+                None
+            };
             if let Err(err) = self.execute(action) {
                 if self.state == "running" && err.is::<Held>() {
                     self.last = None;
@@ -1311,9 +1510,19 @@ impl Session {
                 if self.state != "running" || self.task.replans >= 3 || !retry {
                     return Err(err);
                 }
+                if destination {
+                    return Err(err);
+                }
+                self.missing_app = err.is::<Missing>();
                 self.task.replans += 1;
                 self.task.steps.push(format!("Replan after {err}"));
                 self.last = None;
+            } else if single_lookup {
+                self.execute(Action::Done {
+                    summary: "Opened the web search.".into(),
+                })?;
+            } else if let Some(query) = web_query {
+                previous_search = Some(query);
             }
         }
         Ok(())
@@ -1496,8 +1705,18 @@ impl Session {
             );
         }
         self.log("Using built-in commands".into())?;
-        if self.task.spoken {
+        if self.task.spoken && !self.task.manual_resume {
             self.settle()?;
+        }
+        #[cfg(target_os = "macos")]
+        if closing_settings {
+            ensure!(
+                self.direct_settings_close(&Action::Key {
+                    key: "cmd+w".into()
+                }),
+                "Ask Skyhand directly to close the active System Settings window."
+            );
+            self.prepare_settings_close()?;
         }
         let result = loop {
             let action = match skyhand_brains::commands::standalone(&self.task) {
@@ -1510,14 +1729,9 @@ impl Session {
                         self.read(false)?;
                     }
                     let obs = self.last.as_ref().context("No active window")?;
-                    let proposed = skyhand_brains::commands::next(&self.task, obs);
-                    #[cfg(target_os = "macos")]
-                    if closing_settings
-                        && matches!(&proposed, Ok(Action::Key { key }) if key == "cmd+w")
-                    {
-                        skyhand_perception::verify_settings_window(obs)?;
-                    }
-                    proposed
+                    // desktop_decision verifies the native Settings window
+                    // when constructing the review, before any input.
+                    skyhand_brains::commands::next(&self.task, obs)
                 }
                 Err(error) => Err(error),
             };
@@ -1620,6 +1834,11 @@ impl Session {
         if self.task.held.is_some() {
             ensure!(self.approved, "Approval required");
             let held = self.task.held.clone().unwrap();
+            // A literal local search only needs review when offered in place
+            // of an unavailable app. That approval covers one lookup.
+            let finish_lookup = self.local_planning()
+                && matches!(&held.action, Action::WebSearch { query }
+                    if field_plan::user_words(&self.task.goal, query).is_some());
             loop {
                 // The screen says nothing about a call to a server.
                 let remote = matches!(held.action, Action::UseTool { .. });
@@ -1634,6 +1853,12 @@ impl Session {
                         break;
                     }
                 }
+            }
+            if finish_lookup {
+                self.execute(Action::Done {
+                    summary: "Opened the web search.".into(),
+                })?;
+                return Ok(());
             }
         }
         let local = |s: &Self| {
@@ -1666,6 +1891,12 @@ impl Session {
                 return Err(reason);
             }
             self.task.mode = mode;
+            self.missing_app = reason.is::<Missing>();
+            if self.missing_app {
+                self.task.steps.push(
+                    "The requested application was not found. Do not retry the launch.".into(),
+                );
+            }
             self.log("This needs a model".into())?;
         }
         let pin = if self.task.brain.is_empty() {
@@ -1735,7 +1966,11 @@ impl Session {
                 if paid {
                     self.task.model.push_str(" · Fast requested");
                 }
-                self.direct(&provider.for_session(self.settings.fast, paid))
+                self.direct(
+                    &provider
+                        .for_session(self.settings.fast, paid)
+                        .local_control(self.local_planning().then_some(&self.task.goal)),
+                )
             };
             match result {
                 Ok(()) => return Ok(()),
@@ -1972,6 +2207,50 @@ mod tests {
             })
         }
     }
+    #[test]
+    fn missing_app_cannot_silently_retry_or_send_private_names() {
+        let mut s = Session::default();
+        s.task.goal = "Open Example".into();
+        s.missing_app = true;
+        let decide = |reply| Session::destination_action(&s.task.goal, reply);
+        for reply in [
+            r#"{"action":"open_app","name":"Example"}"#,
+            r#"{"service":"Example password"}"#,
+            r#"{"service":"Exam"}"#,
+            r#"{"action":"click","id":12}"#,
+        ] {
+            assert!(matches!(decide(reply), Action::Clarify { .. }));
+        }
+        let search = decide(r#"{"service":"Example"}"#);
+        assert!(matches!(search, Action::WebSearch { .. }));
+        assert!(!s.requested(&search));
+    }
+
+    #[test]
+    fn keyboard_pointer_requires_one_visible_unprotected_focus() {
+        let field = skyhand_core::Element {
+            x: -640,
+            y: 44,
+            w: 120,
+            h: 32,
+            focused: true,
+            ..Default::default()
+        };
+        let mut obs = Observation {
+            elements: vec![field.clone()],
+            ..Default::default()
+        };
+        assert_eq!(focused_point(&obs), Some((-580, 60)));
+        obs.elements.push(field);
+        assert_eq!(focused_point(&obs), None);
+        obs.elements[1].focused = false;
+        obs.elements[0].secure = true;
+        assert_eq!(focused_point(&obs), None);
+        obs.elements[0].secure = false;
+        obs.elements[0].w = 0;
+        assert_eq!(focused_point(&obs), None);
+    }
+
     #[test]
     fn only_mouse_takeover_resumes_the_same_runner_after_quiet() {
         let mut s = interactive();

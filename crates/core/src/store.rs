@@ -135,6 +135,7 @@ impl Store {
         conn.execute_batch("PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,data TEXT NOT NULL,state TEXT NOT NULL,updated INTEGER NOT NULL DEFAULT(unixepoch()));
+ CREATE TABLE IF NOT EXISTS schedules(id INTEGER PRIMARY KEY AUTOINCREMENT,goal TEXT,expr TEXT,seen TEXT);
  CREATE TABLE IF NOT EXISTS audit(task INTEGER,stamp INTEGER DEFAULT(unixepoch()),message TEXT NOT NULL);
  CREATE TRIGGER IF NOT EXISTS task_revision AFTER UPDATE OF data,state ON tasks
  BEGIN
@@ -161,6 +162,19 @@ impl Store {
             .transpose()?
             .unwrap_or_default())
     }
+    /// The desktop app starts with automatic model selection. Concurrent
+    /// launches must use the stored choice, including an explicit commands pin.
+    pub fn app_settings(&self) -> Result<Settings> {
+        let initial = Settings {
+            pinned: String::new(),
+            ..Default::default()
+        };
+        self.conn.execute(
+            "INSERT INTO settings(id,data) VALUES(1,?) ON CONFLICT(id) DO NOTHING",
+            [serde_json::to_string(&initial)?],
+        )?;
+        self.settings()
+    }
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO settings VALUES(1,?)",
@@ -168,12 +182,9 @@ impl Store {
         )?;
         Ok(())
     }
-    /// Commit the explicit control choice before an OS permission prompt can
-    /// restart the app. Only an existing profile can accept this choice.
-    pub fn save_control_choice(enabled: bool) -> Result<()> {
-        Self::save_control_choice_in(&home_path()?, enabled)
-    }
-    fn save_control_choice_in(root: &Path, enabled: bool) -> Result<()> {
+    /// Keep synchronous button and quit handlers bounded. These writes may
+    /// only use a profile that was already initialized by the app.
+    fn existing_profile(root: &Path) -> Result<Connection> {
         #[cfg(unix)]
         verify_private_home(root)?;
         let conn = Connection::open_with_flags(
@@ -181,6 +192,15 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(150))?;
+        Ok(conn)
+    }
+    /// Commit the explicit control choice before an OS permission prompt can
+    /// restart the app. Only an existing profile can accept this choice.
+    pub fn save_control_choice(enabled: bool) -> Result<()> {
+        Self::save_control_choice_in(&home_path()?, enabled)
+    }
+    fn save_control_choice_in(root: &Path, enabled: bool) -> Result<()> {
+        let conn = Self::existing_profile(root)?;
         ensure!(
             conn.execute(
                 "UPDATE settings SET data=json_set(data,'$.remember_control',json(?))
@@ -190,6 +210,31 @@ impl Store {
             "Skyhand preferences are missing or invalid"
         );
         Ok(())
+    }
+    /// A clean quit while listening marks the next launch only. This lives
+    /// outside Settings so a queued preferences write cannot replay it.
+    pub fn remember_voice_for_reopen() -> Result<()> {
+        Self::remember_voice_for_reopen_in(&home_path()?)
+    }
+    fn remember_voice_for_reopen_in(root: &Path) -> Result<()> {
+        let conn = Self::existing_profile(root)?;
+        ensure!(
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(id,data)
+                 SELECT 3,'resume voice' FROM settings WHERE id=1 AND json_type(data)='object'",
+                [],
+            )? == 1,
+            "Skyhand preferences are missing or invalid"
+        );
+        Ok(())
+    }
+    /// Exactly one launcher can claim the marker. The caller still checks
+    /// current microphone permission and emergency stop before listening.
+    pub fn take_voice_for_reopen(&self) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM settings WHERE id=3 AND data='resume voice'",
+            [],
+        )? == 1)
     }
     /// A queued preference snapshot may predate a grant or revocation.
     /// Exclude that field from the update in the same SQLite statement.
@@ -254,6 +299,9 @@ impl Store {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        Self::decode(id, data, state, updated)
+    }
+    fn decode(id: i64, data: String, state: String, updated: i64) -> Result<Record> {
         let mut task: Task = serde_json::from_str(&data)?;
         // A stop or expiry can change just the row state, leaving the original
         // JSON intact. Never offer a previous reply as a new presentation.
@@ -268,10 +316,23 @@ impl Store {
         })
     }
     pub fn list(&self) -> Result<Vec<Record>> {
-        let mut stmt=self.conn.prepare("SELECT id FROM tasks ORDER BY state IN ('question','approval','running','paused','queued','approved','restart') DESC,id DESC LIMIT 100")?;
-        stmt.query_map([], |r| r.get(0))?
-            .map(|id| self.get(id?))
-            .collect()
+        // Every status poll reads this bounded view. Fetch each revision and
+        // its payload together instead of performing up to 100 extra queries.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id,data,state,updated FROM tasks
+             ORDER BY state IN ('question','approval','running','paused','queued','approved','restart') DESC,id DESC LIMIT 100",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            records.push(Self::decode(
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+            )?);
+        }
+        Ok(records)
     }
     pub fn log(&self, id: i64, message: &str) -> Result<()> {
         self.conn.execute(
@@ -284,6 +345,71 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn polling_lists_current_revisions_with_pending_requests_first() -> Result<()> {
+        let db = Store::init(Connection::open_in_memory()?)?;
+        for goal in ["pending", "old", "new"] {
+            db.enqueue(&Task {
+                goal: goal.into(),
+                ..Default::default()
+            })?;
+        }
+        db.conn
+            .execute("UPDATE tasks SET state='done' WHERE id>1", [])?;
+        let jobs = db.list()?;
+        assert_eq!(
+            jobs.iter()
+                .map(|r| r.task.goal.as_str())
+                .collect::<Vec<_>>(),
+            ["pending", "new", "old"]
+        );
+        for job in jobs {
+            let current = db.get(job.id)?;
+            assert_eq!(job.state, current.state);
+            assert_eq!(job.updated, current.updated);
+            assert_eq!(job.task.goal, current.task.goal);
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn simultaneous_app_launches_initialize_preferences_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tasks.sqlite3");
+        let first = Store::init(Connection::open(&path)?)?;
+        let second = Store::init(Connection::open(&path)?)?;
+        let barrier = std::sync::Barrier::new(2);
+        let launch = |db: Store| -> Result<u64> {
+            let before = db.conn.total_changes();
+            barrier.wait();
+            let prefs = db.app_settings()?;
+            assert!(prefs.pinned.is_empty() && !prefs.remember_control);
+            Ok(db.conn.total_changes() - before)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| launch(first));
+            (launch(second), other.join().unwrap())
+        });
+        assert_eq!(a? + b?, 1);
+        let reopened = Store::init(Connection::open(path)?)?;
+        assert!(reopened.settings()?.pinned.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn app_start_preserves_existing_control_consent_and_explicit_pin() -> Result<()> {
+        let db = Store::init(Connection::open_in_memory()?)?;
+        let original = r#"{"remember_control":true,"pinned":"commands","future":{"option":4}}"#;
+        db.conn
+            .execute("INSERT INTO settings(id,data) VALUES(1,?)", [original])?;
+        let prefs = db.app_settings()?;
+        assert!(prefs.remember_control);
+        assert_eq!(prefs.pinned, COMMANDS);
+        let saved: String =
+            db.conn
+                .query_row("SELECT data FROM settings WHERE id=1", [], |row| row.get(0))?;
+        assert_eq!(saved, original);
+        Ok(())
+    }
     #[test]
     fn control_is_opt_in_for_new_and_existing_profiles() -> Result<()> {
         let db = Store::init(Connection::open_in_memory()?)?;
@@ -322,7 +448,7 @@ mod tests {
             assert_ne!(queued.remember_control, enabled);
             Store::save_control_choice_in(&root, enabled)?;
             let db = open()?;
-            let saved = db.settings()?;
+            let saved = db.app_settings()?;
             assert_eq!(saved.remember_control, enabled);
             assert!(saved.voice && saved.consent == ["local"]);
             queued.speed += 0.25;
@@ -350,14 +476,50 @@ mod tests {
         let path = root.join("tasks.sqlite3");
         prepare_home(&root)?;
         assert!(Store::save_control_choice_in(&root, true).is_err());
+        assert!(Store::remember_voice_for_reopen_in(&root).is_err());
         assert!(!path.exists());
         let db = Store::init(Connection::open(&path)?)?;
         assert!(Store::save_control_choice_in(&root, true).is_err());
+        assert!(Store::remember_voice_for_reopen_in(&root).is_err());
+        assert!(!db.take_voice_for_reopen()?);
         assert!(db.save_preferences(&Settings::default()).is_err());
         let count: i64 = db
             .conn
             .query_row("SELECT count(*) FROM settings", [], |row| row.get(0))?;
         assert_eq!(count, 0);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn voice_reopen_is_claimed_once_and_never_changes_permissions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("profile");
+        prepare_home(&root)?;
+        let open = || Store::init(Connection::open(root.join("tasks.sqlite3"))?);
+        let db = open()?;
+        let queued = db.app_settings()?;
+        assert!(!db.take_voice_for_reopen()?);
+        Store::remember_voice_for_reopen_in(&root)?;
+        db.save_preferences(&queued)?;
+        drop(db);
+
+        let first = open()?;
+        let second = open()?;
+        let barrier = std::sync::Barrier::new(2);
+        let take = |db: Store| {
+            barrier.wait();
+            db.take_voice_for_reopen()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| take(first));
+            (take(second), other.join().unwrap())
+        });
+        assert_ne!(a?, b?);
+        let db = open()?;
+        db.save_preferences(&queued)?;
+        assert!(!db.take_voice_for_reopen()?);
+        let saved = db.settings()?;
+        assert!(!saved.remember_control && !saved.voice && saved.consent.is_empty());
         Ok(())
     }
     #[cfg(unix)]

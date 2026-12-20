@@ -1,4 +1,5 @@
 //! Text first. Pixel observations contain only explicitly selected windows.
+mod pointer;
 mod region;
 pub use region::observe_region;
 #[cfg(target_os = "linux")]
@@ -14,7 +15,7 @@ pub use macos::{
     Desktop, PermissionTarget, accessibility_permission, activate_existing, ax_attr, ax_bounds,
     ax_input_key, ax_label, ax_secure, ax_text, ax_text_role, ax_window, ax_window_key, background,
     front_frame, front_window, frontmost, observe, permission_target, permissions, prepare,
-    verify_settings_window,
+    settings_close_point, verify_settings_window,
 };
 #[cfg(windows)]
 pub use win::{
@@ -44,8 +45,8 @@ pub fn permissions() -> (bool, bool) {
     (false, false)
 }
 
-use anyhow::{Result, ensure};
-use skyhand_core::Observation;
+use anyhow::{Context, Result, ensure};
+use skyhand_core::{Element, Observation};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// A window can change its title or contents during a session. Include the
@@ -54,6 +55,44 @@ fn window_key(pid: u32, native: impl Hash) -> u64 {
     let mut hash = DefaultHasher::new();
     (pid, native).hash(&mut hash);
     hash.finish().max(1)
+}
+
+/// Check the complete value of the exact input that received a single line.
+/// This never grants permission to submit or sends the value to a provider.
+/// A mismatch returns false. Missing evidence or a changed target is an error.
+pub fn focused_value_matches(obs: &Observation, text: &str) -> Result<bool> {
+    let field = value_target(obs, text)?;
+    std::cfg_select! {
+        target_os = "macos" => macos::focused_value_matches(obs, field, text),
+        target_os = "linux" => linux::focused_value_matches(obs, field, text),
+        windows => win::focused_value_matches(obs, field, text),
+        _ => {
+            let _ = field;
+            anyhow::bail!("Cannot verify the focused field on this desktop")
+        }
+    }
+}
+
+fn value_target<'a>(obs: &'a Observation, text: &str) -> Result<&'a Element> {
+    let field = obs.focused_element().context("No verified input")?;
+    ensure!(
+        obs.window != 0
+            && obs.frame.is_some()
+            && obs.region.is_none()
+            && obs.safety_tree.is_none()
+            && field.id != 0
+            && field.w > 0
+            && field.h > 0
+            && matches!(
+                field.role.as_str(),
+                "AXTextField" | "AXSearchField" | "AXTextArea" | "AXComboBox"
+            )
+            && !text.trim().is_empty()
+            && text.len() <= 4096
+            && !text.chars().any(char::is_control),
+        "Cannot verify this field"
+    );
+    Ok(field)
 }
 
 /// Run before asking the OS for pixels. A truncated tree might have hidden
@@ -75,7 +114,16 @@ fn allow_capture(obs: &Observation) -> Result<()> {
 /// it. Recheck the policy and the entire accessibility tree before releasing
 /// the frame. This second pass never requests pixels.
 fn recheck_capture(before: &Observation, policy: &skyhand_core::Policy) -> Result<()> {
-    verify_capture(before, front_window()?, || observe(false, policy))
+    verify_capture(before, front_window()?, || {
+        #[cfg(target_os = "macos")]
+        {
+            macos::recheck(policy)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            observe(false, policy)
+        }
+    })
 }
 
 fn verify_capture(
@@ -273,6 +321,54 @@ pub fn mark_png(
 mod tests {
     use super::*;
     use skyhand_core::Element;
+
+    #[test]
+    fn value_checks_require_one_safe_unframed_input_before_native_access() {
+        let field = Element {
+            id: 1,
+            focused: true,
+            role: "AXSearchField".into(),
+            label: "Search".into(),
+            w: 30,
+            h: 12,
+            ..Default::default()
+        };
+        let mut obs = Observation {
+            window: 12,
+            app: "Browser".into(),
+            width: 400,
+            height: 300,
+            frame: Some(skyhand_core::WindowFrame {
+                x: 0,
+                y: 0,
+                w: 400,
+                h: 300,
+                display: 1,
+            }),
+            elements: vec![field.clone()],
+            ..Default::default()
+        };
+        let query = "Google News";
+        assert_eq!(value_target(&obs, query).unwrap(), &field);
+        for bad in ["", "   ", "line\nbreak"] {
+            assert!(value_target(&obs, bad).is_err());
+        }
+        obs.region = Some(skyhand_core::Region::window(&obs).unwrap());
+        assert!(value_target(&obs, query).is_err());
+        obs.region = None;
+        obs.elements.push(field.clone());
+        assert!(value_target(&obs, query).is_err());
+        obs.elements.pop();
+        obs.elements[0].secure = true;
+        assert!(value_target(&obs, query).is_err());
+        obs.elements[0].secure = false;
+        obs.elements[0].role = "AXButton".into();
+        assert!(value_target(&obs, query).is_err());
+        obs.elements[0] = field;
+        obs.window = 0;
+        assert!(value_target(&obs, query).is_err());
+    }
+
     #[test]
     fn window_identity_binds_observations_to_one_owner_and_window() {
         let mut obs = Observation {

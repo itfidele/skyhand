@@ -97,13 +97,7 @@ impl Panel {
                 !r.task.unattended
                     && matches!(
                         r.state.as_str(),
-                        "running"
-                            | "question"
-                            | "paused"
-                            | "approval"
-                            | "approved"
-                            | "queued"
-                            | "restart"
+                        "running" | "approved" | "queued" | "restart"
                     )
             })
             || self.experience.enabled
@@ -499,7 +493,7 @@ impl Panel {
         let pace = [0, 250, 750];
         let active = self.experience.active.is_some();
         let hint = if self.experience.shortcut_ready {
-            "Press again to fold the typing bar. Double Escape ends the session. Keys also reach the active app."
+            "Press again to fold the typing bar. Press Escape twice to stop and hide Skyhand. Keys also reach the active app."
         } else {
             "Global shortcuts unavailable. Check Input Monitoring."
         };
@@ -513,7 +507,8 @@ impl Panel {
         } else if !self.experience.last_live.is_empty() {
             self.experience.last_live.clone()
         } else {
-            "Pin Gemini in Connections. A separate live session uses your API budget. Paid usage may apply.".to_string()
+            "Pin Gemini in Connections. Live guidance uses your API budget. Paid usage may apply."
+                .to_string()
         };
         let keys = t.segments("toggle", cx, shortcut, |s: &mut Panel, i, _, cx| {
             s.prefs.shortcut = i as u8;
@@ -591,7 +586,7 @@ impl Panel {
                 cx.notify();
             }));
         let interactive = [
-            t.setting("Global session shortcut", hint),
+            t.setting("Command bar shortcut", hint),
             line().child(keys),
             t.setting("Execution profile", "Fast reuses model connections and checks for screen changes more often.").child(profile),
             t.setting("OpenAI Fast mode", "Request faster responses at up to 2× the standard rate for interactive GPT-5.4 mini tasks with OpenAI pinned.").child(paid),
@@ -604,11 +599,11 @@ impl Panel {
             #[cfg(target_os = "macos")]
             t.setting("Include other windows", "Share verified windows on the main display that are open at launch. Requires macOS 14.2 or later.").child(desktop),
             t.setting("Share voice audio", "Send microphone audio while voice control is on, including background sound. Dictation stays local.").child(audio),
-            t.setting("Live session", note).child(start),
+            t.setting("Live guidance", note).child(start),
             line().child(t.small("Google may use free-tier inputs to improve its products. Live gives advice. Local voice commands can still act in Control. Say or type “Ask Live …” for guidance. Stop ends sharing.")),
         ];
         col()
-            .child(t.group("Interactive sessions", interactive))
+            .child(t.group("Computer control", interactive))
             .child(t.group("Gemini Live · read-only guidance", sharing))
             .child(self.live_answer(t))
     }
@@ -805,6 +800,16 @@ mod tests {
         panel.update(cx, |p, cx| {
             p.shortcut(shortcuts::Event::Exit, cx);
             assert!(p.sent.borrow().is_empty());
+            for state in ["approval", "paused", "question"] {
+                p.jobs = vec![Record {
+                    id: 3,
+                    state: state.into(),
+                    updated: 42,
+                    task: Job::default(),
+                }];
+                p.shortcut(shortcuts::Event::Exit, cx);
+                assert!(p.sent.borrow().is_empty());
+            }
             let generation = pending(p);
             let mic = Arc::new(AtomicBool::new(false));
             p.mic = Some(mic.clone());

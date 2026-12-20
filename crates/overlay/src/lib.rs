@@ -47,12 +47,26 @@ struct Mark {
     click: bool,
     #[serde(default)]
     verify: bool,
+    /// An action cue can be translated to the display containing the window.
+    /// Existing control targets stay in their verified display coordinates.
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame: Option<WindowFrame>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchCue {
+    launch_speed: f32,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Request {
     Pointer(Mark),
+    #[cfg(target_os = "macos")]
+    Launch(LaunchCue),
     Tutorial(Drawing, tutorial::Controls),
     Answer(Answer),
 }
@@ -160,10 +174,12 @@ impl Mark {
             speed,
             click: caption.is_none(),
             verify: true,
+            #[cfg(target_os = "macos")]
+            frame: None,
         }
     }
     fn dwell(&self) -> f64 {
-        if self.click { 0.35 } else { 2.40 }
+        if self.click { 0.80 } else { 2.40 }
     }
     fn verify_position(&self) -> Result<()> {
         if self.verify {
@@ -293,18 +309,125 @@ pub fn target_from(
     if let Some(caption) = caption {
         skyhand_core::response::check(caption)?;
     }
+    tracked_pointer(
+        previous,
+        obs,
+        Mark::new(x, y, caption, speed),
+        driver,
+        check,
+    )
+}
+
+/// A visual cue for an already verified native action. No synthetic control
+/// is added to the tree and the point is never used for input.
+#[cfg(target_os = "macos")]
+pub fn action_at(
+    previous: Option<PreviousPointer>,
+    obs: &Observation,
+    point: (i32, i32),
+    speed: f32,
+    driver: &Arbiter,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Pointer> {
+    let frame = obs.frame.context("Missing action window")?;
+    let tree = obs.safety_view();
+    let (x, y) = point;
+    // On macOS, a zero display ID means the frame isn't fully on the
+    // primary screen. Only AppKit in the helper can verify a second screen.
+    let fits_primary = frame.x >= 0
+        && frame.y >= 0
+        && (frame.x as u32)
+            .checked_add(frame.w)
+            .is_some_and(|end| end <= obs.width)
+        && (frame.y as u32)
+            .checked_add(frame.h)
+            .is_some_and(|end| end <= obs.height);
+    ensure!(
+        obs.window != 0
+            && !obs.is_desktop()
+            && !obs.secure
+            && !tree.secure
+            && !tree.elements.iter().any(|el| el.secure)
+            && tree.app == obs.app
+            && skyhand_core::Policy::default().allows(&tree.app, &tree.title)
+            && obs.region.is_some() == obs.safety_tree.is_some()
+            && (tree.window, tree.frame, tree.width, tree.height)
+                == (obs.window, obs.frame, obs.width, obs.height)
+            && obs.width > 0
+            && obs.height > 0
+            && (frame.display != 0) == fits_primary
+            && (frame.x..frame.x.saturating_add_unsigned(frame.w)).contains(&x)
+            && (frame.y..frame.y.saturating_add_unsigned(frame.h)).contains(&y),
+        "Cannot verify the action location"
+    );
+    if let Some(region) = obs.region {
+        region.verify(tree)?;
+        ensure!(
+            tree.fingerprint == obs.fingerprint
+                && (region.x..region.x + region.width).contains(&(x as u32))
+                && (region.y..region.y + region.height).contains(&(y as u32)),
+            "Action outside the selected frame"
+        );
+    }
+    let mut mark = Mark::new(x, y, None, speed);
+    mark.frame = Some(frame);
+    tracked_pointer(previous, obs, mark, driver, check)
+}
+
+/// Show activity after a launch handoff. This carries no app name, target
+/// coordinates or window data and never needs Accessibility permission.
+#[cfg(target_os = "macos")]
+pub fn launch_cue(speed: f32, driver: &Arbiter) {
+    let generation = driver.generation();
+    let driver = driver.clone();
+    let _ = std::thread::Builder::new()
+        .name("Skyhand launch cue".into())
+        .spawn(move || {
+            let check = || {
+                ensure!(
+                    !driver.stopped() && !driver.held() && driver.generation() == generation,
+                    "Launch cue interrupted"
+                );
+                Ok(())
+            };
+            let Ok((mut child, _)) = present(
+                &LaunchCue {
+                    launch_speed: speed,
+                },
+                None,
+                &check,
+            ) else {
+                return;
+            };
+            let start = Instant::now();
+            while check().is_ok() && start.elapsed() < Duration::from_secs(2) {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+}
+
+fn tracked_pointer(
+    previous: Option<PreviousPointer>,
+    obs: &Observation,
+    mut mark: Mark,
+    driver: &Arbiter,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Pointer> {
     let position = (obs.window, obs.frame);
     let generation = driver.generation();
-    let mut mark = Mark::new(x, y, caption, speed);
     mark.previous = previous.and_then(|p| p.origin(obs, generation));
     let guard = || {
-        check()?;
         ensure!(!driver.held(), Held);
         ensure!(
             !driver.stopped() && generation == driver.generation(),
             "Pointer interrupted"
         );
-        Ok(())
+        check()
     };
     // Revalidation of a screenshot needs the actual window pixels while
     // our pointer is visible. Tree-only actions don't need XComposite.
@@ -320,7 +443,7 @@ pub fn target_from(
         position,
         driver: driver.clone(),
         generation,
-        tip: obs.region.is_none().then_some((x, y)),
+        tip: obs.region.is_none().then_some((mark.x, mark.y)),
     })
 }
 
@@ -447,6 +570,11 @@ pub fn serve() -> Result<()> {
                 target_os = "linux" => linux::present(mark),
                 _ => anyhow::bail!("native overlay unavailable"),
             };
+        }
+        #[cfg(target_os = "macos")]
+        Request::Launch(cue) => {
+            ensure!(cue.launch_speed.is_finite(), "invalid cursor speed");
+            return mac::launch(cue.launch_speed);
         }
         Request::Tutorial(drawing, controls) => {
             drawing.validate()?;
@@ -597,6 +725,7 @@ mod tests {
             assert_eq!(click.caption, "Skyhand");
             assert_eq!(guide.caption, "Look here");
             assert!(click.verify && guide.verify && click.click && !guide.click);
+            assert_eq!(click.dwell(), 0.80);
             let motion = click.motion(1920, 1080, 1.);
             assert!(
                 motion.duration < guide.motion(1920, 1080, 1.).duration
@@ -607,6 +736,73 @@ mod tests {
             assert_ne!((f64::from(x), f64::from(y)), (sx, sy));
             assert_eq!(ARROW[0], (0, 0));
         }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn action_cues_validate_points_and_holds_before_spawning() {
+        let mut obs = Observation {
+            window: 9,
+            frame: Some(WindowFrame {
+                x: 40,
+                y: 24,
+                w: 600,
+                h: 400,
+                display: 1,
+            }),
+            width: 800,
+            height: 600,
+            app: "Editor".into(),
+            ..Default::default()
+        };
+        let driver = Arbiter::default();
+        let rejected = |obs: &Observation, point| {
+            assert!(
+                action_at(None, obs, point, 1., &driver, &|| panic!("past validation")).is_err()
+            );
+        };
+        for point in [(39, 24), (40, 23), (640, 27), (45, 424)] {
+            rejected(&obs, point);
+        }
+        obs.secure = true;
+        rejected(&obs, (40, 24));
+        obs.secure = false;
+        obs.frame.as_mut().unwrap().w = u32::MAX;
+        rejected(&obs, (40, 24));
+        obs.frame.as_mut().unwrap().w = 600;
+        obs.region = Some(
+            skyhand_core::Region::window(&obs)
+                .unwrap()
+                .select(60, 60, 80, 60)
+                .unwrap(),
+        );
+        obs.safety_tree = Some(Box::new(obs.clone()));
+        rejected(&obs, (59, 60));
+        rejected(&obs, (140, 60));
+        rejected(&obs, (70, 120));
+        for point in [(60, 60), (139, 119)] {
+            let error = action_at(None, &obs, point, 1., &driver, &|| {
+                anyhow::bail!("cancelled")
+            })
+            .err()
+            .unwrap();
+            assert_eq!(error.to_string(), "cancelled");
+        }
+        driver.hold(true);
+        let error = action_at(None, &obs, (65, 65), 1., &driver, &|| panic!("held"))
+            .err()
+            .unwrap();
+        assert!(error.is::<Held>());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_launch_cue_never_contains_target_coordinates() {
+        let bytes = serde_json::to_vec(&LaunchCue { launch_speed: 1. }).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Request>(&bytes),
+            Ok(Request::Launch(_))
+        ));
+        assert!(serde_json::from_str::<Request>(r#"{"launch_speed":1,"x":24,"y":48}"#).is_err());
     }
     #[test]
     fn cancelled_and_out_of_bounds_marks_cannot_start_a_renderer() {

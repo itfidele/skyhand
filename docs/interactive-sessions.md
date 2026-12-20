@@ -1,10 +1,14 @@
-# Interactive sessions in Skyhand
+# Voice and typing in Skyhand
 
 These changes are in the source tree. Run `cargo build --locked --workspace` and launch the new `target/debug/skyhand-app` with its matching agent. A busy older agent can finish its current work before Skyhand replaces it. The app keeps existing settings and task data. Live sharing, paid model acceleration and physical pointer animation start off.
 
 ## Use the floating bar
 
 Launch Skyhand with the app you want to use in front. Choose the microphone on the small badge at the top of the screen to speak. Click the symbol or its label to type. **Ctrl Shift Space** also opens the typing bar. Drag the logo in the expanded bar to move it.
+
+When you quit with voice control on, Skyhand remembers to listen again on the next visible launch. Closing or hiding the window stops recording until you reopen it. The **Listening** indicator and stop button show when the microphone is on. Turning it off, using emergency stop, or revoking microphone access keeps it off. Dictation, Live sharing, and previous requests never restart with voice control.
+
+On reopening, speak a new command directly. Older questions and approvals stay in **Activity**. You can still interrupt an action in progress to ask a question or correct it.
 
 Submitting a request folds the bar into a status badge. The badge stays above ordinary windows on macOS, Windows and supported X11 desktops. Wayland controls its own window placement. Watch for **Listening**, **Looking**, **Opening**, **Thinking**, **Working** and **Mouse busy**. The white stop button beside **Listening** turns off voice control. During work, **Stop** cancels the request and turns off the microphone. A small microphone next to a different status means voice is still on. Permission prompts, action approvals and Live sharing keep their controls visible.
 
@@ -14,7 +18,7 @@ Submitting a request folds the bar into a status badge. The badge stays above or
 | Collapse | Fold the bar and keep the draft. Escape also folds it when no prompt requires attention. |
 | Draw frame | Drag around an item in the active window to limit a task to that area. |
 | Microphone | Start or stop voice control. The mic can keep listening while you type. |
-| More | Open Activity, Connections, Extensions, Settings or Permissions. Choose **End session** here to finish. |
+| More | Open Activity, Connections, Extensions, Settings or Permissions. Choose **Stop and hide** to turn off the mic and stop interactive work. |
 | Stop | Cancel active and pending work, including queued scheduled runs. |
 
 The bar chooses how to help from your words. `Explain this document` asks for a read-only answer. `Where is the export button?` requests a highlight. `Open Safari` or `Make the background blue` requests desktop control. Review the first control request. Choose **Allow & remember** once to keep control enabled across restarts, or **Not now** to leave it off. Change this choice in **More → Permissions**.
@@ -23,7 +27,7 @@ On macOS, enable Accessibility and Input Monitoring when asked, then return to t
 
 Built-in commands handle simple instructions locally. Explanations and multi-step work can require a model. Automatic selection checks for local models first. Text-only models use the accessibility tree without screenshots. On Apple silicon, **Download & use** installs an optional local vision model. Both speech and vision downloads show the current file, transferred bytes, a percentage when the size is known, and **Cancel**. Local-only mode blocks downloads. Check **More → Connections** to choose a provider, limit Skyhand to built-in commands or review access. See [model setup](../README.md#connect-a-model).
 
-Try `Open Google in any browser` or `Open Google News in Chrome`. A browser correction during a pending launch keeps the destination. Skyhand can bring an already running app forward. For tasks that need typing, Skyhand checks the intended app, waits briefly for a selected field to gain focus and stops if the field is ambiguous, protected or has changed. If an action might already have gone through, check the result before retrying.
+Try `Open Facebook` to visit the homepage or `Search Facebook` to look it up on the web. For a specific browser, try `Open Google News in Chrome`. If a native app is missing, the local model can ask what you meant or suggest a search for you to review. A browser correction during a pending launch keeps the destination. Skyhand can bring an already running app forward. For tasks that need typing, Skyhand checks the intended app, waits briefly for a selected field to gain focus and stops if the field is ambiguous, protected or has changed. If an action might already have gone through, check the result before retrying.
 
 ## On-screen answers
 
@@ -43,7 +47,7 @@ Open [the practice editor](guide-practice.html) from your local checkout in an o
 4. With no frame selected, enter `Focus Practice note`, then `Type blue` as separate requests. Check that the note contains one copy.
 5. Enter `Click Send` and review the target on screen. Choose **Deny**, then repeat and choose **Approve once**. Only the approved click should increment the page counter. The page has no recipient or send mechanism. A changed target requires a new review.
 6. With a model connected, try `Turn on Outline and add blue to Practice note`. While it works, ask `What have you done so far?`. Check the answer before choosing **Continue**. Try a correction such as `Wait, keep the original text` while a model task runs. Check the task history in **More → Activity**.
-7. Move the mouse during an interactive action. Check for **Mouse busy**. Release any held buttons and wait two seconds. Skyhand resumes if the original target still matches. A keyboard interruption, explicit pause or changed target requires manual review. Choose **More → End session** or press Escape twice. Check that voice, Live and guides stop. Use emergency stop only on disposable work. Reopening Skyhand should still require **Turn back on**.
+7. Move the mouse during an interactive action. Check for **Mouse busy**. Release any held buttons and wait two seconds. Skyhand resumes if the original target still matches. A keyboard interruption, explicit pause or changed target requires manual review. Choose **More → Stop and hide** or press Escape twice. Check that voice, Live and guides stop. Use emergency stop only on disposable work. Reopening Skyhand should still require **Turn back on**.
 
 These are manual checks. The automated examples use synthetic speech, simulated controls, in-memory transports and isolated agents.
 
@@ -57,7 +61,7 @@ Keep the entire target window on the primary display. End Live sharing before se
 
 ## Speak, type and follow up
 
-Choose **More → Settings → Voice input** to install local English recognition. Choose **Microphone** on the bar to start listening. Try `Find Grid`. For a custom request say “Computer” first, for example “Computer, explain this document”. The mic can hear other people and your speakers. Turn it off when you are done. A partial phrase may show a temporary local match. The final command resolves its target again. Uncertain recognition can pause or stop work.
+Choose **More → Settings → Voice input** to install local English recognition. Choose **Microphone** on the bar to start listening. Try `Find Grid`. Speak or type your request in your own words, for example “Explain this document”. “Computer” is optional. The mic can hear other people and your speakers. Turn it off when you are done. A partial phrase may show a temporary local match. The final command resolves its target again. Uncertain recognition can pause or stop work.
 
 Opening the typing bar during a running model task pauses it and ties your reply to that exact request. If the task changes before you send the draft, review it in **Activity**. A correction keeps the completed steps and permissions, replaces the pending plan and invalidates its approval. A side question is read-only. The original task stays paused after the answer until you choose **Continue**. If Skyhand asks a clarifying question, type or say your reply. You can also draw a frame and choose **Use frame as answer**, or include the frame with your typed reply. A reply or a spoken “yes” cannot approve a sensitive action. Review the exact action on screen and choose **Approve once** or **Deny**.
 
@@ -72,14 +76,14 @@ Type `Do this every Monday` to draft a recurrence for the last goal, or include 
 | Mouse takeover | Pauses input while you move, scroll or hold a button. After two seconds of idle time, Skyhand checks the target before resuming. A step already sent to the operating system cannot be undone by stopping. |
 | Keyboard takeover or explicit pause | Inspect the active window, then choose **Continue**. |
 | Ctrl Shift Space | Opens or folds the typing bar and keeps your draft. In Settings choose Ctrl Shift H, Ctrl Shift J or Off instead. |
-| Double Escape | Two separate unmodified presses within 500 ms end an active session. The Off setting disables the configurable chord. Double Escape remains available while the listener works. |
-| More → End session | Ends interactive tasks, their pending approvals, guides, voice and Live. Scheduled work stays separate. |
+| Double Escape | Two separate unmodified presses within 500 ms stop interactive work and hide the bar. The Off setting disables the configurable chord. Double Escape remains available while the listener works. |
+| More → Stop and hide | Ends interactive tasks, their pending approvals, guides, voice and Live. Scheduled work stays separate. |
 | Stop | Stops active and pending work. Future schedules remain configured. The bar button closes the mic. A spoken Stop leaves local voice control listening. |
 | Emergency stop | Stops work and locks Skyhand across restarts until you choose **Turn back on**. See [platform shortcuts](../README.md#stop-or-take-over). |
 
 Global shortcuts require the app to be running and permission to observe keys. The listener is passive. Your foreground app can also handle the keys. On macOS, check Input Monitoring. X11 support requires a local session. Use the on-screen buttons if shortcuts conflict.
 
-After you grant macOS access, Skyhand checks both the app and its background agent. If they disagree, Skyhand tries to reconnect the idle agent once. You can retry in **More → Permissions → Reconnect**. Failed commands stay stopped. To close the frontmost System Settings window, ask “Close Settings” again and review the action. Skyhand will leave dialogs alone.
+On macOS the controller runs inside the open app for ordinary use. A separate background agent is available for login and schedules. If its permissions differ from the app’s, Skyhand tries to reconnect the idle agent once. You can retry in **More → Permissions → Reconnect**. Failed commands stay stopped. To close the frontmost System Settings window, ask “Close Settings” again and review the action. Skyhand will leave dialogs alone.
 
 ## Magic Mouse and tutorials
 
@@ -96,7 +100,7 @@ Use **More → Settings → Gemini Live** if you want continuous remote guidance
 - **Share screen** also needs **Allow screen** for Gemini, Accessibility and screen capture permission. Choose the window by bringing it forward during the three-second countdown. Skyhand sends at most one verified, marked image per second. It pauses images when it cannot identify the foreground window, including when Skyhand is in front. Switching to a different identified window ends a single-window session.
 - **Include other windows** on macOS 14.2+ includes eligible visible regular windows on the main display at selection time. It excludes unverified windows and does not add newly opened windows. Losing a selected window, a failed recheck or a focus change during capture can end the session. Check all visible windows first.
 - **Share voice audio** enables a separate stream while **Voice control** is on. Install local speech first. Audio includes ambient sound and silence. Dictation never feeds this stream. Say or type `Ask Live …` in the bar for a question about the shared content. Ordinary local voice commands still work, including desktop input if you allow control.
-- Check the sharing indicator and estimated cost. Use **End Live**, `Stop Live` or **More → End session** to disconnect. Hiding or closing the indicator window ends sharing when the OS reports it hidden. Some window managers still report covered windows as visible. Revoking access, changing the provider or budget, emergency lock, transport loss or a ten-minute timeout also ends sharing. Reconnect manually. A request already transmitted can still be processed or billed.
+- Check the sharing indicator and estimated cost. Use **End Live**, `Stop Live` or **More → Stop and hide** to disconnect. Hiding or closing the indicator window ends sharing when the OS reports it hidden. Some window managers still report covered windows as visible. Revoking access, changing the provider or budget, emergency lock, transport loss or a ten-minute timeout also ends sharing. Reconnect manually. A request already transmitted can still be processed or billed.
 - Live supplies checked captions and has no desktop tools. Screen and voice data can continue during a normal task. The task uses its own approval and observation loop. The Live connection never switches providers. Standard model tasks can use other providers you have authorized.
 
 | Destination | Data |

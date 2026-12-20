@@ -11,7 +11,9 @@ skyhand-core.workspace = true
 cpal = "0.15"
 whisper-rs = {version="0.16",optional=true}
 ureq = { version = "2", default-features = false, features = ["tls"] }
-sha2 = "0.10"
+# Uses SHA-256 hardware acceleration on Apple silicon when verifying model weights.
+sha2 = "0.11"
+hex = "0.4"
 libloading="0.8"
 serde_json.workspace = true
 png = "0.17"

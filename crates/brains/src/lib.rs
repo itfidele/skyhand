@@ -30,6 +30,12 @@ pub fn test_builtin() -> Result<()> {
 }
 
 pub trait Brain: Send + Sync {
+    /// Constrain a local decision after the OS rejected an app name.
+    fn missing_app(&mut self) {}
+
+    /// Stop work on an abandoned request, including outstanding clones.
+    fn cancel(&self) {}
+
     /// Text-only local models can reason about the accessible controls.
     fn supports_vision(&self) -> bool {
         true
@@ -132,7 +138,7 @@ fn candidates(
             first_text,
             Provider {
                 id: "builtin".into(),
-                model: "SmolVLM-500M-Instruct".into(),
+                model: builtin::model().into(),
                 local: true,
                 transport: Transport::Builtin,
             },
@@ -198,13 +204,42 @@ fn response(result: Result<ureq::Response, ureq::Error>) -> Result<Value> {
 pub struct SessionBrain {
     provider: Provider,
     client: Option<ureq::Agent>,
+    runtime: Option<builtin::Runtime>,
+}
+
+impl SessionBrain {
+    pub fn local_control(mut self, goal: Option<&str>) -> Self {
+        if let Some(runtime) = &mut self.runtime {
+            runtime.control = goal.map(str::to_owned);
+        }
+        self
+    }
 }
 
 impl Brain for SessionBrain {
+    fn missing_app(&mut self) {
+        if let Some(runtime) = &mut self.runtime {
+            runtime.destination = true;
+        }
+    }
+
+    fn cancel(&self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.cancel();
+        }
+    }
+
     fn supports_vision(&self) -> bool {
         self.provider.supports_vision()
     }
     fn next(&self, prompt: &str, obs: &Observation) -> Result<Reply> {
+        if let Some(runtime) = &self.runtime {
+            return Ok(Reply {
+                text: runtime.infer(prompt, obs)?,
+                tokens: 0,
+                cost_usd: 0.,
+            });
+        }
         match &self.client {
             Some(client) => self.provider.request(client, prompt, obs),
             None => self.provider.next(prompt, obs),
@@ -226,6 +261,7 @@ impl Provider {
             *fast = paid_fast;
         }
         SessionBrain {
+            runtime: matches!(self.transport, Transport::Builtin).then(builtin::Runtime::default),
             provider,
             client: fast.then(|| http(Duration::from_secs(75))),
         }

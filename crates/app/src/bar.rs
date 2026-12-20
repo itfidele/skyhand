@@ -113,7 +113,7 @@ impl Panel {
                             .push(("Use local model", Cmd::Pin(local.id.clone())));
                     } else if self.can_download_model() {
                         card.actions
-                            .push(("Download & use local model (563 MB)", Cmd::Builtin));
+                            .push(("Download & use local model (2.3 GB)", Cmd::Builtin));
                     }
                     card.actions.push(("Connections", Cmd::Visit(Page::Brains)));
                 }

@@ -25,7 +25,30 @@ pub(super) enum Prompt {
     Connect,
 }
 
-use skyhand_brains::commands::{Route, close_settings, implicit_click, route};
+use skyhand_brains::commands::{Route, close_settings, implicit_click, route_with_model};
+
+// A recognizer can return a confident caption or familiar closing phrase for
+// silence. These aren't requests. Filter the entire phrase, never words in a
+// request such as “type thank you”. Dictation bypasses this path.
+pub(super) fn voice_noise(text: &str) -> bool {
+    let (words, _) = skyhand_brains::commands::addressed(text.trim());
+    words.starts_with(['[', '(', '*', '♪'])
+        || !words.contains(char::is_alphanumeric)
+        || matches!(
+            words
+                .trim_end_matches(['.', '!', '?', ','])
+                .to_ascii_lowercase()
+                .as_str(),
+            "uh" | "um"
+                | "hmm"
+                | "mm"
+                | "thank you"
+                | "thanks"
+                | "thanks for watching"
+                | "thank you for watching"
+        )
+}
+
 #[derive(Clone)]
 pub(super) enum Event {
     Frame,
@@ -71,10 +94,27 @@ impl Panel {
         }
     }
     pub(super) fn current(&self) -> Option<&Record> {
-        self.subject().or_else(|| {
-            self.jobs
-                .iter()
-                .find(|r| !r.task.unattended && Some(r.id) == self.chat.thread)
+        // Interrupt live work immediately. Older questions and approvals
+        // stay in Activity until the user explicitly returns to them.
+        if let Some(live) = self
+            .jobs
+            .iter()
+            .find(|r| !r.task.unattended && r.state == "running")
+        {
+            return Some(live);
+        }
+        let id = self.tracking.or(self.chat.thread)?;
+        self.jobs.iter().find(|r| {
+            r.id == id
+                && !r.task.unattended
+                && match r.state.as_str() {
+                    "paused" | "approval" => {
+                        let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+                        r.updated > now.saturating_sub(RECENT).as_millis() as i64
+                    }
+                    "question" => can_follow(r),
+                    _ => true,
+                }
         })
     }
     pub(super) fn draft_changed(&mut self, cx: &mut Context<Self>) {
@@ -332,7 +372,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> bool {
         self.clear_answer();
-        let mut route = route(text, self.chat.region.is_some());
+        let mut route = route_with_model(text, self.chat.region.is_some(), self.ready());
         let meaning = spoken(text);
         match route {
             Route::Halt => {
@@ -430,13 +470,6 @@ impl Panel {
                 self.heard = format!("{} mode", mode.name());
                 return true;
             }
-            Spoken::Ask(ref goal) if matches!(route, Route::Unclear(_)) => {
-                route = Route::Run {
-                    goal: goal.clone(),
-                    mode: Mode::Ask,
-                    commands: false,
-                };
-            }
             _ => {}
         }
         self.chat.prompt = None;
@@ -496,10 +529,59 @@ impl Panel {
             }
         }
         let record = target.and_then(|t| self.jobs.iter().find(|r| Target::from(*r) == t));
+        let explicit_follow =
+            matches!(route, Route::FollowUp(_)) || matches!(meaning, Spoken::Correct(_));
+        let question = skyhand_brains::commands::side_question(text);
+        // A side answer leaves its plan paused. A separate command should
+        // neither edit that plan nor give it permission to continue.
+        let after_answer = self.editing.is_none()
+            && self.chat.region.is_none()
+            && record.is_some_and(|r| {
+                r.state == "paused"
+                    && r.task.answer.is_some()
+                    && r.task.question.is_none()
+                    && r.task.query.is_none()
+                    && r.task.held.is_none()
+                    && r.task.in_flight.is_none()
+            });
+        let independent_close = close_settings(text)
+            && matches!(&route, Route::Run { goal, mode: Mode::Control, commands: true }
+                if close_settings(goal));
+        if independent_close {
+            if self.chat.region.is_some() {
+                self.status = "Remove the frame before closing System Settings.".into();
+                return false;
+            }
+            if self.editing.is_some() || !after_answer && record.is_some_and(|r| r.state != "done")
+            {
+                self.status = "Finish the current request before closing System Settings.".into();
+                self.heard.clone_from(&self.status);
+                return false;
+            }
+        }
+        let fresh = independent_close
+            || after_answer
+                && !explicit_follow
+                && !question
+                && matches!(
+                    route,
+                    Route::Run {
+                        mode: Mode::Control,
+                        ..
+                    }
+                );
+        let (target, record) = if fresh {
+            (None, None)
+        } else {
+            (target, record)
+        };
         let waiting = record.is_some_and(|r| r.state == "question");
         if record.is_some_and(|r| r.state == "approval")
             && matches!(
-                text.to_ascii_lowercase().trim_end_matches(['.', '!']),
+                skyhand_brains::commands::addressed(text)
+                    .0
+                    .to_ascii_lowercase()
+                    .trim_end_matches(['.', '!', '?']),
                 "yes"
                     | "ok"
                     | "okay"
@@ -518,35 +600,30 @@ impl Panel {
             return true;
         }
         let completed = record.is_some_and(|r| r.state == "done");
-        let explicit_follow =
-            matches!(route, Route::FollowUp(_)) || matches!(meaning, Spoken::Correct(_));
-        let question = skyhand_brains::commands::side_question(text);
         let active = record.is_some_and(|r| !completed && can_follow(r));
         let launch_correction = record
             .filter(|_| !completed && self.chat.region.is_none() && !question)
             .and_then(|r| skyhand_session::local_launch(&r.task, Some(text)));
         if voice
-            && launch_correction.is_none()
-            && matches!(meaning, Spoken::Unknown)
-            && matches!(route, Route::Unclear(_))
+            && active
             && !waiting
-            && !matches!(&route,Route::Unclear(q) if q==skyhand_brains::commands::HELP_CHOICE)
+            && launch_correction.is_none()
+            && (matches!(route, Route::Unclear(_))
+                || matches!(
+                    route,
+                    Route::Run {
+                        mode: Mode::Ask,
+                        ..
+                    }
+                ) && !question)
         {
-            if active {
-                self.uncertain(text, cx);
-            } else if self.ready() {
-                self.heard = format!("For a custom request, start with “Computer”. Heard “{text}”");
-            } else {
-                self.heard = format!("Not a command: “{text}”");
-            }
+            // An ambiguous fragment should not silently change a running plan.
+            self.uncertain(text, cx);
             return false;
         }
         if let Some(t) = target
             && self.follow_record(t).is_some()
-            && (!completed
-                || explicit_follow
-                || question && (!voice || skyhand_brains::commands::addressed(text).1)
-                || self.editing.is_some())
+            && (!completed || explicit_follow || question || self.editing.is_some())
         {
             return self.reply(t, text.to_owned(), question, cx);
         }
@@ -585,10 +662,8 @@ impl Panel {
                 commands,
             } => (goal, mode, commands),
             Route::FollowUp(_) => {
-                self.heard = format!("Not a command: “{text}”. Name the control or draw a frame.");
-                if !voice {
-                    self.status = self.heard.clone();
-                }
+                self.heard = "What should I use? Name the control or draw a frame.".into();
+                self.status = self.heard.clone();
                 return false;
             }
             Route::Unclear(question) => {
@@ -599,6 +674,7 @@ impl Panel {
                     self.status = question;
                     return true;
                 }
+                self.heard.clone_from(&question);
                 self.status = question;
                 return false;
             }
@@ -630,9 +706,13 @@ impl Panel {
         }
         let direct = commands && mode == Mode::Control && launch_action(&goal).is_some();
         let closing_settings = close_settings(&goal);
-        if closing_settings && self.chat.region.is_some() {
-            self.status = "Remove the frame before closing System Settings.".into();
+        if closing_settings && mode == Mode::Control && !independent_close {
+            self.status = "Ask directly to close System Settings.".into();
             return false;
+        }
+        if fresh && after_answer {
+            self.chat.thread = None;
+            self.chat.target = None;
         }
         if direct && self.chat.region.is_some() {
             self.status = "Remove the frame to open a browser outside it.".into();

@@ -30,10 +30,7 @@ impl Panel {
             && self.chat.frame_pending.is_none()
             && self.live_status().is_none()
             && (self.control.is_some() || self.mic.is_none())
-            && matches!(
-                self.status.as_str(),
-                "" | "Opening…" | "Session ended" | "Stop requested"
-            )
+            && matches!(self.status.as_str(), "" | "Opening…" | "Stop requested")
             && !self.current().is_some_and(|r| r.state == "approval")
     }
 
@@ -127,7 +124,10 @@ impl Panel {
             ("Microphone", "mic", Cmd::Control)
         };
         let mark = img("badge.svg").size(px(52.));
-        let mark = if !cx.is_test() && !cx.reduce_motion() && (working || listening) {
+        // Keep the listening label and stop button visible between phrases
+        // without redrawing the entire window 24 times a second.
+        let speaking = self.control.as_ref().is_some_and(|ear| ear.words.is_some());
+        let mark = if !cx.is_test() && !cx.reduce_motion() && (working || speaking) {
             mark.with_animation(
                 "breathe",
                 Animation::new(Duration::from_millis(if listening { 1700 } else { 2400 }))
