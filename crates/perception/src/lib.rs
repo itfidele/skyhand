@@ -1,4 +1,4 @@
-//! Text first. Pixel observations contain only an explicitly selected window.
+//! Text first. Pixel observations contain only explicitly selected windows.
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -6,14 +6,17 @@ mod macos;
 #[cfg(windows)]
 mod win;
 #[cfg(target_os = "linux")]
-pub use linux::{frontmost, observe, permissions};
+pub use linux::{front_frame, front_window, frontmost, observe, permissions};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    ax_attr, ax_bounds, ax_label, ax_secure, ax_text, ax_window, background, frontmost, observe,
-    permissions, prepare,
+    Desktop, ax_attr, ax_bounds, ax_label, ax_secure, ax_text, ax_window, background, front_frame,
+    front_window, frontmost, observe, permissions, prepare,
 };
 #[cfg(windows)]
-pub use win::{Automation, frontmost, observe, permissions, uia_label, uia_role, uia_safe};
+pub use win::{
+    Automation, front_frame, front_window, frontmost, observe, permissions, uia_label, uia_role,
+    uia_safe,
+};
 
 /// Minimizing Skyhand already activates the next window on these systems.
 #[cfg(not(target_os = "macos"))]
@@ -21,6 +24,14 @@ pub fn prepare(_: bool) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub fn front_window() -> Result<u64> {
+    anyhow::bail!("Unsupported desktop platform")
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub fn front_frame() -> Result<(u64, Option<skyhand_core::WindowFrame>)> {
+    anyhow::bail!("Unsupported desktop platform")
+}
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn observe(_: bool, _: &skyhand_core::Policy) -> anyhow::Result<skyhand_core::Observation> {
     anyhow::bail!("Unsupported desktop platform")
@@ -34,11 +45,70 @@ use anyhow::{Result, ensure};
 use skyhand_core::Observation;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+/// A window can change its title or contents during a session. Include the
+/// owner so a handle reused by another process cannot inherit its identity.
+fn window_key(pid: u32, native: impl Hash) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (pid, native).hash(&mut hash);
+    hash.finish().max(1)
+}
+
+/// Run before asking the OS for pixels. A truncated tree might have hidden
+/// password fields, including ones away from the current keyboard focus.
+fn allow_capture(obs: &Observation) -> Result<()> {
+    ensure!(obs.window != 0, "No verified window to capture");
+    ensure!(
+        !obs.partial,
+        "Could not inspect all controls. Capture denied."
+    );
+    ensure!(
+        !obs.secure && !obs.elements.iter().any(|e| e.secure),
+        "Secure field in this window. Capture denied."
+    );
+    Ok(())
+}
+
+/// A login prompt can open inside the same window while the OS is capturing
+/// it. Recheck the policy and the entire accessibility tree before releasing
+/// the frame. This second pass never requests pixels.
+fn recheck_capture(before: &Observation, policy: &skyhand_core::Policy) -> Result<()> {
+    verify_capture(before, front_window()?, || observe(false, policy))
+}
+
+fn verify_capture(
+    before: &Observation,
+    active: u64,
+    inspect: impl FnOnce() -> Result<Observation>,
+) -> Result<()> {
+    ensure!(active == before.window, "Focus changed during capture");
+    let after = inspect()?;
+    allow_capture(&after)?;
+    ensure!(
+        after.window == before.window
+            && after.frame == before.frame
+            && after.app == before.app
+            && after.title == before.title
+            && after.width == before.width
+            && after.height == before.height,
+        "Window changed during capture"
+    );
+    Ok(())
+}
+
 /// Include the tree so e.g. a changed switch value registers without pixels.
 /// Sample the downscaled RGB plane before drawing badges, suppressing low-bit noise.
 pub fn fingerprint(obs: &Observation, rgba: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
-    (&obs.app, &obs.title, obs.width, obs.height, obs.secure).hash(&mut h);
+    (
+        obs.window,
+        &obs.app,
+        &obs.title,
+        obs.width,
+        obs.height,
+        obs.secure,
+        obs.partial,
+    )
+        .hash(&mut h);
     for e in &obs.elements {
         (&e.role, &e.label, e.x, e.y, e.w, e.h, e.focused, e.secure).hash(&mut h);
     }
@@ -191,6 +261,77 @@ pub fn mark_png(
 mod tests {
     use super::*;
     use skyhand_core::Element;
+    #[test]
+    fn window_identity_binds_observations_to_one_owner_and_window() {
+        let mut obs = Observation {
+            window: window_key(17, 9_u64),
+            ..Default::default()
+        };
+        let before = fingerprint(&obs, &[]);
+        obs.title = "Another title".into();
+        assert_eq!(obs.window, window_key(17, 9_u64));
+        assert_ne!(before, fingerprint(&obs, &[]));
+        obs.title.clear();
+        obs.window = window_key(17, 10_u64);
+        assert_ne!(before, fingerprint(&obs, &[]));
+        obs.window = window_key(18, 9_u64);
+        assert_ne!(before, fingerprint(&obs, &[]));
+    }
+
+    #[test]
+    fn pixels_require_a_verified_complete_window_without_secure_fields() {
+        let mut obs = Observation::default();
+        assert!(allow_capture(&obs).is_err());
+        obs.window = 1;
+        assert!(allow_capture(&obs).is_ok());
+        obs.partial = true;
+        assert!(allow_capture(&obs).is_err());
+        obs.partial = false;
+        obs.secure = true;
+        assert!(allow_capture(&obs).is_err());
+        obs.secure = false;
+        obs.elements.push(Element {
+            secure: true,
+            focused: false,
+            ..Default::default()
+        });
+        assert!(allow_capture(&obs).is_err());
+    }
+
+    #[test]
+    fn post_capture_check_rejects_ineligible_frames_even_without_a_window_switch() {
+        let before = Observation {
+            window: 13,
+            app: "Editor".into(),
+            title: "Notes".into(),
+            width: 800,
+            height: 600,
+            ..Default::default()
+        };
+        allow_capture(&before).unwrap();
+        assert!(verify_capture(&before, 14, || panic!("Do not read the other window")).is_err());
+        assert!(verify_capture(&before, 13, || anyhow::bail!("Permission lost")).is_err());
+        let mut after = before.clone();
+        after.elements.push(Element {
+            id: 1,
+            label: "New text".into(),
+            ..Default::default()
+        });
+        // Live updates within an eligible window are expected.
+        verify_capture(&before, 13, || Ok(after.clone())).unwrap();
+        let mut changed = vec![after; 7];
+        changed[0].elements[0].secure = true; // newly added, unfocused field
+        changed[1].secure = true;
+        changed[2].partial = true;
+        changed[3].window += 1;
+        changed[4].title = "Sign in".into();
+        changed[5].app = "Other".into();
+        changed[6].height += 1;
+        for invalid in changed {
+            assert!(verify_capture(&before, 13, || Ok(invalid)).is_err());
+        }
+    }
+
     #[test]
     fn window_image_respects_stride_and_clips_offscreen_regions() {
         let source = [

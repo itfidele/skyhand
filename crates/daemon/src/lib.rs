@@ -27,6 +27,53 @@ pub mod login;
 /// How long a task waits for “Continue”.
 const PATIENCE: Duration = Duration::from_secs(600);
 pub const PDF_RULE: &str = "Move PDFs from Downloads to ~/Documents/PDFs";
+/// Independent of release tags and Cargo's package version. Bump when either
+/// endpoint would interpret a command differently. Unversioned agents are 0.
+const IPC_PROTOCOL: u16 = 1;
+/// The task and the exact version the user was looking at when they started
+/// speaking or composing a follow-up. Never infer it from the newest row.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Target {
+    pub id: i64,
+    pub updated: i64,
+}
+impl From<&Record> for Target {
+    fn from(r: &Record) -> Self {
+        Self {
+            id: r.id,
+            updated: r.updated,
+        }
+    }
+}
+impl Target {
+    fn current(self, db: &Store) -> Result<Record> {
+        let record = db.get(self.id)?;
+        ensure!(
+            record.updated == self.updated,
+            "This task changed. Review it before trying again."
+        );
+        Ok(record)
+    }
+}
+
+/// Completed tasks require an explicit choice in the inbox. Never attach
+/// ambient speech to them.
+pub fn can_follow(record: &Record) -> bool {
+    let recent = std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .saturating_sub(PATIENCE);
+    !record.task.unattended
+        && record.task.brain != COMMANDS
+        && record.task.active != COMMANDS
+        && record.task.active != "Named rule"
+        && !(record.task.mode == Mode::Control
+            && record.task.goal.trim().eq_ignore_ascii_case(PDF_RULE))
+        && (record.state == "running"
+            || matches!(record.state.as_str(), "paused" | "approval" | "done")
+                && record.updated > recent.as_millis() as i64)
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Request {
     Ping,
@@ -40,6 +87,10 @@ pub enum Request {
         commands: bool,
         #[serde(default)]
         spoken: bool,
+        #[serde(default)]
+        speech_ms: u64,
+        #[serde(default)]
+        focus_ms: u64,
         /// Let a model take over in this mode if built-in commands cannot.
         #[serde(default)]
         fallback: Option<Mode>,
@@ -50,12 +101,26 @@ pub enum Request {
         updated: i64,
     },
     Stop,
+    /// End interactive work without cancelling scheduled tasks.
+    Exit,
     /// Stop, and refuse new work until `Unlock`.
     Halt,
     /// The user turned control back on after an emergency stop.
     Unlock,
-    /// Change the running task, or one that waits for the user.
-    Interrupt(String),
+    /// Hold a model task while its follow-up is being edited.
+    Compose(Target),
+    /// Change exactly the task the user addressed.
+    Interrupt {
+        target: Target,
+        text: String,
+    },
+    /// Withdraw a single local command. A complete replacement, if present,
+    /// becomes a fresh local task with no inherited approvals.
+    Replace {
+        target: Target,
+        command: Option<(String, Mode)>,
+        speech_ms: u64,
+    },
     /// The user started to talk. Send no input until the words are known.
     Hold,
     /// The words were not about the task. Undo `Hold`.
@@ -63,7 +128,7 @@ pub enum Request {
     /// Keep the task, and wait for the user to say more.
     Pause,
     /// Go on after a pause.
-    Resume,
+    Resume(Target),
     /// Continue the running task in another mode.
     Switch(Mode),
     /// Whether the app has the microphone on.
@@ -71,8 +136,49 @@ pub enum Request {
     Schedule(String, String),
     Remove(i64),
 }
+impl Request {
+    /// An old background agent must still be discoverable, stoppable and
+    /// replaceable. Everything else requires matching command semantics.
+    fn portable(&self) -> bool {
+        matches!(
+            self,
+            Self::Ping | Self::Status | Self::Quit | Self::Stop | Self::Halt
+        )
+    }
+    pub fn encode(&self, key: &str) -> Result<String> {
+        // The former protocol expected a bare enum after the key. A tuple
+        // cannot be mistaken for any such command, even across a restart race.
+        Ok(if self.portable() {
+            serde_json::to_string(&(key, self))?
+        } else {
+            serde_json::to_string(&(key, (IPC_PROTOCOL, self)))?
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Message {
+    Versioned(u16, Request),
+    Bare(Request),
+}
+impl Message {
+    fn checked(self) -> Result<Request> {
+        match self {
+            Self::Versioned(IPC_PROTOCOL, req) => Ok(req),
+            Self::Bare(req) if req.portable() => Ok(req),
+            _ => bail!(
+                "Skyhand and its background agent use different protocols. Reopen the updated app."
+            ),
+        }
+    }
+}
 #[derive(Default, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default)]
+    pub protocol: u16,
+    /// Assigned to this submission, even if another task arrived meanwhile.
+    #[serde(default)]
+    pub submitted: Option<i64>,
     pub jobs: Vec<Record>,
     pub schedules: Vec<(i64, String, String)>,
     pub error: Option<String>,
@@ -87,10 +193,24 @@ pub struct Status {
     pub locked: bool,
 }
 impl Status {
-    /// An update replaces the files, but the agent keeps running the old code.
-    /// Let it finish its current task first.
     pub fn outdated(&self) -> bool {
-        self.version != VERSION && !self.jobs.iter().any(|job| job.state == "running")
+        self.protocol != IPC_PROTOCOL || self.version != VERSION
+    }
+    /// Distinguish an incompatible agent from one that may safely be
+    /// replaced. Never route new jobs to an old agent while waiting for it.
+    fn needs_restart(&self) -> Result<bool> {
+        if !self.outdated() {
+            return Ok(false);
+        }
+        ensure!(
+            self.protocol <= IPC_PROTOCOL,
+            "A newer Skyhand agent is running. Open the updated app."
+        );
+        ensure!(
+            !self.jobs.iter().any(|job| job.state == "running"),
+            "The previous Skyhand agent is working. Wait for it to finish or use Stop all."
+        );
+        Ok(true)
     }
 }
 #[cfg(unix)]
@@ -107,7 +227,7 @@ pub fn request(req: Request) -> Result<Status> {
     let (mut stream, key) = connect()?;
     stream.set_read_timeout(Some(Duration::from_secs(6)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    writeln!(stream, "{}", serde_json::to_string(&(key, req))?)?;
+    writeln!(stream, "{}", req.encode(&key)?)?;
     let reply: Status = serde_json::from_reader(stream.take(16 * 1024 * 1024))?;
     if let Some(e) = reply.error {
         bail!("{e}")
@@ -155,7 +275,7 @@ pub fn quit_if_idle() -> Result<()> {
 
 pub fn start() -> Result<()> {
     if let Ok(status) = request(Request::Ping) {
-        if !status.outdated() {
+        if !status.needs_restart()? {
             return Ok(());
         }
         quit_if_idle()?;
@@ -178,7 +298,7 @@ pub fn start() -> Result<()> {
     });
     for _ in 0..60 {
         thread::sleep(Duration::from_millis(60));
-        if request(Request::Ping).is_ok_and(|s| s.version == VERSION) {
+        if request(Request::Ping).is_ok_and(|s| !s.outdated()) {
             return Ok(());
         }
     }
@@ -255,6 +375,8 @@ struct Active {
     /// The driver's generation when the task was put on hold.
     held: u64,
     change: Option<Change>,
+    /// This cancellation has already been handled by the socket thread.
+    retired: bool,
 }
 /// What the user changed while the task was running. It restarts with it.
 enum Change {
@@ -266,7 +388,10 @@ enum Change {
 impl Change {
     fn apply(self, task: &mut Task) {
         match self {
-            Change::Correction(text) => task.goal.push_str(&format!("\nUser correction: {text}")),
+            Change::Correction(text) => {
+                task.goal.push_str(&format!("\nUser correction: {text}"));
+                task.summary.clear();
+            }
             Change::Mode(mode) => {
                 task.mode = mode;
                 task.fallback = task.fallback.map(|_| mode);
@@ -290,13 +415,26 @@ fn ui_running(ctl: &Control) -> bool {
         .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
 }
 fn stop(db: &Store, ctl: &Control, active: &mut Option<Active>) -> Result<()> {
-    if let Some(task) = active {
+    cancel(db, ctl, active, true)
+}
+fn cancel(db: &Store, ctl: &Control, active: &mut Option<Active>, all: bool) -> Result<()> {
+    let keep = !all
+        && active
+            .as_ref()
+            .is_some_and(|a| db.get(a.id).is_ok_and(|r| r.task.unattended));
+    if !keep && let Some(task) = active {
         task.change = None;
         task.driver.interrupt(true);
     }
-    ctl.session.stop();
+    if !keep {
+        ctl.session.stop();
+    }
     ctl.set_hold(active, Hold::No);
-    db.conn.execute("UPDATE tasks SET state='stopped' WHERE state IN ('queued','paused','running','approval','approved','restart')",[])?;
+    db.conn.execute("UPDATE tasks SET state='stopped' WHERE state IN ('queued','paused','running','approval','approved','restart')
+        AND (?1 OR COALESCE(json_extract(data, '$.unattended'), 0) = 0)", [all])?;
+    if !keep && let Some(task) = active {
+        task.retired = true;
+    }
     Ok(())
 }
 /// End a hold that began when the user started to talk. A pause stays.
@@ -314,23 +452,31 @@ fn correctable(task: &Task) -> Result<()> {
     Ok(())
 }
 fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
+    let mut submitted = None;
     match req {
         Request::Ping => {}
         Request::Quit => {
             return Ok(Status {
+                protocol: IPC_PROTOCOL,
                 version: VERSION.into(),
                 ..Default::default()
             });
         }
         Request::Stop => stop(db, ctl, &mut ctl.active.lock().unwrap())?,
+        Request::Exit => {
+            ctl.session.microphone(false);
+            cancel(db, ctl, &mut ctl.active.lock().unwrap(), false)?;
+        }
         Request::Halt => {
             // Stop first. Saving the lock can fail, and stopping must not.
+            ctl.session.microphone(false);
             let stopped = stop(db, ctl, &mut ctl.active.lock().unwrap());
             lock::halt(db)?;
             stopped?
         }
         Request::Unlock => lock::reactivate(db)?,
         Request::Listening(on) => {
+            ensure!(!on || !db.locked()?, lock::EMERGENCY);
             ctl.session.microphone(on);
             if !on {
                 release(ctl);
@@ -375,24 +521,32 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
             }
             ctl.set_hold(&active, Hold::Paused(Instant::now()));
         }
-        Request::Resume => {
+        Request::Resume(target) => {
+            ensure!(!db.locked()?, lock::EMERGENCY);
             let mut active = ctl.active.lock().unwrap();
-            let held = !matches!(ctl.held(), Hold::No);
-            ctl.set_hold(&active, Hold::No);
+            let r = target.current(db)?;
+            ensure!(
+                r.task.held.is_none() && r.task.in_flight.is_none(),
+                "Review this action in the inbox."
+            );
             if let Some(task) = active.as_mut() {
+                ensure!(
+                    r.state == "running" && task.id == target.id && !task.driver.stopped(),
+                    "Task is no longer running"
+                );
                 // The user did something by hand meanwhile. Go on from there.
-                if held && task.driver.generation() != task.held && !task.driver.stopped() {
+                if !matches!(ctl.held(), Hold::No) && task.driver.generation() != task.held {
                     task.change(Change::Nothing, &ctl.session);
                 }
+            } else if r.state == "paused" {
+                ensure!(db.conn.execute(
+                    "UPDATE tasks SET state='restart' WHERE id=? AND state='paused' AND updated=? AND updated>(unixepoch('subsec')-86400)*1000",
+                    (target.id,target.updated),
+                )?==1, "Review this task in the inbox.");
             } else {
-                // A spoken task that paused when the user took the mouse.
-                db.conn.execute(
-                    "UPDATE tasks SET state='restart' WHERE id=(SELECT MAX(id) FROM tasks
-                     WHERE state='paused' AND updated>(unixepoch('subsec')-86400)*1000)",
-                    [],
-                )?;
-                ctl.wake();
+                ensure!(r.state == "queued", "Task is no longer paused");
             }
+            ctl.set_hold(&active, Hold::No);
         }
         Request::Switch(mode) => {
             let mut active = ctl.active.lock().unwrap();
@@ -413,13 +567,20 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
             mode,
             commands,
             spoken,
+            speech_ms,
+            focus_ms,
             fallback,
         } => {
             ensure!(!db.locked()?, lock::EMERGENCY);
-            db.enqueue(&Task {
+            submitted = Some(db.enqueue(&Task {
                 goal,
                 mode,
                 spoken,
+                timings: skyhand_core::Timings {
+                    speech_ms,
+                    focus_ms,
+                    ..Default::default()
+                },
                 fallback,
                 // Keep a local submission local even if preferences change
                 // while it is waiting in the queue.
@@ -429,39 +590,135 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                     String::new()
                 },
                 ..Task::default()
-            })?;
+            })?);
             // The new task is what the user was saying.
             if spoken {
                 release(ctl);
             }
             ctl.wake();
         }
-        Request::Interrupt(text) => {
+        Request::Replace {
+            target,
+            command,
+            speech_ms,
+        } => {
+            ensure!(!db.locked()?, lock::EMERGENCY);
+            let mut active = ctl.active.lock().unwrap();
+            if let Some(task) = active.as_mut() {
+                ensure!(
+                    task.id == target.id && !task.driver.stopped(),
+                    "Another task is running."
+                );
+                ctl.set_hold(&active, Hold::Paused(Instant::now()));
+            }
+            let r = target.current(db)?;
             ensure!(
-                !text.is_empty() && text.len() <= 2048,
+                !r.task.unattended
+                    && matches!(r.state.as_str(), "running" | "paused" | "approval")
+                    && (r.task.brain == COMMANDS || r.task.active == COMMANDS)
+                    && r.task.in_flight.is_none()
+                    && r.task.steps.is_empty(),
+                "Review this command before replacing it."
+            );
+            let tx = db.conn.unchecked_transaction()?;
+            ensure!(
+                tx.execute(
+                    "UPDATE tasks SET state='stopped' WHERE id=? AND updated=?",
+                    (target.id, target.updated),
+                )? == 1,
+                "This command has changed."
+            );
+            if let Some((goal, mode)) = command {
+                ensure!(
+                    mode <= r.task.fallback.unwrap_or(r.task.mode),
+                    "Start a new task to change modes."
+                );
+                submitted = Some(db.enqueue(&Task {
+                    goal,
+                    mode,
+                    brain: COMMANDS.into(),
+                    spoken: true,
+                    timings: skyhand_core::Timings {
+                        speech_ms,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })?);
+            }
+            tx.commit()?;
+            if let Some(task) = active.as_mut() {
+                task.retired = true;
+                task.driver.interrupt(true);
+                ctl.session.stop();
+            }
+            ctl.set_hold(&active, Hold::No);
+        }
+        Request::Compose(target) => {
+            ensure!(!db.locked()?, lock::EMERGENCY);
+            let mut active = ctl.active.lock().unwrap();
+            let record = target.current(db)?;
+            ensure!(can_follow(&record), "This task no longer accepts changes.");
+            if let Some(task) = active.as_mut() {
+                ensure!(
+                    task.id == target.id && !task.driver.stopped(),
+                    "Another task is running."
+                );
+                if matches!(ctl.held(), Hold::No) {
+                    task.held = task.driver.generation();
+                }
+            }
+            if matches!(record.state.as_str(), "running" | "paused") {
+                ctl.set_hold(&active, Hold::Paused(Instant::now()));
+            }
+        }
+        Request::Interrupt { target, text } => {
+            ensure!(!db.locked()?, lock::EMERGENCY);
+            ensure!(
+                !text.trim().is_empty()
+                    && text.len() <= 2048
+                    && !text.chars().any(char::is_control),
                 "Invalid instruction"
             );
             let mut active = ctl.active.lock().unwrap();
+            // An ordinary Release follows a spoken correction. If our view is
+            // stale, keep that task paused until the user has reviewed it.
+            if let Some(task) = active.as_mut()
+                && task.id == target.id
+                && !task.driver.stopped()
+                && matches!(ctl.held(), Hold::Speaking(_))
+            {
+                ctl.set_hold(&active, Hold::Paused(Instant::now()));
+            }
+            let record = target.current(db)?;
+            correctable(&record.task)?;
+            ensure!(can_follow(&record), "This task no longer accepts changes.");
+            ensure!(
+                record.task.in_flight.is_none(),
+                "Check the action in progress before continuing."
+            );
+            ensure!(
+                record.task.goal.len() + "\nUser correction: ".len() + text.len() <= 8192,
+                "This task has reached its text limit. Start a new task."
+            );
             let change = Change::Correction(text);
             if let Some(task) = active.as_mut() {
-                let record = db.get(task.id)?;
                 ensure!(
-                    !task.driver.stopped() && record.state == "running",
-                    "Task is no longer running"
+                    task.id == target.id && !task.driver.stopped() && record.state == "running",
+                    "This task is no longer running."
                 );
-                correctable(&record.task)?;
+                // A worker can checkpoint from another connection without
+                // holding the active mutex. Reserve this revision before
+                // retiring its plan. The revision trigger only watches data
+                // and state, so this changes no user-visible task data.
+                let tx = db.conn.unchecked_transaction()?;
+                ensure!(tx.execute(
+                    "UPDATE tasks SET updated=updated WHERE id=? AND updated=? AND state='running'",
+                    (target.id, target.updated)
+                )? == 1, "This task changed. Review it before trying again.");
                 task.change(change, &ctl.session);
+                tx.commit()?;
             } else {
-                // It waits for an approval or after a pause. Only the newest
-                // can be what the user means.
-                let id: Option<i64> = db.conn.query_row(
-                    "SELECT MAX(id) FROM tasks WHERE state IN ('approval','paused')
-                     AND updated>(unixepoch('subsec')-86400)*1000",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let record = db.get(id.context("No active task")?)?;
-                correctable(&record.task)?;
+                ensure!(record.state != "running", "Task is no longer running");
                 let mut task = record.task;
                 change.apply(&mut task);
                 ensure!(
@@ -481,16 +738,33 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
             updated,
         } => {
             ensure!(!approve || !db.locked()?, lock::EMERGENCY);
+            let Record {
+                mut task, state, ..
+            } = Target { id, updated }.current(db)?;
+            if state == "approval" {
+                let now = std::time::UNIX_EPOCH
+                    .elapsed()
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                let wait = now.saturating_sub(updated).max(0) as u64;
+                task.timings.approval_ms = task.timings.approval_ms.saturating_add(wait);
+            }
             let next = if approve { "approved" } else { "denied" };
             ensure!(
                 db.conn.execute(
-                    "UPDATE tasks SET state=?1 WHERE id=?2 AND state IN ('approval','paused')
+                    "UPDATE tasks SET state=?1,data=?4 WHERE id=?2 AND state IN ('approval','paused')
                  AND updated>(unixepoch('subsec')-86400)*1000 AND updated=?3",
-                    (next, id, updated)
+                    (next, id, updated, serde_json::to_string(&task)?)
                 )? == 1,
                 "This request expired or was already resolved"
             );
             db.log(id, next)?;
+            if state == "paused" {
+                let active = ctl.active.lock().unwrap();
+                if active.is_none() && matches!(ctl.held(), Hold::Paused(_)) {
+                    ctl.set_hold(&active, Hold::No);
+                }
+            }
             ctl.wake();
         }
         Request::Schedule(goal, expression) => {
@@ -502,6 +776,8 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
         }
     }
     Ok(Status {
+        protocol: IPC_PROTOCOL,
+        submitted,
         jobs: db.list()?,
         schedules: db.schedules()?,
         error: None,
@@ -517,17 +793,18 @@ fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Resul
     let mut line = String::new();
     BufReader::new((&stream).take(32768)).read_line(&mut line)?;
     ensure!(line.ends_with('\n'), "Incomplete or oversized request");
-    let (key, req): (String, Request) = serde_json::from_str(&line)?;
+    let (key, message): (String, Message) = serde_json::from_str(&line)?;
     ensure!(key == token, "Invalid capability");
+    let req = message.checked();
     // Keep the worker from claiming queued work between the idle check and
     // exit. A rejected request must leave the active task untouched.
-    let quit = matches!(req, Request::Quit).then(|| ctl.active.lock().unwrap());
+    let quit = matches!(req, Ok(Request::Quit)).then(|| ctl.active.lock().unwrap());
     let result = if quit.as_deref().is_some_and(Option::is_some) {
         Err(anyhow::anyhow!(
             "Wait for Skyhand to finish the current task"
         ))
     } else {
-        handle(db, ctl, req)
+        req.and_then(|req| handle(db, ctl, req))
     };
     let status = result.unwrap_or_else(|e| Status {
         error: Some(e.to_string()),
@@ -599,6 +876,7 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
             driver: session.driver.clone(),
             held: session.driver.generation(),
             change: None,
+            retired: false,
         });
         // The user started to talk after the queue was checked.
         ctl.set_hold(&active, ctl.held());
@@ -657,6 +935,7 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
         notify(id, &session.task)
     }
     if session.state == "done"
+        && skyhand_core::response::check(&session.task.summary).is_ok()
         && session.settings.voice
         && !session.task.spoken
         // Voice control would hear the result as a command.
@@ -832,9 +1111,12 @@ pub fn serve() -> Result<()> {
                 if (halted && !before)
                     || active
                         .as_ref()
-                        .is_some_and(|a| a.driver.stopped() && a.change.is_none())
+                        .is_some_and(|a| a.driver.stopped() && a.change.is_none() && !a.retired)
                     || watchdog.abandoned()
                 {
+                    if halted {
+                        watchdog.session.microphone(false);
+                    }
                     let _ = stop(&db, &watchdog, &mut active);
                 }
             }
@@ -866,6 +1148,80 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_agent_with_same_version_is_replaced_only_when_idle() {
+        let db = memory();
+        let ctl = Control::default();
+        let status = handle(&db, &ctl, Request::Ping).unwrap();
+        assert!(!status.outdated() && !status.needs_restart().unwrap());
+        let mut old = serde_json::to_value(status).unwrap();
+        old.as_object_mut().unwrap().remove("protocol");
+        old.as_object_mut().unwrap().remove("submitted");
+        let mut legacy: Status = serde_json::from_value(old).unwrap();
+        assert_eq!(legacy.version, VERSION);
+        assert!(legacy.outdated() && legacy.needs_restart().unwrap());
+        let (_, _, id) = running(&db, report());
+        legacy.jobs.push(db.get(id).unwrap());
+        assert!(legacy.outdated());
+        assert!(
+            legacy
+                .needs_restart()
+                .unwrap_err()
+                .to_string()
+                .contains("finish")
+        );
+        legacy.jobs.clear();
+        legacy.protocol = IPC_PROTOCOL + 1;
+        assert!(
+            legacy.needs_restart().is_err(),
+            "Do not downgrade another process"
+        );
+    }
+
+    #[test]
+    fn commands_fail_closed_across_protocols_but_stops_and_probes_survive() {
+        let read = |line: &str| {
+            let (key, msg): (String, Message) = serde_json::from_str(line).unwrap();
+            assert_eq!(key, "fixture");
+            msg.checked()
+        };
+        for req in [
+            Request::Ping,
+            Request::Status,
+            Request::Quit,
+            Request::Stop,
+            Request::Halt,
+        ] {
+            let line = req.encode("fixture").unwrap();
+            assert!(serde_json::from_str::<(String, Request)>(&line).is_ok());
+            assert!(read(&line).is_ok());
+        }
+        for req in [
+            Request::Unlock,
+            Request::Submit {
+                goal: "Find Search".into(),
+                mode: Mode::Guide,
+                commands: true,
+                spoken: false,
+                focus_ms: 0,
+                speech_ms: 0,
+                fallback: None,
+            },
+            Request::Interrupt {
+                target: Target { id: 2, updated: 3 },
+                text: "Use the other button".into(),
+            },
+        ] {
+            let line = req.encode("fixture").unwrap();
+            assert!(serde_json::from_str::<(String, Request)>(&line).is_err());
+            assert!(read(&line).is_ok());
+            let bare = serde_json::to_string(&("fixture", &req)).unwrap();
+            assert!(read(&bare).is_err());
+            let future = serde_json::to_string(&("fixture", (IPC_PROTOCOL + 1, &req))).unwrap();
+            assert!(read(&future).is_err());
+        }
+    }
 
     #[test]
     fn all_unattended_work_waits_for_idle_even_outside_the_inbox() {
@@ -1006,6 +1362,8 @@ mod tests {
             mode: Mode::Control,
             commands: true,
             spoken: true,
+            focus_ms: 0,
+            speech_ms: 0,
             fallback: None,
         };
         let id = handle(&db, &ctl, submit()).unwrap().jobs[0].id;
@@ -1050,6 +1408,7 @@ mod tests {
             driver: driver.clone(),
             held: 0,
             change: None,
+            retired: false,
         });
         let run = ctl.session.begin();
         handle(&db, &ctl, Request::Switch(Mode::Control)).unwrap();
@@ -1104,6 +1463,7 @@ mod tests {
             driver: driver.clone(),
             held: 0,
             change: None,
+            retired: false,
         });
         ctl.session.begin();
         (ctl, driver, id)
@@ -1121,7 +1481,7 @@ mod tests {
     #[test]
     fn talking_holds_input_until_the_words_are_known() {
         let db = memory();
-        let (ctl, driver, _) = running(&db, report());
+        let (ctl, driver, id) = running(&db, report());
         let send = |req| handle(&db, &ctl, req).unwrap().phase;
         assert_eq!(send(Request::Hold), Phase::Interrupted);
         assert!(driver.held());
@@ -1134,7 +1494,10 @@ mod tests {
         send(Request::Hold);
         assert_eq!(send(Request::Release), Phase::Paused);
         assert!(driver.held());
-        assert_eq!(send(Request::Resume), Phase::Thinking);
+        assert_eq!(
+            send(Request::Resume((&db.get(id).unwrap()).into())),
+            Phase::Thinking
+        );
         assert!(!driver.held() && !driver.stopped());
         // “Stop” while on hold.
         send(Request::Hold);
@@ -1152,7 +1515,7 @@ mod tests {
         }
         // The user moves something by hand.
         driver.interrupt(false);
-        handle(&db, &ctl, Request::Resume).unwrap();
+        handle(&db, &ctl, Request::Resume((&db.get(id).unwrap()).into())).unwrap();
         assert!(driver.stopped() && !driver.held());
         let change = ctl.active.lock().unwrap().take().unwrap().change.unwrap();
         let mut task = db.get(id).unwrap().task;
@@ -1166,7 +1529,15 @@ mod tests {
         let db = memory();
         let (ctl, driver, id) = running(&db, report());
         handle(&db, &ctl, Request::Hold).unwrap();
-        handle(&db, &ctl, Request::Interrupt("Use the other one".into())).unwrap();
+        handle(
+            &db,
+            &ctl,
+            Request::Interrupt {
+                target: Target::from(&db.get(id).unwrap()),
+                text: "Use the other one".into(),
+            },
+        )
+        .unwrap();
         assert!(driver.stopped() && !driver.held());
         assert!(matches!(ctl.held(), Hold::No));
         // While it waits for an approval, the correction replaces the request.
@@ -1180,7 +1551,15 @@ mod tests {
         });
         db.checkpoint(id, &task, "approval").unwrap();
         let old = db.get(id).unwrap().updated;
-        handle(&db, &ctl, Request::Interrupt("Don't send it".into())).unwrap();
+        handle(
+            &db,
+            &ctl,
+            Request::Interrupt {
+                target: Target::from(&db.get(id).unwrap()),
+                text: "Don't send it".into(),
+            },
+        )
+        .unwrap();
         let record = db.get(id).unwrap();
         assert_eq!(record.state, "restart");
         assert!(record.task.goal.ends_with("Don't send it") && record.task.held.is_none());
@@ -1203,10 +1582,191 @@ mod tests {
             "paused",
         )
         .unwrap();
-        let refused = handle(&db, &ctl, Request::Interrupt("No".into()));
+        let refused = handle(
+            &db,
+            &ctl,
+            Request::Interrupt {
+                target: Target::from(&db.get(id).unwrap()),
+                text: "No".into(),
+            },
+        );
         assert!(refused.err().unwrap().to_string().contains("whole command"));
     }
 
+    #[test]
+    fn replacing_a_local_command_cannot_stop_other_tasks_or_replay() {
+        let db = memory();
+        let (ctl, driver, id) = running(
+            &db,
+            Task {
+                mode: Mode::Control,
+                brain: COMMANDS.into(),
+                goal: "Open Mail".into(),
+                ..Default::default()
+            },
+        );
+        let queued = db.enqueue(&report()).unwrap();
+        let target = Target::from(&db.get(id).unwrap());
+        let replace = || {
+            handle(
+                &db,
+                &ctl,
+                Request::Replace {
+                    target,
+                    command: Some(("Open Safari".into(), Mode::Control)),
+                    speech_ms: 123,
+                },
+            )
+        };
+        let new_id = replace().unwrap().submitted.unwrap();
+        assert!(driver.stopped());
+        assert!(ctl.active.lock().unwrap().as_ref().unwrap().retired);
+        assert!(replace().is_err());
+        let new = db.get(new_id).unwrap();
+        assert_eq!(new.task.brain, COMMANDS);
+        assert_eq!(new.task.timings.speech_ms, 123);
+        assert_eq!(new.task.goal, "Open Safari");
+        assert_eq!(db.get(queued).unwrap().state, "queued");
+        assert_eq!(db.get(id).unwrap().state, "stopped");
+        assert_eq!(db.list().unwrap().len(), 3);
+    }
+    #[test]
+    fn named_rules_cannot_be_extended_into_model_tasks() {
+        let db = memory();
+        let id = db
+            .enqueue(&Task {
+                goal: PDF_RULE.into(),
+                mode: Mode::Control,
+                ..Default::default()
+            })
+            .unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='running' WHERE id=?", [id])
+            .unwrap();
+        let task = db.get(id).unwrap();
+        assert!(!can_follow(&task));
+        assert!(
+            handle(
+                &db,
+                &Control::default(),
+                Request::Interrupt {
+                    target: (&task).into(),
+                    text: "Use the other folder".into()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(db.get(id).unwrap().updated, task.updated);
+    }
+    #[test]
+    fn replay_or_wrong_target_cannot_redirect_an_active_task() {
+        let db = memory();
+        let (ctl, driver, id) = running(&db, report());
+        let target = Target::from(&db.get(id).unwrap());
+        let other = db.enqueue(&report()).unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='paused' WHERE id=?", [other])
+            .unwrap();
+        let correct = |target| {
+            handle(
+                &db,
+                &ctl,
+                Request::Interrupt {
+                    target,
+                    text: "Use a shorter title".into(),
+                },
+            )
+        };
+        assert!(correct(Target::from(&db.get(other).unwrap())).is_err());
+        assert!(!driver.stopped());
+        let mut job = db.get(id).unwrap().task;
+        job.steps.push("Entered the title".into());
+        db.checkpoint(id, &job, "running").unwrap();
+        assert!(correct(target).is_err());
+        let target = Target::from(&db.get(id).unwrap());
+        handle(&db, &ctl, Request::Compose(target)).unwrap();
+        assert!(driver.held());
+        correct(target).unwrap();
+        assert!(driver.stopped() && !driver.held());
+        assert!(correct(target).is_err());
+        let change = ctl.active.lock().unwrap().take().unwrap().change.unwrap();
+        change.apply(&mut job);
+        assert_eq!(job.steps, ["Entered the title"]);
+        assert_eq!(job.mode, Mode::Ask);
+        assert_eq!(job.goal.matches("User correction").count(), 1);
+        assert_eq!(db.get(other).unwrap().state, "paused");
+    }
+    #[test]
+    fn completed_and_paused_follow_ups_are_revision_bound_and_preserve_history() {
+        let db = memory();
+        let ctl = Control::default();
+        let task = Task {
+            mode: Mode::Guide,
+            steps: vec!["Located the editor".into()],
+            summary: "Previous result".into(),
+            ..report()
+        };
+        let id = db.enqueue(&task).unwrap();
+        let other = db.enqueue(&report()).unwrap();
+        db.conn
+            .execute("UPDATE tasks SET state='paused'", [])
+            .unwrap();
+        for state in ["paused", "done"] {
+            db.conn
+                .execute("UPDATE tasks SET state=? WHERE id=?", (state, id))
+                .unwrap();
+            let target = Target::from(&db.get(id).unwrap());
+            let send = || {
+                handle(
+                    &db,
+                    &ctl,
+                    Request::Interrupt {
+                        target,
+                        text: "Point to the toolbar".into(),
+                    },
+                )
+            };
+            send().unwrap();
+            assert!(send().is_err());
+            let continued = db.get(id).unwrap();
+            assert_eq!(continued.state, "restart");
+            assert_eq!(continued.task.steps, task.steps);
+            assert_eq!(continued.task.mode, Mode::Guide);
+            assert!(continued.task.summary.is_empty());
+            assert_eq!(db.get(other).unwrap().task.goal, report().goal);
+        }
+        db.conn
+            .execute("UPDATE tasks SET state='done' WHERE id=?", [id])
+            .unwrap();
+        db.conn
+            .execute("UPDATE tasks SET updated=0 WHERE id=?", [id])
+            .unwrap();
+        assert!(!can_follow(&db.get(id).unwrap()));
+    }
+    #[test]
+    fn exit_preserves_schedules_and_emergency_stop_closes_the_mic() {
+        let db = memory();
+        let ctl = Control::default();
+        let scheduled = db
+            .enqueue(&Task {
+                unattended: true,
+                ..report()
+            })
+            .unwrap();
+        let interactive = db.enqueue(&report()).unwrap();
+        handle(&db, &ctl, Request::Listening(true)).unwrap();
+        let exited = handle(&db, &ctl, Request::Exit).unwrap();
+        assert!(!exited.activity.microphone);
+        assert_eq!(db.get(interactive).unwrap().state, "stopped");
+        assert_eq!(db.get(scheduled).unwrap().state, "queued");
+        handle(&db, &ctl, Request::Listening(true)).unwrap();
+        let halted = handle(&db, &ctl, Request::Halt).unwrap();
+        assert!(
+            !halted.activity.microphone && !halted.activity.playback && !halted.activity.capture
+        );
+        assert_eq!(db.get(scheduled).unwrap().state, "stopped");
+        assert!(handle(&db, &ctl, Request::Listening(true)).is_err());
+    }
     #[test]
     fn nothing_starts_during_a_hold() {
         let db = memory();
@@ -1221,13 +1781,13 @@ mod tests {
         let id = db.enqueue(&task).unwrap();
         pause().unwrap();
         assert!(matches!(ctl.held(), Hold::Paused(_)));
-        handle(&db, &ctl, Request::Resume).unwrap();
+        handle(&db, &ctl, Request::Resume((&db.get(id).unwrap()).into())).unwrap();
         // The user took the mouse. Idle time alone does not bring it back.
         db.conn
             .execute("UPDATE tasks SET state='paused'", [])
             .unwrap();
         assert!(next_task(&db, 500., 60).unwrap().is_none());
-        handle(&db, &ctl, Request::Resume).unwrap();
+        handle(&db, &ctl, Request::Resume((&db.get(id).unwrap()).into())).unwrap();
         assert_eq!(next_task(&db, 0., 60).unwrap().unwrap().id, id);
         // The app disappeared while the user was talking.
         handle(&db, &ctl, Request::Hold).unwrap();
@@ -1247,6 +1807,8 @@ mod tests {
             mode: Mode::Control,
             commands: true,
             spoken: true,
+            focus_ms: 0,
+            speech_ms: 0,
             fallback: None,
         };
         handle(&db, &ctl, submit).unwrap();

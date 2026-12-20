@@ -1,5 +1,7 @@
 mod capture;
+mod desktop;
 mod vision;
+pub use desktop::Desktop;
 use std::ptr::NonNull;
 
 use anyhow::{Context, Result, ensure};
@@ -13,10 +15,10 @@ use objc2_core_foundation::{
     CGSize, Type,
 };
 use objc2_core_graphics::{
-    CGDisplayBounds, CGMainDisplayID, CGPreflightScreenCaptureAccess, CGWindowListCopyWindowInfo,
-    CGWindowListOption, kCGWindowLayer, kCGWindowOwnerPID,
+    CGDisplayBounds, CGMainDisplayID, CGPreflightScreenCaptureAccess, CGRectContainsRect,
+    CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowLayer, kCGWindowOwnerPID,
 };
-use skyhand_core::{Element, Observation, Policy};
+use skyhand_core::{Element, Observation, Policy, WindowFrame};
 
 pub fn permissions() -> (bool, bool) {
     // SAFETY: AXIsProcessTrusted has no preconditions and does not prompt.
@@ -84,6 +86,30 @@ pub fn frontmost() -> Result<(i32, String)> {
     Ok((app.processIdentifier(), name))
 }
 
+/// AXUIElement implements Hash via the public CFHash API. The same element
+/// can be returned as a different retained object on the next read.
+pub fn front_window() -> Result<u64> {
+    focused_window(|id, _| id)
+}
+
+/// The fast guide poll never walks the focused window's descendants.
+pub fn front_frame() -> Result<(u64, Option<WindowFrame>)> {
+    focused_window(|id, win| (id, window_frame(win)))
+}
+
+fn focused_window<T>(read: impl FnOnce(u64, &AXUIElement) -> T) -> Result<T> {
+    autoreleasepool(|_| {
+        let (pid, _) = frontmost()?;
+        // SAFETY: a running, positive PID, with a bounded timeout on this handle.
+        let ax = unsafe { AXUIElement::new_application(pid) };
+        unsafe { ax.set_messaging_timeout(0.2) };
+        let win = ax_window(&ax).context("No focused window")?;
+        let result = read(crate::window_key(pid as u32, &*win), &win);
+        ensure!(frontmost()?.0 == pid, "Focus changed");
+        Ok(result)
+    })
+}
+
 /// The app that owns the topmost ordinary window, other than Skyhand.
 fn behind() -> Option<Retained<NSRunningApplication>> {
     let windows = CGWindowListCopyWindowInfo(
@@ -140,15 +166,23 @@ pub fn prepare(switch: bool) -> Result<bool> {
 }
 
 pub fn ax_attr(el: &AXUIElement, key: &str) -> Option<CFRetained<CFType>> {
+    attribute(el, key).ok().flatten()
+}
+
+/// A missing optional attribute is normal. A timeout or invalid object means
+/// we did not inspect the entire subtree and cannot safely capture it.
+fn attribute(el: &AXUIElement, key: &str) -> Result<Option<CFRetained<CFType>>> {
     let mut value = std::ptr::null();
     // SAFETY: the output slot is valid until this synchronous call returns.
     let status =
         unsafe { el.copy_attribute_value(&CFString::from_str(key), NonNull::from(&mut value)) };
-    if status != AXError::Success {
-        return None;
+    if matches!(status, AXError::AttributeUnsupported | AXError::NoValue) {
+        return Ok(None);
     }
+    ensure!(status == AXError::Success, "Could not inspect {key}");
+    let value = NonNull::new(value.cast_mut()).context("Empty accessibility attribute")?;
     // SAFETY: the AX Copy rule transfers a +1 reference for non-null results.
-    Some(unsafe { CFRetained::from_raw(NonNull::new(value.cast_mut())?) })
+    Ok(Some(unsafe { CFRetained::from_raw(value) }))
 }
 
 pub fn ax_text(el: &AXUIElement, key: &str) -> String {
@@ -172,7 +206,16 @@ pub fn ax_secure(el: &AXUIElement) -> bool {
 }
 
 fn is_secure(el: &AXUIElement, role: &str) -> bool {
-    if role.contains("Secure") || ax_text(el, "AXSubrole").contains("Secure") {
+    // A normal text field and a secure one can share the same role. Do not
+    // read AXValue when its subrole was unavailable because inspection failed.
+    let protected = match attribute(el, "AXSubrole") {
+        Ok(None) => false,
+        Ok(Some(value)) => value
+            .downcast_ref::<CFString>()
+            .is_none_or(|s| s.to_string().contains("Secure")),
+        Err(_) => true,
+    };
+    if role.contains("Secure") || protected {
         return true;
     }
     role.contains("Text")
@@ -255,13 +298,69 @@ pub fn ax_bounds(el: &AXUIElement) -> Option<CGRect> {
         .then_some(CGRect::new(p, s))
 }
 
-fn tree(root: &AXUIElement, obs: &mut Observation) {
+fn window_frame(win: &AXUIElement) -> Option<WindowFrame> {
+    let rect = ax_bounds(win)?;
+    let display = CGMainDisplayID();
+    let bounds = CGDisplayBounds(display);
+    // The AppKit guide uses the main display. A window spanning displays
+    // has no unique display for translating the guide.
+    Some(WindowFrame {
+        x: rect.origin.x.round() as i32,
+        y: rect.origin.y.round() as i32,
+        w: rect.size.width.round() as u32,
+        h: rect.size.height.round() as u32,
+        display: if CGRectContainsRect(bounds, rect) {
+            u64::from(display)
+        } else {
+            0
+        },
+    })
+}
+
+fn children(
+    node: &AXUIElement,
+    queue: &mut std::collections::VecDeque<CFRetained<AXUIElement>>,
+) -> Result<()> {
+    let Some(value) = attribute(node, "AXChildren")? else {
+        return Ok(());
+    };
+    let children = value
+        .downcast::<CFArray>()
+        .ok()
+        .context("Invalid child list")?;
+    // SAFETY: AXChildren is a CF array of CF objects. Each element is
+    // type checked before using any AXUIElement methods.
+    let children = unsafe { children.cast_unchecked::<CFType>() };
+    let limit = 640 - queue.len();
+    for child in children.iter().take(limit) {
+        queue.push_back(
+            child
+                .downcast::<AXUIElement>()
+                .ok()
+                .context("Invalid child")?,
+        );
+    }
+    ensure!(children.len() <= limit, "Too many controls");
+    Ok(())
+}
+
+fn owned_by(node: &AXUIElement, pid: i32) -> bool {
+    let mut owner = 0;
+    // SAFETY: the PID slot is live until this synchronous call returns.
+    let result = unsafe { node.pid(NonNull::from(&mut owner)) };
+    result == AXError::Success && owner == pid
+}
+
+fn tree(root: &AXUIElement, obs: &mut Observation, owner: Option<i32>) {
     let mut queue = std::collections::VecDeque::new();
     let mut current = Some(root.retain());
     let mut visited = 0;
     while let Some(node) = current {
         visited += 1;
-        if visited > 640 || obs.elements.len() >= 180 {
+        if visited > 640
+            || obs.elements.len() >= 180
+            || owner.is_some_and(|pid| !owned_by(&node, pid))
+        {
             obs.partial = true;
             break;
         }
@@ -298,22 +397,15 @@ fn tree(root: &AXUIElement, obs: &mut Observation) {
                         secure,
                     });
                 }
+            } else if secure {
+                // Even an unfocused field with unknown bounds blocks pixels.
+                obs.partial = true;
             }
-            if !secure
-                && let Some(children) =
-                    ax_attr(&node, "AXChildren").and_then(|a| a.downcast::<CFArray>().ok())
-            {
-                // SAFETY: AXChildren is a CF array of CF objects. Each element
-                // is type checked before using any AXUIElement methods.
-                let children = unsafe { children.cast_unchecked::<CFType>() };
-                obs.partial |= children.len() > 640 - queue.len();
-                queue.extend(
-                    children
-                        .iter()
-                        .take(640 - queue.len())
-                        .filter_map(|v| v.downcast::<AXUIElement>().ok()),
-                );
+            if !secure && children(&node, &mut queue).is_err() {
+                obs.partial = true;
             }
+        } else {
+            obs.partial = true;
         }
         current = queue.pop_front();
     }
@@ -334,11 +426,14 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
             .context("Cannot read the focused window. Check Accessibility permission.")?;
         let title = ax_text(&win, "AXTitle");
         ensure!(policy.allows(&app, &title), "This window is protected");
-        let focus =
-            ax_attr(&ax, "AXFocusedUIElement").and_then(|v| v.downcast::<AXUIElement>().ok());
-        let secure = focus.as_deref().is_some_and(ax_secure);
+        let focus = attribute(&ax, "AXFocusedUIElement")?;
+        let secure = focus
+            .as_deref()
+            .is_some_and(|value| value.downcast_ref::<AXUIElement>().is_none_or(ax_secure));
         let display = CGDisplayBounds(CGMainDisplayID());
         let mut obs = Observation {
+            window: crate::window_key(pid as u32, &*win),
+            frame: window_frame(&win),
             app,
             title,
             secure,
@@ -346,15 +441,21 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
             height: display.size.height as u32,
             ..Default::default()
         };
-        tree(&win, &mut obs);
+        tree(&win, &mut obs, None);
+        ensure!(
+            obs.frame == window_frame(&win),
+            "Window moved during inspection"
+        );
         if pixels {
-            ensure!(
-                !obs.secure && !obs.elements.iter().any(|e| e.secure),
-                "Secure field in this window. Capture denied."
-            );
+            crate::allow_capture(&obs)?;
             let frame = ax_bounds(&win).context("Window bounds unavailable")?;
             let (w, h) = crate::compact_size(obs.width, obs.height);
             let image = capture::capture(pid, frame, &obs.title, w, h)?;
+            crate::recheck_capture(&obs, policy)?;
+            ensure!(
+                ax_bounds(&win).is_some_and(|now| capture::same_frame(frame, now)),
+                "Window moved during capture"
+            );
             if obs.elements.iter().filter(|e| !e.label.is_empty()).count() < 6 {
                 let _ = vision::recognize(&image, &mut obs);
             }

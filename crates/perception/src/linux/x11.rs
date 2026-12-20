@@ -1,11 +1,13 @@
 //! Bind the focused X11 client to a local process using XRes. Neither
 //! WM_CLASS nor _NET_WM_PID is reliable proof of process identity.
 use anyhow::{Context, Result, ensure};
+use skyhand_core::WindowFrame;
 use std::{env, fs};
 use x11rb::{
     connection::Connection,
     protocol::{
         composite::{ConnectionExt as _, Redirect},
+        randr::ConnectionExt as _,
         res::{ClientIdMask, ClientIdSpec, ConnectionExt as _},
         xproto::*,
     },
@@ -76,6 +78,51 @@ impl Display {
 
     pub fn root(&self) -> &Screen {
         &self.conn.setup().roots[self.screen]
+    }
+
+    pub(super) fn frame(&self, win: &WindowInfo) -> WindowFrame {
+        WindowFrame {
+            x: win.origin.0,
+            y: win.origin.1,
+            w: win.size.0.into(),
+            h: win.size.1.into(),
+            display: self.monitor(win).unwrap_or(0),
+        }
+    }
+
+    /// X11 can present several monitors as one screen. Require RandR 1.5
+    /// and an unambiguous physical output before moving a guide.
+    fn monitor(&self, win: &WindowInfo) -> Option<u64> {
+        let version = self.conn.randr_query_version(1, 5).ok()?.reply().ok()?;
+        if (version.major_version, version.minor_version) < (1, 5) {
+            return None;
+        }
+        let root = self.root().root;
+        let reply = self
+            .conn
+            .randr_get_monitors(root, true)
+            .ok()?
+            .reply()
+            .ok()?;
+        let (x, y) = win.origin;
+        let mut matching = reply.monitors.iter().filter(|m| {
+            let (left, top) = (i32::from(m.x), i32::from(m.y));
+            x >= left
+                && y >= top
+                && x + i32::from(win.size.0) <= left + i32::from(m.width)
+                && y + i32::from(win.size.1) <= top + i32::from(m.height)
+        });
+        let m = matching.next()?;
+        let [output] = m.outputs.as_slice() else {
+            return None;
+        };
+        if matching.next().is_some() {
+            return None;
+        }
+        Some(crate::window_key(
+            root,
+            (output, m.name, m.x, m.y, m.width, m.height),
+        ))
     }
 
     /// The server vouches for the process ID. Only the kernel names the binary.

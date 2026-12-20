@@ -98,7 +98,20 @@ pub fn control(
     finished: fn(&str) -> bool,
     hear: impl FnMut(Voice),
 ) -> Result<()> {
-    let live = Live::new(options.sensitivity, windows(600), finished, hear);
+    control_stream(stop, options, finished, hear, None)
+}
+/// An optional nonblocking sink for explicitly authorized, resampled 16 kHz
+/// mono sound. Dictation never shares this path.
+pub type Stream = Option<Box<dyn FnMut(&[f32]) + Send>>;
+pub fn control_stream(
+    stop: &AtomicBool,
+    options: &Options,
+    finished: fn(&str) -> bool,
+    hear: impl FnMut(Voice),
+    stream: Stream,
+) -> Result<()> {
+    let mut live = Live::new(options.sensitivity, windows(600), finished, hear);
+    live.stream = stream;
     listen(stop, options, HINT, false, live)
 }
 
@@ -203,6 +216,11 @@ fn follow(
                     resampler.push(&chunk, &mut pending);
                     let (whole, rest) = pending.as_chunks::<WINDOW>();
                     for window in whole {
+                        if let Some(stream) = &mut live.stream
+                            && !stop.load(Ordering::Acquire)
+                        {
+                            stream(window);
+                        }
                         live.sound(window, detector.speech(window)?)?;
                     }
                     pending = rest.to_vec();
@@ -241,6 +259,7 @@ struct Pass {
 /// again. That gives live words, and often the final ones before the pause is
 /// over.
 struct Live<F> {
+    stream: Stream,
     hear: F,
     /// How likely speech has to be.
     limit: f32,
@@ -273,6 +292,7 @@ impl<F: FnMut(Voice)> Live<F> {
     fn new(sensitivity: f32, pause: usize, finished: fn(&str) -> bool, hear: F) -> Self {
         Self {
             hear,
+            stream: None,
             limit: (1. - sensitivity).clamp(0.2, 0.9),
             pause,
             finished,

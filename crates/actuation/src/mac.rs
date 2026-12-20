@@ -2,13 +2,16 @@ use anyhow::{Context, Result, bail, ensure};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFRetained, CFString, CGPoint};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags as Flags, CGEventSource, CGEventSourceStateID,
+    CGError, CGEvent, CGEventField, CGEventFlags as Flags, CGEventSource, CGEventSourceStateID,
     CGEventTapLocation, CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGScrollEventUnit,
     CGWarpMouseCursorPosition,
 };
 use skyhand_core::{Action, Element, Observation};
 use skyhand_perception::{ax_attr, ax_bounds, ax_label, ax_secure, ax_text, ax_window, frontmost};
-use std::ptr::NonNull;
+use std::{
+    ptr::NonNull,
+    time::{Duration, Instant},
+};
 
 mod monitor;
 pub use monitor::{monitor, monitoring_permission};
@@ -192,7 +195,66 @@ fn hit_test(point: CGPoint) -> Result<CFRetained<AXUIElement>> {
     Ok(hit)
 }
 
-fn click(obs: &Observation, el: &Element, check: Gate, before_pixel: Gate) -> Result<()> {
+/// Generate a bounded path only between a live pointer and a verified control.
+/// The callback is responsible for waiting, checking the previous position and
+/// applying the new one. An interrupted path never jumps to its end.
+fn glide(
+    start: CGPoint,
+    end: CGPoint,
+    speed: f32,
+    mut move_at: impl FnMut(Duration, CGPoint, CGPoint) -> Result<()>,
+) -> Result<()> {
+    let (dx, dy) = (end.x - start.x, end.y - start.y);
+    let distance = dx.hypot(dy);
+    if distance < 0.5 {
+        return Ok(());
+    }
+    let duration = (distance / 1800.).clamp(0.08, 0.42) / f64::from(speed);
+    let frames = (duration * 60.).ceil() as u32;
+    let mut previous = start;
+    for i in 1..=frames {
+        let t = f64::from(i) / f64::from(frames);
+        let eased = t * t * (3. - 2. * t);
+        let next = CGPoint::new(start.x + eased * dx, start.y + eased * dy);
+        move_at(Duration::from_secs_f64(t * duration), previous, next)?;
+        previous = next;
+    }
+    Ok(())
+}
+
+fn pointer() -> Result<CGPoint> {
+    Ok(CGEvent::location(Some(
+        &*CGEvent::new(None).context("No pointer")?,
+    )))
+}
+
+fn released_at(expected: CGPoint) -> Result<()> {
+    let state = CGEventSourceStateID::CombinedSessionState;
+    ensure!(
+        ![
+            CGMouseButton::Left,
+            CGMouseButton::Right,
+            CGMouseButton::Center
+        ]
+        .iter()
+        .any(|&button| CGEventSource::button_state(state, button)),
+        "A mouse button is held"
+    );
+    let actual = pointer()?;
+    ensure!(
+        (actual.x - expected.x).abs() <= 1. && (actual.y - expected.y).abs() <= 1.,
+        "Pointer moved during the approach"
+    );
+    Ok(())
+}
+
+fn click(
+    obs: &Observation,
+    el: &Element,
+    check: Gate,
+    before_pixel: Gate,
+    speed: Option<f32>,
+) -> Result<()> {
     let (x, y) = el.center();
     ensure!(
         (x as u32) < obs.width && (y as u32) < obs.height,
@@ -226,12 +288,71 @@ fn click(obs: &Observation, el: &Element, check: Gate, before_pixel: Gate) -> Re
             _ => bail!("AXPress failed {result:?}"),
         }
     }
+    // OCR coordinates alone cannot establish that the same native control
+    // remains under the destination throughout an animation.
+    let pace = speed.filter(|_| el.role != "OCR");
+    let verify = || -> Result<()> {
+        check()?;
+        ensure!(
+            obs.window != 0 && skyhand_perception::front_window()? == obs.window,
+            "Focused window changed"
+        );
+        ensure!(
+            hit_test(point)? == hit
+                && !ax_secure(&target)
+                && ax_text(&target, "AXRole") == el.role
+                && ax_label(&target) == el.label,
+            "Pointer target changed"
+        );
+        let bounds = ax_bounds(&target).context("Control bounds unavailable")?;
+        ensure!(
+            (
+                bounds.origin.x.round() as i32,
+                bounds.origin.y.round() as i32,
+                bounds.size.width.round() as u32,
+                bounds.size.height.round() as u32
+            ) == (el.x, el.y, el.w, el.h),
+            "Control moved"
+        );
+        Ok(())
+    };
+    if let Some(speed) = pace {
+        let start = pointer()?;
+        ensure!(
+            (0.0..f64::from(obs.width)).contains(&start.x)
+                && (0.0..f64::from(obs.height)).contains(&start.y),
+            "Move the pointer to the primary display"
+        );
+        let began = Instant::now();
+        glide(start, point, speed, |due, previous, next| {
+            std::thread::sleep(due.saturating_sub(began.elapsed()));
+            verify()?;
+            released_at(previous)?;
+            ensure!(
+                began.elapsed() < Duration::from_secs(3),
+                "Pointer movement timed out"
+            );
+            gate(check, before_pixel)?;
+            // Warping does not post mouse-move or drag events to apps under
+            // the path. The user's mouse remains connected throughout.
+            ensure!(
+                CGWarpMouseCursorPosition(next) == CGError::Success,
+                "Cannot move pointer"
+            );
+            Ok(())
+        })?;
+    }
     let down =
         CGEvent::new_mouse_event(None, CGEventType::LeftMouseDown, point, CGMouseButton::Left)
             .context("Cannot create mouse press")?;
     let up = CGEvent::new_mouse_event(None, CGEventType::LeftMouseUp, point, CGMouseButton::Left)
         .context("Cannot create mouse release")?;
-    ensure!(hit_test(point)? == hit, "Pointer target changed");
+    if pace.is_some() {
+        verify()?;
+        released_at(point)?;
+    } else {
+        ensure!(hit_test(point)? == hit, "Pointer target changed");
+    }
     live_app(obs)?;
     gate(check, before_pixel)?;
     post(&down);
@@ -244,6 +365,7 @@ pub(crate) fn dispatch(
     obs: &Observation,
     check: Gate,
     before_pixel: Gate,
+    speed: Option<f32>,
 ) -> Result<()> {
     let guarded = || {
         check()?;
@@ -272,7 +394,7 @@ pub(crate) fn dispatch(
             ensure!(status.success(), "Could not open the web browser");
             Ok(())
         }
-        Action::Click { id } => click(obs, obs.element(*id)?, check, before_pixel),
+        Action::Click { id } => click(obs, obs.element(*id)?, check, before_pixel, speed),
         Action::TypeText { text } => type_text(obs, text, check, before_pixel),
         Action::Key { key } => {
             let (code, flags) = shortcut(key)?;
@@ -311,6 +433,40 @@ pub(crate) fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_is_bounded_monotonic_and_interruptible() {
+        let start = CGPoint::new(80., 640.);
+        let end = CGPoint::new(930., 127.);
+        let duration = |speed| {
+            let mut last = start;
+            let mut elapsed = Duration::ZERO;
+            glide(start, end, speed, |due, prev, next| {
+                assert_eq!(prev, last);
+                assert!(next.x >= prev.x && next.x <= end.x);
+                assert!(next.y <= prev.y && next.y >= end.y);
+                assert!(due > elapsed && due - elapsed <= Duration::from_millis(17));
+                last = next;
+                elapsed = due;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(last, end);
+            elapsed
+        };
+        assert!(duration(0.5) > duration(2.));
+        assert!(duration(0.25) < Duration::from_secs(2));
+        let mut moves = Vec::new();
+        let result = glide(start, end, 1., |_, _, position| {
+            ensure!(moves.len() < 2, "Another driver took control");
+            moves.push(position);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(moves.len(), 2);
+        assert!(!moves.contains(&end));
+        glide(start, start, 1., |_, _, _| panic!("Already there")).unwrap();
+    }
 
     #[test]
     fn shortcuts_are_constrained() {

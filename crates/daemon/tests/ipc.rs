@@ -59,7 +59,7 @@ fn ask(dir: &Path, req: Request) -> Status {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    writeln!(stream, "{}", serde_json::to_string(&(key, req)).unwrap()).unwrap();
+    writeln!(stream, "{}", req.encode(&key).unwrap()).unwrap();
     serde_json::from_reader(stream).unwrap()
 }
 
@@ -72,6 +72,8 @@ fn an_emergency_stop_survives_a_killed_agent() {
         mode: Mode::Guide,
         commands: true,
         spoken: false,
+        focus_ms: 0,
+        speech_ms: 0,
         fallback: None,
     };
     let first = start(&dir);

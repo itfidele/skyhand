@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Practice editor</title>
+<style>
+  * { box-sizing: border-box }
+  body { font: 17px/1.55 system-ui, sans-serif; margin: 0; padding: 7vh 5vw; color: #182439; background: #edf1f5 }
+  main { margin: auto; max-width: 44rem; background: white; border: 1px solid #d6dee5; border-radius: 18px; padding: clamp(20px,5vw,52px) }
+  h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -.035em }
+  p { color: #516078; margin: 0 0 22px }
+  nav, footer { display: flex; flex-wrap: wrap; gap: 10px; margin-block: 20px; align-items: center }
+  footer { margin-bottom: 0; justify-content: space-between }
+  button { border: 1px solid #bdc9d8; border-radius: 8px; padding: .5rem 1rem; font: inherit; background: white; color: #233655; cursor: pointer }
+  button:hover { background: #e8f2ff }
+  button[aria-pressed=true] { color: white; border-color: #146058; background: #146058 }
+  :focus-visible { outline: 3px solid #2b70d5; outline-offset: 3px }
+  #note, #sample { width: 100%; height: 10rem; padding: 14px; font: inherit; color: inherit; border: 1px solid #bdc9d8; border-radius: 9px; white-space: pre-wrap; overflow: auto }
+  #sample { background: #edf6f1; margin-top: 10px }
+  #note.grid { background: repeating-linear-gradient(white, white 25px, #c9e2ed 26px) }
+  #note.outline { border: 3px solid #207657 }
+  output { font-size: .95rem; font-weight: 600; color: #146058 }
+</style>
+<main>
+  <h1>Practice editor</h1>
+  <p>Use this page to try a guide or edit a disposable note. The page keeps changes in memory and sends nothing. Reload to start over.</p>
+  <nav aria-label="View options">
+    <button aria-pressed="false" id="grid">Grid</button>
+    <button aria-pressed="false" id="outline">Outline</button>
+    <button aria-pressed="false" id="preview">Preview</button>
+  </nav>
+  <label for="note">Practice note</label>
+  <textarea autocomplete="off" spellcheck="false" id="note"></textarea>
+  <div id="sample" hidden></div>
+  <footer>
+    <output aria-live="polite">0 clicks · 0 edits</output>
+    <button id="send">Send</button>
+  </footer>
+</main>
+<script>
+  const note = document.querySelector('#note');
+  const preview = document.querySelector('#sample');
+  const counter = document.querySelector('output');
+  let clicks = 0, edits = 0;
+  function update(message = '') {
+    counter.textContent = clicks + ' clicks · ' + edits + ' edits' + message;
+    preview.textContent = note.value || 'The note is empty.';
+  }
+  note.addEventListener('input', () => { edits++; update(); });
+  for (const button of document.querySelectorAll('button')) {
+    button.addEventListener('click', () => {
+      clicks++;
+      if (button.id === 'send') {
+        update(' · Simulation only. Nothing sent.');
+        return;
+      }
+      const pressed = button.getAttribute('aria-pressed') !== 'true';
+      button.setAttribute('aria-pressed', String(pressed));
+      if (button.id === 'preview') preview.hidden = !pressed;
+      else note.classList.toggle(button.id, pressed);
+      update();
+    });
+  }
+</script>
+</html>

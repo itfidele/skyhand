@@ -1,6 +1,6 @@
 //! An override-redirect X11 window, shaped to the visible marks. Its input
 //! region is empty, so the pointer and clicks pass straight through.
-use super::{Mark, arrived};
+use super::{Drawing, Link, Mark, arrived};
 use anyhow::{Context, Result, ensure};
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics,
@@ -126,6 +126,76 @@ struct Frame {
 }
 
 impl Frame {
+    fn tutorial(scene: super::drawing::Scene, scale: f64, width: i32, height: i32) -> Result<Self> {
+        let px = |v: i32| (f64::from(v) * scale).round() as i32;
+        let [l, t, w, h] = scene.label;
+        let (mut left, mut top, mut right, mut bottom) = (l, t, l + w, t + h);
+        for &[x, y] in scene.strokes.iter().flatten() {
+            left = left.min(x - px(4)).max(0);
+            top = top.min(y - px(4)).max(0);
+            right = right.max(x + px(4)).min(width);
+            bottom = bottom.max(y + px(4)).min(height);
+        }
+        let (width, height) = (right - left, bottom - top);
+        ensure!(
+            i64::from(width) * i64::from(height) <= 36_000_000,
+            "Tutorial target too large"
+        );
+        let row = (width as usize).div_ceil(32) * 4;
+        let mut frame = Self {
+            origin: (left, top),
+            size: (width, height),
+            pixels: vec![0; (width * height * 4) as usize],
+            mask: vec![0; row * height as usize],
+        };
+        let mut paint = |x: i32, y: i32, [r, g, b]: Rgb| {
+            let (x, y) = (x - left, y - top);
+            if (0..width).contains(&x) && (0..height).contains(&y) {
+                let i = ((y * width + x) * 4) as usize;
+                frame.pixels[i..i + 4].copy_from_slice(&[b, g, r, 0]);
+                frame.mask[y as usize * row + x as usize / 8] |= 1 << (x % 8);
+            }
+        };
+        for (radius, color) in [(px(3), NAVY), (px(3) / 2, LIME)] {
+            for pair in scene.strokes.iter().flat_map(|line| line.windows(2)) {
+                let [x, y] = pair[0];
+                let [dx, dy] = [pair[1][0] - x, pair[1][1] - y];
+                let n = dx.abs().max(dy.abs()).max(1);
+                for i in 0..=n {
+                    let (a, b) = (x + i * dx / n, y + i * dy / n);
+                    for v in -radius..=radius {
+                        for u in -radius..=radius {
+                            if v * v + u * u <= radius * radius {
+                                paint(a + u, b + v, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let lines: Vec<_> = scene
+            .lines
+            .iter()
+            .map(|s| Caption::render(s, scale, w - px(16)))
+            .collect();
+        let radius = px(12);
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x - x.clamp(radius, w - radius);
+                let dy = y - y.clamp(radius, h - radius);
+                if dx * dx + dy * dy > radius * radius {
+                    continue;
+                }
+                let line = (y - px(8)).div_euclid(px(20));
+                let alpha = lines.get(line as usize).map_or(0, |c| {
+                    c.at(x - (w - c.width) / 2, y - px(8) - line * px(20))
+                });
+                paint(x + l, y + t, blend(scene.background, scene.text, alpha));
+            }
+        }
+        Ok(frame)
+    }
+
     fn draw(
         target: (i32, i32),
         screen: i32,
@@ -220,16 +290,6 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
             && (0..height).contains(&mark.y),
         "Target outside display"
     );
-    ensure!(
-        screen.root_depth == 24
-            && setup.image_byte_order == ImageOrder::LSB_FIRST
-            && setup.bitmap_format_bit_order == ImageOrder::LSB_FIRST
-            && setup.bitmap_format_scanline_pad == 32,
-        "Unsupported X11 pixel format"
-    );
-    conn.shape_query_version()?
-        .reply()
-        .context("The X11 SHAPE extension is required")?;
     let scale = scale(&conn);
     let limit = (((WIDTH - 60) as f64) * scale) as i32;
     let caption = Caption::render(&mark.caption, scale, limit.min(width - 60));
@@ -242,6 +302,69 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
     let start = conn.query_pointer(screen.root)?.reply()?;
     let start = (i32::from(start.root_x), i32::from(start.root_y));
     let first = Frame::draw(start, width, scale, &blank, None);
+    display(&conn, screen, &first, |show| {
+        let began = Instant::now();
+        let mut acknowledged = false;
+        loop {
+            let elapsed = began.elapsed().as_secs_f64();
+            let t = (elapsed / mark.duration()).min(1.);
+            let ease = t * t * (3. - 2. * t);
+            let between =
+                |a: i32, b: i32| (f64::from(a) * (1. - ease) + f64::from(b) * ease).round() as i32;
+            let point = (between(start.0, mark.x), between(start.1, mark.y));
+            let pulse = (t >= 1.).then_some(elapsed - mark.duration());
+            show(&Frame::draw(point, width, scale, &caption, pulse))?;
+            if t >= 1. && !acknowledged {
+                arrived()?;
+                acknowledged = true;
+            }
+            if elapsed > mark.duration() + 2.6 {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    })
+}
+
+pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
+    let (conn, index) = x11rb::connect(None).context("An X11 display is required")?;
+    let screen = &conn.setup().roots[index];
+    let (w, h) = (
+        i32::from(screen.width_in_pixels),
+        i32::from(screen.height_in_pixels),
+    );
+    let scale = scale(&conn);
+    let scene = drawing.layout(w, h, scale)?;
+    let frame = Frame::tutorial(scene, scale, w, h)?;
+    link.verify_position()?;
+    display(&conn, screen, &frame, |_| {
+        arrived()?;
+        while link.alive() {
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        Ok(())
+    })
+}
+
+type Show<'a> = dyn Fn(&Frame) -> Result<()> + 'a;
+
+fn display(
+    conn: &RustConnection,
+    screen: &Screen,
+    first: &Frame,
+    run: impl FnOnce(&Show<'_>) -> Result<()>,
+) -> Result<()> {
+    let setup = conn.setup();
+    ensure!(
+        screen.root_depth == 24
+            && setup.image_byte_order == ImageOrder::LSB_FIRST
+            && setup.bitmap_format_bit_order == ImageOrder::LSB_FIRST
+            && setup.bitmap_format_scanline_pad == 32,
+        "Unsupported X11 pixel format"
+    );
+    conn.shape_query_version()?
+        .reply()
+        .context("The X11 SHAPE extension is required")?;
     let size = (first.size.0 as u16, first.size.1 as u16);
     let (window, mask) = (conn.generate_id()?, conn.generate_id()?);
     let (gc, mask_gc) = (conn.generate_id()?, conn.generate_id()?);
@@ -290,18 +413,22 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         // A request holds 256 KiB without BIG-REQUESTS. Send a few rows at a time.
         let stride = frame.size.0 as usize * 4;
         let rows = (200 * 1024 / stride).max(1);
-        conn.put_image(
-            ImageFormat::XY_BITMAP,
-            mask,
-            mask_gc,
-            size.0,
-            size.1,
-            0,
-            0,
-            0,
-            1,
-            &frame.mask,
-        )?;
+        let mask_stride = (frame.size.0 as usize).div_ceil(32) * 4;
+        let mask_rows = (200 * 1024 / mask_stride).max(1);
+        for (i, part) in frame.mask.chunks(mask_rows * mask_stride).enumerate() {
+            conn.put_image(
+                ImageFormat::XY_BITMAP,
+                mask,
+                mask_gc,
+                size.0,
+                (part.len() / mask_stride) as u16,
+                0,
+                (i * mask_rows) as i16,
+                0,
+                1,
+                part,
+            )?;
+        }
         conn.shape_mask(SO::SET, SK::BOUNDING, window, 0, 0, mask)?;
         let place = ConfigureWindowAux::new()
             .x(frame.origin.0)
@@ -334,28 +461,9 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         Ok(())
     };
     conn.map_window(window)?.check()?;
-    show(&first)?;
+    show(first)?;
 
-    let began = Instant::now();
-    let mut acknowledged = false;
-    loop {
-        let elapsed = began.elapsed().as_secs_f64();
-        let t = (elapsed / mark.duration()).min(1.);
-        let ease = t * t * (3. - 2. * t);
-        let between =
-            |a: i32, b: i32| (f64::from(a) * (1. - ease) + f64::from(b) * ease).round() as i32;
-        let point = (between(start.0, mark.x), between(start.1, mark.y));
-        let pulse = (t >= 1.).then_some(elapsed - mark.duration());
-        show(&Frame::draw(point, width, scale, &caption, pulse))?;
-        if t >= 1. && !acknowledged {
-            arrived()?;
-            acknowledged = true;
-        }
-        if elapsed > mark.duration() + 2.6 {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(12));
-    }
+    run(&show)
 }
 
 #[cfg(test)]

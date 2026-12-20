@@ -39,6 +39,11 @@ pub fn definitions() -> Value {
             vec![("id", "integer"), ("caption", "string")],
         ),
         (
+            "annotate",
+            "Teach with ordered visible controls. Give 1-12 steps with id, caption and shape (circle, arrow, rectangle). Pass {} for default style or choose text and background colors.",
+            vec![("steps", "array"), ("style", "object")],
+        ),
+        (
             "click",
             "Press the numbered control.",
             vec![("id", "integer")],
@@ -98,6 +103,9 @@ pub fn definitions() -> Value {
         let mut props = json!({});
         for (key, ty) in &fields {
             props[key] = json!({"type":ty});
+            if *ty == "array" {
+                props[key]["items"] = json!({"type":"object"});
+            }
         }
         tools.push(json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":fields.iter().map(|f|f.0).collect::<Vec<_>>(),"additionalProperties":false}}));
     }
@@ -141,6 +149,7 @@ pub fn rpc(service: &mut dyn Tools, request: Value) -> Option<Value> {
                         v.get(k).is_some_and(match f["type"].as_str() {
                             Some("integer") => Value::is_i64,
                             Some("object") => Value::is_object,
+                            Some("array") => Value::is_array,
                             _ => Value::is_string,
                         })
                     })
@@ -255,7 +264,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            16
+            17
         );
         req["method"] = json!("tools/call");
         req["params"] = json!({"name":"click","arguments":{"id":1,"approved":true}});

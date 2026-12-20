@@ -413,7 +413,7 @@ pub fn spoken(heard: &str) -> Spoken {
         return Spoken::Run(text, Mode::Ask);
     }
     // “Computer, find a flight” is a request. “Find Search” names a control.
-    if !called && strip(&lower, POINTERS).is_some() {
+    if !called && (strip(&lower, POINTERS).is_some() || drawing(&lower)) {
         return Spoken::Run(text, Mode::Guide);
     }
     if acts(&lower) {
@@ -430,7 +430,7 @@ pub fn spoken(heard: &str) -> Spoken {
 }
 
 /// Remove a leading “Computer” or “Skyhand” and report whether it was there.
-fn addressed(heard: &str) -> (&str, bool) {
+pub fn addressed(heard: &str) -> (&str, bool) {
     let lower = heard.to_ascii_lowercase();
     let rest = strip(&lower, &["hey ", "hey, ", "okay ", "okay, "]).unwrap_or(&lower);
     match strip(rest, &["computer", "skyhand", "sky hand"]) {
@@ -531,6 +531,61 @@ fn unquote(text: &str) -> Option<&str> {
         .or_else(|| text.strip_prefix('“').and_then(|s| s.strip_suffix('”')))
 }
 
+fn drawing(text: &str) -> bool {
+    strip(
+        text,
+        &[
+            "circle ",
+            "draw a circle around ",
+            "box ",
+            "draw a rectangle around ",
+            "draw an arrow to ",
+            "underline ",
+            "guide me through ",
+        ],
+    )
+    .is_some()
+}
+
+fn tutorial(lower: &str, obs: &Observation) -> Result<Action> {
+    use skyhand_core::annotation::{Shape, Step};
+    let items = lower
+        .trim_end_matches(['.', '?'])
+        .strip_prefix("guide me through ")
+        .unwrap_or(lower.trim_end_matches(['.', '?']));
+    let mut steps = Vec::new();
+    for item in items.split(" then ") {
+        let item = item.trim().trim_end_matches(',');
+        let (shape, name) = if let Some(name) = strip(item, &["box ", "draw a rectangle around "]) {
+            (Shape::Rectangle, name)
+        } else if let Some(name) = item.strip_prefix("draw an arrow to ") {
+            (Shape::Arrow, name)
+        } else if let Some(name) = item.strip_prefix("underline ") {
+            (
+                Shape::Path {
+                    points: vec![[0, 100], [100, 100]],
+                },
+                name,
+            )
+        } else {
+            (
+                Shape::Circle,
+                strip(item, &["circle ", "draw a circle around "]).unwrap_or(item),
+            )
+        };
+        let el = target(obs, name, Intent::Point)?;
+        steps.push(Step {
+            id: el.id,
+            caption: el.label.trim().chars().take(110).collect(),
+            shape,
+        });
+    }
+    Ok(Action::Annotate {
+        steps,
+        style: Default::default(),
+    })
+}
+
 pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
     let (goal, lower) = command(task)?;
     // The runtime records an approved mutation before asking for the next step.
@@ -555,6 +610,7 @@ pub fn next(task: &Task, obs: &Observation) -> Result<Action> {
         Mode::Ask => Action::Done {
             summary: answer(obs, &lower)?,
         },
+        Mode::Guide if drawing(&lower) => tutorial(&lower, obs)?,
         Mode::Guide => {
             let name = strip(&lower, POINTERS)
                 .unwrap_or(&lower)
@@ -819,6 +875,23 @@ mod tests {
         )
     }
 
+    #[test]
+    fn local_tutorial_selects_only_known_controls_and_never_clicks() {
+        let obs = screen();
+        let text = "Circle Search then box Settings then draw an arrow to Save";
+        let Action::Annotate { steps, .. } = command(Mode::Guide, text, &obs).unwrap() else {
+            panic!("missing steps")
+        };
+        assert_eq!(
+            steps.iter().map(|step| step.id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(matches!(spoken(text), Spoken::Run(_, Mode::Guide)));
+        assert!(command(Mode::Ask, text, &obs).is_err());
+        assert!(command(Mode::Control, text, &obs).is_err());
+        assert!(command(Mode::Guide, "Circle Search then click Save", &obs).is_err());
+        assert!(command(Mode::Guide, "Underline missing", &obs).is_err());
+    }
     #[test]
     fn point_uses_only_exact_names_and_never_mutates() {
         let obs = screen();

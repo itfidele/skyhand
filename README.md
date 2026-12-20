@@ -27,9 +27,13 @@ Type `Find Search` and Skyhand points to the search control in your active
 window. Switch from **Ask** to **Control** and enter `Click Search` to have
 Skyhand click it for you.
 
-**Built-in commands work offline, one instruction at a time.** You can start
+**Built-in commands work offline.** You can start
 without an account, API key, or model download. Add on-device dictation to
 speak your commands, or connect a local or cloud model for multi-step tasks.
+
+The current source also includes [interactive sessions](docs/interactive-sessions.md).
+Switch between speech and typing, walk through a numbered tutorial or try
+optional live guidance. Build from source to try changes awaiting release.
 
 <p align="center">
   <a href="assets/screenshots/new-task.png">
@@ -100,6 +104,7 @@ If more than one control still matches, Skyhand stops.
 | Ask | `What can I click?` | List the controls in the window. |
 | Ask | `Where is Search?` | Say where a control is on the screen. |
 | Guide | `Find Save` or `Point to Settings` | Highlight a control without clicking. |
+| Guide | `Circle Search then box Settings then draw an arrow to Save` | Show a numbered tutorial using three visible controls. |
 | Control | `Click Search` | Click a matching control. |
 | Control | `Focus Name` | Focus an editable field named Name. |
 | Control | `Type quarterly report` | Enter plain text in the focused field. |
@@ -123,8 +128,15 @@ need a [model](#connect-a-model).
 
 ### Stop or take over
 
+With Skyhand running, **Ctrl Shift Space** opens a session. Press it again,
+press **Escape twice** within half a second, or choose **Exit** to
+end interactive work and close the microphone, live sharing and guides.
+Scheduled work stays separate. Change the shortcut in **Settings → Interactive
+sessions**. Global shortcuts need a working keyboard listener and also reach
+the foreground app.
+
 Moving the mouse or pressing a key pauses Control. A paused task can resume
-when you go idle. **Stop** on the floating bar and **Stop all** in the tray
+when you go idle. **Stop all** on the floating bar or in the tray
 cancel active and pending work, including tasks awaiting approval. Stop does not
 wait for a slow model. It cannot undo an action already sent to the operating
 system. To prevent future runs, remove the rule in **Schedules**.
@@ -157,10 +169,10 @@ find **Voice input** and choose **Download model** (about 61 MB). You can also
 choose a microphone there, and how easily it picks up your voice.
 
 **Voice control** runs each command as you say it, in the app you are using.
-Turn it on in **New task** or with the microphone on the floating bar. It needs
-**Accessibility**, **Input Monitoring**, and **Microphone** access. The bar shows
-your words as you speak, then the result. Turning it on selects **Control**.
-Turning it off returns to the mode you had before.
+Turn it on in **New task** or with the microphone on the floating bar. It uses
+**Accessibility** and **Microphone** access. **Control** also needs **Input
+Monitoring**. Turning voice control on or off keeps your chosen mode. Select
+**Control** explicitly for commands that change the desktop.
 
 | Say | Result |
 | --- | --- |
@@ -175,10 +187,12 @@ Turning it off returns to the mode you had before.
 | “What can I click?” | List the controls in the window. |
 | “Guide mode”, “Ask mode”, “Control mode” | Change what Skyhand may do. |
 | “Just show me how” | Switch to **Guide**. |
+| “Next step”, “Previous step”, “Clear annotations” | Navigate or dismiss a tutorial. |
+| “Make the background navy and the text white” | Restyle tutorial captions. |
 | “Wait”, “Continue” | Pause the current task, or go on with it. |
 | “No, open Safari instead” | Replace a built-in command with another one. |
 | “Use the other one”, “Don't send it” | Correct a task that a model works on. |
-| “Stop”, “Never mind” | Cancel the current task. |
+| “Stop”, “Never mind” | Cancel active and pending tasks and end Live. Voice control stays on. |
 | “Emergency stop” | Cancel everything until you turn Skyhand back on by hand. |
 | “Stop listening” | Turn voice control off. |
 
@@ -198,9 +212,12 @@ Enter where it would send a message or submit a form. Voice control hears any
 voice in the room, including sound from your speakers. Turn it off when you are
 not using it.
 
-To dictate a longer task and review it first, click the microphone in **New
-task**. For spoken results, follow the [Kokoro setup guide](TTS.md). Results of
-voice commands are never read aloud.
+To dictate a task for review, click the microphone in **New task**. Dictation
+fills an editable draft. Submit it when ready. To change a model task, choose
+**Follow up** on the bar or in **Task inbox**. A correction keeps completed
+steps and permissions. A built-in action needs a complete replacement command.
+For spoken results, follow the [Kokoro setup guide](TTS.md). Results of voice
+commands are never read aloud.
 
 ### Connect a model
 
@@ -224,6 +241,13 @@ if one fails. Check each provider's billing and data retention terms.
 **Local only** excludes cloud connections and blocks model downloads.
 Download any models you need before enabling it. Check that your local
 server also runs inference locally, since some servers forward requests.
+
+**Gemini Live** is optional, read-only guidance. To share a window or voice
+audio, pin Gemini and review the separate switches under **Settings**.
+Only **Start Live** starts sharing. Voice audio includes background sound
+while voice control is on. **End Live** stops sharing. Both Live and
+**OpenAI Fast mode** can incur API charges and are off by default.
+See [permissions, usage and speed settings](docs/interactive-sessions.md).
 
 ### Skills and MCP servers
 
@@ -266,7 +290,8 @@ you want the agent to start with your computer.
 
 - Built-in commands use the active window's accessible controls. **Screen
   Recording** allows screenshots when a task needs visual context.
-- Skyhand blocks known protected apps and password fields. Add more blocked
+- Skyhand blocks known protected apps and password fields. Pixel capture
+  requires a complete control scan before and after capture. Add more blocked
   apps in **Settings**. Keep passwords, recovery codes, and payment details
   out of tasks and visible documents.
 - Skyhand stores task text, approvals, schedules, activity, and settings in

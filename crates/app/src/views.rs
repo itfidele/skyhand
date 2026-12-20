@@ -71,14 +71,26 @@ fn task_details(task: &Job) -> String {
         parts.push("Built-in commands".into());
     } else if !task.active.is_empty() {
         parts.push(format!("{} {}", task.active, task.model).trim().to_string());
-        if matches!(task.active.as_str(), "codex" | "claude") {
-            parts.push("Plan usage".into());
-        } else if task.tokens > 0 || task.cost > 0. {
-            parts.push(format!("{} tokens · ${:.4}", task.tokens, task.cost));
+        if task.tokens > 0 {
+            parts.push(format!("{} tokens", task.tokens));
+        }
+        if task.cost > 0. {
+            parts.push(format!("Est. ${:.4}", task.cost));
+        } else if matches!(task.active.as_str(), "codex" | "claude") {
+            parts.push("Plan usage · cost unknown".into());
+        } else if task.active != "Named rule" && task.active != "builtin" {
+            parts.push("Cost unknown".into());
         }
     }
     parts.push(format!("{count} {unit}"));
     parts.join("  ·  ")
+}
+pub(super) fn summary(task: &Job) -> &str {
+    if task.summary.is_empty() || skyhand_core::response::check(&task.summary).is_ok() {
+        &task.summary
+    } else {
+        "Response hidden by Skyhand's safety checks."
+    }
 }
 /// How a task state reads to a person, with its symbol and color.
 fn progress(state: &str, t: Theme) -> (&'static str, &'static str, gpui::Rgba) {
@@ -344,6 +356,9 @@ impl Panel {
             .py(px(5.))
             .border_t_1()
             .border_color(t.line)
+            .when_some(self.live_status(), |d, status| {
+                d.child(t.small(status).text_color(t.bad).mr(px(10.)))
+            })
             .child(
                 // Messages can carry instructions, so they wrap instead of ending in dots.
                 t.small(if !self.status.is_empty() {
@@ -792,7 +807,11 @@ impl Panel {
                 "Summarize what is on screen",
                 "What should I do next?",
             ],
-            (true, Mode::Guide) => ["Find Search", "Point to Settings", "Find Save"],
+            (true, Mode::Guide) => [
+                "Find Search",
+                "Point to Settings",
+                "Circle Search then box Settings then draw an arrow to Save",
+            ],
             (true, Mode::Control) => [
                 "Search for events near me",
                 "Click Search",
@@ -836,7 +855,7 @@ impl Panel {
                 "Voice control",
                 [t.setting(
                     "Control this computer by voice",
-                    "Say “Open Safari”, “Scroll down”, “Click Search” or “Type hello”. Say “Stop listening” to finish.",
+                    "Voice uses your selected mode. Choose Control to click or type. Say “Stop listening” to finish.",
                 )
                 .child(
                     t.switch("control", "Control this computer by voice", control)
@@ -869,6 +888,9 @@ impl Panel {
                         )
                         .on_click(run(cx, Cmd::Mic)),
                     )
+                    .when_some(self.subject().filter(|r| can_follow(r) && self.editing.is_none()), |d, r| {
+                        d.child(t.button("compose", "Follow up").on_click(run(cx, Cmd::Compose(r.into()))))
+                    })
                     .child(if self.busy {
                         t.button("go", "Stop").on_click(run(cx, Cmd::Stop))
                     } else {
@@ -884,6 +906,7 @@ impl Panel {
                         "Skyhand uses the app behind this window. After you start, you have 3 seconds to switch to another one.",
                     )),
             )
+            .child(self.live_answer(t))
             .child(t.group("Examples", rows))
     }
 
@@ -1058,6 +1081,7 @@ impl Panel {
                 ),
             )
             .child(t.group("Microphone", self.microphones(t, cx)))
+            .child(self.experience_settings(t, cx))
             .child(
                 t.group(
                     "Additional blocked apps",
@@ -1286,14 +1310,14 @@ impl Panel {
                             .justify_end()
                             .child(
                                 t.button(("deny", r.id as usize), "Deny")
-                                    .on_click(run(cx, Cmd::Review(r.id, false))),
+                                    .on_click(run(cx, Cmd::Review(r.into(), false))),
                             )
                             .child(
                                 t.primary(
                                     ("resume", r.id as usize),
                                     if held { "Approve once" } else { "Resume" },
                                 )
-                                .on_click(run(cx, Cmd::Review(r.id, true))),
+                                .on_click(run(cx, Cmd::Review(r.into(), true))),
                             ),
                     ),
             );
@@ -1301,7 +1325,26 @@ impl Panel {
             ui = ui.child(div().mb(px(14.)).child(approval_detail(a)));
         }
         if !task.summary.is_empty() && !(held && task.summary == "Approval required") {
-            ui = ui.child(div().mb(px(18.)).child(task.summary.clone()));
+            ui = ui.child(div().mb(px(18.)).child(summary(task).to_owned()));
+        }
+        if !self.locked && can_follow(r) && self.editing.is_none() {
+            ui = ui.child(
+                row()
+                    .mb(px(14.))
+                    .when(self.phase == Phase::Paused && r.state == "running", |d| {
+                        d.child(
+                            t.button("continue", "Continue")
+                                .on_click(run(cx, Cmd::Resume)),
+                        )
+                    })
+                    .child(
+                        t.button("follow", "Follow up")
+                            .on_click(run(cx, Cmd::Compose(r.into()))),
+                    )
+                    .child(t.small(format!("Continue in {} mode", task.mode.name()))),
+            );
+        } else if task.active == COMMANDS || task.brain == COMMANDS {
+            ui = ui.child(t.small("Built-in commands run one step. Start a new task with the whole replacement command.").mb(px(12.)));
         }
         if !task.steps.is_empty() {
             ui = ui.child(t.group(
@@ -1315,12 +1358,73 @@ impl Panel {
                 }),
             ));
         }
-        ui = ui.child(t.small(task_details(task)));
+        ui = ui
+            .child(t.small(task_details(task)))
+            .child(t.small(crate::experience::timings(task)));
         if !task.latency_ms.is_empty() {
             let times: Vec<_> = task.latency_ms.iter().map(u64::to_string).collect();
             ui = ui.child(t.small(format!("Response times: {} ms", times.join(", "))));
         }
         ui
+    }
+
+    /// The same editor moves between the floating bar and the full window.
+    /// A change in revision requires a second explicit review of this task.
+    fn composer(&self, t: Theme, window: &Window, cx: &App, owner: WeakEntity<Panel>) -> Div {
+        let Some(target) = self.editing else {
+            return row();
+        };
+        let focused = self.follow.focus_handle(cx).is_focused(window);
+        let click = |cmd: Cmd| {
+            let weak = owner.clone();
+            move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |s, cx| s.command(cmd.clone(), w, cx));
+            }
+        };
+        let same = self
+            .jobs
+            .iter()
+            .find(|r| r.id == target.id && can_follow(r));
+        let submit = match same {
+            Some(r) if r.updated == target.updated => t
+                .primary("update", "Update")
+                .on_click(click(Cmd::FollowUp))
+                .into_any_element(),
+            Some(r) if !self.pill && self.page == Page::Inbox && self.choice == Some(target.id) => {
+                t.button("rebind", "Use latest")
+                    .on_click(click(Cmd::Compose(r.into())))
+                    .into_any_element()
+            }
+            _ => t
+                .button("review-draft", "Review in inbox")
+                .on_click(click(Cmd::ReviewDraft))
+                .into_any_element(),
+        };
+        let key = owner.clone();
+        row()
+            .flex_1()
+            .min_w_0()
+            .gap(px(6.))
+            .child(t.small(match same {
+                Some(r) => format!("#{} · {}", target.id, r.task.mode.name()),
+                None => format!("#{}", target.id),
+            }))
+            .child(
+                t.frame(focused)
+                    .h(px(M.button + 4.))
+                    .child(self.follow.clone())
+                    .on_key_down(move |e: &KeyDownEvent, w, cx| {
+                        if e.keystroke.key == "enter" {
+                            let _ = key.update(cx, |s, cx| s.command(Cmd::FollowUp, w, cx));
+                            cx.stop_propagation();
+                        }
+                    }),
+            )
+            .child(submit)
+            .child(
+                t.tool("discard", "Discard follow-up", "cross", false)
+                    .on_click(click(Cmd::Discard)),
+            )
     }
 }
 
@@ -1395,6 +1499,14 @@ impl Render for Panel {
                     .child(self.toolbar(t, cx))
                     .when(self.locked, |d| d.child(self.emergency(t, cx)))
                     .child(page)
+                    .when(!self.pill && self.editing.is_some(), |d| {
+                        d.child(row().px(px(20.)).py(px(10.)).child(self.composer(
+                            t,
+                            window,
+                            cx,
+                            cx.weak_entity(),
+                        )))
+                    })
                     .child(self.status_bar(t)),
             )
     }
@@ -1465,6 +1577,8 @@ impl Render for Pill {
                 } else {
                     "Getting ready…"
                 })
+        } else if !s.status.is_empty() {
+            &s.status
         } else if s.mic.is_some() {
             "Listening…"
         } else if s.pending {
@@ -1482,6 +1596,7 @@ impl Render for Pill {
         let listening = s.mic.is_some();
         let locked = s.locked;
         let mode = s.mode;
+        let editing = s.editing.is_some();
         let click = |cmd: Cmd| {
             let weak = self.0.clone();
             move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
@@ -1497,6 +1612,7 @@ impl Render for Pill {
                 let _ = weak.update(cx, |s, cx| s.command(Cmd::Choose(Mode::ALL[i]), w, cx));
             },
         );
+        let s = panel.read(cx);
         row()
             .size_full()
             .px(px(12.))
@@ -1518,23 +1634,40 @@ impl Render for Pill {
                     .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
                     .child(glyph("mark", t.tint, 20.)),
             )
-            .child(
-                col()
-                    .id("open")
-                    .role(Role::Button)
-                    .aria_label("Open Skyhand")
-                    .flex_1()
-                    .min_w_0()
-                    .cursor_default()
-                    .on_click(click(Cmd::Open))
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(status),
+            .when(editing, |d| {
+                d.child(s.composer(t, window, cx, self.0.clone()))
+            })
+            .when(!editing, |d| {
+                d.child(
+                    col()
+                        .id("open")
+                        .role(Role::Button)
+                        .aria_label("Open Skyhand")
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_default()
+                        .on_click(click(Cmd::Open))
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(status),
+                        )
+                        .child(t.small(name).truncate())
+                        .child(s.live_caption(t)),
+                )
+            })
+            .when_some(s.live_status(), |d, status| {
+                d.child(t.small(status).text_color(t.bad))
+            })
+            .when(!locked && !editing, |d| {
+                d.when_some(s.subject().filter(|r| can_follow(r)), |d, r| {
+                    d.child(
+                        t.button("follow", "Follow up")
+                            .on_click(click(Cmd::Compose(r.into()))),
                     )
-                    .child(t.small(name).truncate()),
-            )
+                })
+            })
             .when(!locked, |d| {
                 d.child(
                     t.tool(
@@ -1549,22 +1682,25 @@ impl Render for Pill {
                     )
                     .on_click(click(Cmd::Control)),
                 )
-                .child(if paused {
-                    t.button("continue", "Continue")
-                        .on_click(click(Cmd::Resume))
-                        .into_any_element()
-                } else {
-                    modes.into_any_element()
+                .when(!editing, |d| {
+                    d.child(if paused {
+                        t.button("continue", "Continue")
+                            .on_click(click(Cmd::Resume))
+                            .into_any_element()
+                    } else {
+                        modes.into_any_element()
+                    })
                 })
             })
             .child(if locked {
                 t.primary("unlock", "Turn back on")
                     .on_click(click(Cmd::Unlock))
             } else {
-                t.button("stop", "Stop")
+                t.button("stop", "Stop all")
                     .text_color(t.bad)
                     .on_click(click(Cmd::Stop))
             })
+            .child(t.button("exit", "Exit").on_click(click(Cmd::Exit)))
     }
 }
 

@@ -191,12 +191,13 @@ impl Policy {
             "Protected app or field"
         );
         ensure!(
-            mode != Mode::Ask || !matches!(action, Action::Point { .. }),
+            mode != Mode::Ask || !matches!(action, Action::Point { .. } | Action::Annotate { .. }),
             "Highlighting is off in Ask mode"
         );
         if matches!(
             action,
             Action::Point { .. }
+                | Action::Annotate { .. }
                 | Action::Done { .. }
                 | Action::Screenshot {}
                 | Action::WaitForChange {}

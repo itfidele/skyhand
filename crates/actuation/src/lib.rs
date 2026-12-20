@@ -87,11 +87,27 @@ pub fn perform_guarded(
     check: &dyn Fn() -> Result<()>,
     before_pixel: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    perform_paced(action, obs, check, before_pixel, None)
+}
+
+/// Optional visible movement for verified macOS fallback clicks. A native
+/// accessibility action, when available, still needs no physical movement.
+pub fn perform_paced(
+    action: &Action,
+    obs: &Observation,
+    check: &dyn Fn() -> Result<()>,
+    before_pixel: &dyn Fn() -> Result<()>,
+    speed: Option<f32>,
+) -> Result<()> {
     action.validate()?;
+    ensure!(
+        speed.is_none_or(|v| (0.25..=4.0).contains(&v)),
+        "Invalid cursor speed"
+    );
     ensure!(!obs.secure, "Protected input is active");
     check()?;
     #[cfg(target_os = "macos")]
-    return mac::dispatch(action, obs, check, before_pixel);
+    return mac::dispatch(action, obs, check, before_pixel, speed);
     #[cfg(windows)]
     return win::dispatch(action, obs, check, before_pixel);
     #[cfg(target_os = "linux")]
@@ -103,6 +119,24 @@ pub fn perform_guarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_or_cancelled_pacing_stops_before_dispatch() {
+        let click = Action::Click { id: 1 };
+        let obs = Observation::default();
+        for speed in [0., -1., f32::INFINITY, f32::NAN, 500.] {
+            let err = perform_paced(&click, &obs, &|| panic!(), &|| panic!(), Some(speed));
+            assert_eq!(err.unwrap_err().to_string(), "Invalid cursor speed");
+        }
+        let err = perform_paced(
+            &click,
+            &obs,
+            &|| anyhow::bail!("stop"),
+            &|| panic!(),
+            Some(1.),
+        );
+        assert_eq!(err.unwrap_err().to_string(), "stop");
+    }
 
     #[test]
     fn canceled_step_does_not_reach_driver() {

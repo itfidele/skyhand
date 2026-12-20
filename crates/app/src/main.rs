@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod experience;
 mod field;
 mod native;
+mod shortcuts;
 mod ui;
 mod views;
 use anyhow::Result;
@@ -18,7 +20,7 @@ use skyhand_core::{
     COMMANDS, Mode, PRODUCT, Task as Job,
     store::{Record, Settings, Store},
 };
-use skyhand_daemon::{Request, Status, request};
+use skyhand_daemon::{Request, Status, Target, can_follow, request};
 use skyhand_inference::voice::{self, Voice, Words};
 use skyhand_session::{lock::EMERGENCY, ordered, state::Phase};
 use skyhand_skills::{Skill, servers, servers::Server};
@@ -29,7 +31,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 actions!(
@@ -152,14 +154,16 @@ const RECENT: Duration = Duration::from_secs(600);
 /// Requests for the agent, in the order in which the user made them.
 type Outbox = mpsc::Sender<(Request, async_channel::Sender<Result<Status>>)>;
 
-/// Listens until the flag is set, and reports what it hears.
-type Listener = fn(&AtomicBool, &voice::Options, &mut dyn FnMut(Voice)) -> Result<()>;
-
 struct Panel {
+    experience: experience::Experience,
     page: Page,
     mode: Mode,
-    /// The mode to return to when voice control ends.
-    typed: Mode,
+    /// A separate draft can never accidentally be submitted as a new task.
+    follow: Entity<Field>,
+    editing: Option<Target>,
+    /// Bind utterances before transcription, including overlapping phrases.
+    utterances: std::collections::VecDeque<(Option<Target>, Instant)>,
+    speech_ms: u64,
     /// The mode of a task in its countdown, which can still change.
     starting: Option<Arc<Mutex<Mode>>>,
     /// What the session is doing, reported by the agent.
@@ -183,6 +187,8 @@ struct Panel {
     sent: std::cell::RefCell<Vec<String>>,
     busy: bool,
     cancelled: Arc<AtomicBool>,
+    /// Ignore command replies from before Stop, Exit or the emergency lock.
+    epoch: u64,
     checking: bool,
     scan_id: u64,
     tray: Option<native::Tray>,
@@ -217,7 +223,12 @@ enum Cmd {
     Finish,
     Choose(Mode),
     Submit,
+    Compose(Target),
+    ReviewDraft,
+    FollowUp,
+    Discard,
     Stop,
+    Exit,
     Unlock,
     Mic,
     Control,
@@ -236,7 +247,7 @@ enum Cmd {
     SaveFilter,
     Example(&'static str),
     Compact,
-    Review(i64, bool),
+    Review(Target, bool),
     Open,
     Login,
     Schedule,
@@ -259,10 +270,14 @@ impl Panel {
     fn init(main: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
         let (outbox, requests) = mpsc::channel::<(Request, async_channel::Sender<_>)>();
         let mut panel = Self {
+            experience: Default::default(),
             main,
             page: Page::Start,
             mode: Mode::default(),
-            typed: Mode::default(),
+            follow: cx.new(|cx| Field::new("What should change?", false, cx)),
+            editing: None,
+            utterances: Default::default(),
+            speech_ms: 0,
             starting: None,
             phase: Phase::default(),
             locked: false,
@@ -288,6 +303,7 @@ impl Panel {
             sent: Default::default(),
             busy: false,
             cancelled: Default::default(),
+            epoch: 0,
             checking: true,
             scan_id: 0,
             tray: None,
@@ -312,6 +328,7 @@ impl Panel {
             panel.checking = false;
             return panel;
         }
+        panel.begin_experience(cx);
         std::thread::spawn(move || {
             for (req, reply) in requests {
                 let _ = reply.try_send(request(req));
@@ -319,6 +336,8 @@ impl Panel {
         });
         std::thread::spawn(voice::prepare);
         cx.on_app_quit(|s, _| {
+            s.end_experience();
+            s.end_voice_stream();
             if let Some(stop) = s.mic.take() {
                 stop.store(true, Ordering::SeqCst);
             }
@@ -342,6 +361,7 @@ impl Panel {
                     Page::Permissions
                 };
                 s.prefs = prefs;
+                s.refresh_experience();
                 s.jobs = jobs;
                 s.status.clear();
                 s.refresh(cx);
@@ -405,7 +425,12 @@ impl Panel {
                             return Ok(r);
                         }
                         skyhand_daemon::start()?;
-                        request(Request::Status)
+                        let status = request(Request::Status)?;
+                        anyhow::ensure!(
+                            !status.outdated(),
+                            "Waiting for the updated Skyhand agent."
+                        );
+                        Ok(status)
                     })
                     .await;
                 let busy = this.update(cx, |s, cx| {
@@ -433,8 +458,14 @@ impl Panel {
         panel
     }
     fn sync(&mut self, status: Status, cx: &mut Context<Self>) {
+        if status.locked && !self.locked {
+            self.locked = true;
+            self.cancel_local(cx);
+        }
+        self.refresh_experience();
         for r in &status.jobs {
-            if r.state == "approval"
+            if !self.locked
+                && r.state == "approval"
                 && let Some(held) = &r.task.held
                 && self.notified.insert((r.id, r.updated))
             {
@@ -449,11 +480,10 @@ impl Panel {
             }
         }
         self.phase = status.phase;
-        self.locked = status.locked;
         // The agent shows the microphone in its state. Correct it after a
         // change here, or after the agent restarts.
         let listening = self.mic.is_some();
-        if status.activity.microphone != listening {
+        if !self.locked && status.activity.microphone != listening {
             self.send(Request::Listening(listening), cx);
         }
         let running = status.jobs.iter().any(|r| r.state == "running");
@@ -467,7 +497,9 @@ impl Panel {
             })
         });
         self.busy = running || self.pending;
-        if let Some(result) = done {
+        if let Some(result) = done
+            && self.editing.is_none()
+        {
             self.tracking = None;
             self.page = Page::Inbox;
             self.choice = Some(result.id);
@@ -477,7 +509,7 @@ impl Panel {
                 // the next command may already be on its way.
                 self.heard = match (&result.task.held, result.state.as_str()) {
                     (Some(held), "approval") => views::approval_prompt(held),
-                    _ => result.task.summary.clone(),
+                    _ => views::summary(&result.task).to_owned(),
                 };
             // Leave the marker and its target visible. Clicking the floating
             // bar opens the inbox when the user is ready to return.
@@ -514,9 +546,13 @@ impl Panel {
             return self.sent.borrow_mut().push(format!("{req:?}"));
         }
         let (tx, reply) = async_channel::bounded(1);
+        let epoch = self.epoch;
         let _ = self.outbox.send((req, tx));
         let reply = async move { reply.recv().await? };
-        self.after(reply, cx, |s, status, cx| {
+        self.after(reply, cx, move |s, status, cx| {
+            if s.epoch != epoch {
+                return;
+            }
             done(s, &status);
             s.sync(status, cx);
         });
@@ -602,7 +638,8 @@ impl Panel {
                 .unwrap_or_else(|| "Model unavailable".into())
         }
     }
-    fn persist(&self, cx: &mut Context<Self>) {
+    fn persist(&mut self, cx: &mut Context<Self>) {
+        self.refresh_experience();
         // Tests must not change the settings of an installed Skyhand.
         if cx.is_test() {
             return;
@@ -634,6 +671,15 @@ impl Panel {
         });
         cx.notify()
     }
+    /// The indicator lives on the bar during a task and otherwise on the
+    /// main window. Losing that window ends sharing, even during setup.
+    fn indicator_hidden(&mut self, cx: &mut Context<Self>) {
+        if self.live_status().is_some() {
+            self.stop_live();
+            self.status = "Live sharing ended because its indicator was hidden.".into();
+            cx.notify();
+        }
+    }
     fn compact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pill {
             return;
@@ -644,11 +690,11 @@ impl Panel {
             None,
             size(
                 px(if cfg!(target_os = "macos") {
-                    600.
+                    740.
                 } else {
-                    680.
+                    800.
                 }),
-                px(56.),
+                px(78.),
             ),
             cx,
         );
@@ -665,34 +711,87 @@ impl Panel {
             app_owns_titlebar_drag: true,
             ..Default::default()
         };
-        cx.open_window(options, move |_, cx| {
+        let opened = cx.open_window(options, move |bar, cx| {
+            let visibility = owner.clone();
+            bar.observe_window_visibility(move |state, _, cx| {
+                if !state.is_visible() {
+                    let _ = visibility.update(cx, |s, cx| {
+                        if s.pill {
+                            s.indicator_hidden(cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+            let close = owner.clone();
+            bar.on_window_should_close(cx, move |_, cx| {
+                let _ = close.update(cx, |s, cx| {
+                    if s.pill {
+                        s.indicator_hidden(cx);
+                        s.pill = false;
+                        cx.notify();
+                    }
+                });
+                true
+            });
             cx.new(|cx| {
                 if let Some(entity) = owner.upgrade() {
                     cx.observe(&entity, |_, _, cx| cx.notify()).detach();
                 }
                 views::Pill(owner)
             })
+        });
+        cx.spawn(async move |this, cx| {
+            if opened.await.is_err() {
+                let _ = this.update(cx, |s, cx| {
+                    if s.pill {
+                        s.indicator_hidden(cx);
+                        s.open(cx);
+                        s.status = "Could not show the floating bar. Live sharing is off.".into();
+                    }
+                });
+            }
         })
-        .detach_and_log_err(cx);
+        .detach();
         window.minimize_window();
     }
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        self.end_listening(cx);
+    fn cancel_local(&mut self, cx: &mut Context<Self>) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.cancelled.store(true, Ordering::SeqCst);
-        self.status = "Stop requested".into();
+        self.tracking = None;
         self.pending = false;
-        self.send(Request::Stop, cx);
+        self.starting = None;
+        self.busy = false;
+        self.heard.clear();
+        self.end_experience();
+        self.end_listening(cx);
+        self.dismiss_follow_up(cx);
         cx.notify()
     }
-    /// Turn off the microphone. Voice control also gives up its mode.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        // Queue cancellation before releasing a speech hold.
+        self.send(Request::Stop, cx);
+        self.cancel_local(cx);
+        self.status = "Stop requested".into();
+    }
+    fn exit_session(&mut self, cx: &mut Context<Self>) {
+        self.send(Request::Exit, cx);
+        self.cancel_local(cx);
+        self.pill = false;
+        self.status = "Session ended".into();
+        cx.notify()
+    }
+    /// Permission mode belongs to the user, independently of how they speak
+    /// or type. End capture without changing the task's authority.
     fn end_listening(&mut self, cx: &mut Context<Self>) {
+        self.end_voice_stream();
+        self.experience.preview = None;
+        self.utterances.clear();
+        self.control = None;
         if let Some(stop) = self.mic.take() {
             stop.store(true, Ordering::SeqCst);
             // Nobody is left to finish a sentence that holds the task.
             self.send(Request::Listening(false), cx);
-        }
-        if self.control.take().is_some() {
-            self.mode = self.typed;
         }
     }
     /// Change what Skyhand may do, including a task that already runs.
@@ -717,10 +816,10 @@ impl Panel {
         }
         let missing = if !self.scan.speech {
             Some((Page::Settings, "Download the speech model first."))
-        } else if !self.scan.access[1] || !self.scan.access[2] {
+        } else if !self.scan.access[1] || (self.mode == Mode::Control && !self.scan.access[2]) {
             Some((
                 Page::Permissions,
-                "Voice control needs Accessibility and Input Monitoring.",
+                "Allow Accessibility and, for Control, Input Monitoring.",
             ))
         } else {
             None
@@ -733,9 +832,6 @@ impl Panel {
             }
             return;
         }
-        // Asking to control the computer by voice is asking for this mode.
-        self.typed = self.mode;
-        self.switch(Mode::Control, cx);
         self.heard.clear();
         self.listen(cx);
         self.send(Request::Listening(true), cx);
@@ -744,19 +840,32 @@ impl Panel {
     /// Open the microphone for voice control. If it is open already, start
     /// again with the current settings.
     fn listen(&mut self, cx: &mut Context<Self>) {
-        let (stop, heard) = self.record(cx, |stop, options, hear| {
-            voice::control(stop, options, complete, hear)
+        self.utterances.clear();
+        let stream = self.voice_stream();
+        let (stop, heard) = self.record(cx, move |stop, options, hear| {
+            voice::control_stream(stop, options, complete, hear, stream)
         });
-        if let Some(old) = self.mic.replace(stop) {
+        if let Some(old) = self.mic.replace(stop.clone()) {
             old.store(true, Ordering::SeqCst);
         }
         let events = cx.spawn(async move |this, cx| {
             while let Ok(event) = heard.recv().await {
-                if this.update(cx, |s, cx| s.hear(event, cx)).is_err() {
+                if this
+                    .update(cx, |s, cx| {
+                        if s.owns_recording(&stop) {
+                            s.hear(event, cx)
+                        }
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
-            let _ = this.update(cx, |s, cx| s.end_listening(cx));
+            let _ = this.update(cx, |s, cx| {
+                if s.owns_recording(&stop) {
+                    s.end_listening(cx)
+                }
+            });
         });
         self.control = Some(Ear {
             _events: events,
@@ -764,12 +873,21 @@ impl Panel {
             words: None,
         });
     }
+    fn owns_recording(&self, flag: &Arc<AtomicBool>) -> bool {
+        !self.locked
+            && self
+                .mic
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, flag))
+    }
     /// Run `job` with the microphone. It sends what it hears through the
     /// channel, which closes at the end, and stops when the flag is set.
     fn record(
         &self,
         cx: &mut Context<Self>,
-        job: Listener,
+        job: impl FnOnce(&AtomicBool, &voice::Options, &mut dyn FnMut(Voice)) -> Result<()>
+        + Send
+        + 'static,
     ) -> (Arc<AtomicBool>, async_channel::Receiver<Result<Voice>>) {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, heard) = async_channel::unbounded();
@@ -805,23 +923,35 @@ impl Panel {
     fn dictated(&mut self, event: Result<Voice>, cx: &mut Context<Self>) {
         match event {
             Ok(Voice::Ready) => self.status = "Listening…".into(),
-            Ok(Voice::Partial(text)) => {
-                self.page = Page::Tasks;
-                self.task.update(cx, |f, cx| f.set(text, cx));
-            }
+            Ok(Voice::Partial(text)) => self.fill_draft(text, cx),
             Ok(Voice::Phrase { words, .. }) if !words.text.is_empty() => {
-                let text = words.text;
-                if self.busy {
-                    self.send(Request::Interrupt(text.clone()), cx);
-                }
-                self.page = Page::Tasks;
-                self.task.update(cx, |f, cx| f.set(text, cx));
-                self.status = "Review your voice task, then press Enter.".into();
+                self.fill_draft(words.text, cx);
+                self.status = "Review your draft, then press Enter.".into();
             }
             Ok(_) => {}
             Err(error) => self.status = error.to_string(),
         }
         cx.notify();
+    }
+    fn accept_draft(
+        &mut self,
+        recording: &Arc<AtomicBool>,
+        target: Option<Target>,
+        event: Result<Voice>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.owns_recording(recording) && self.editing == target {
+            self.dictated(event, cx);
+        }
+    }
+    fn fill_draft(&mut self, text: String, cx: &mut Context<Self>) {
+        let draft = if self.editing.is_some() {
+            &self.follow
+        } else {
+            self.page = Page::Tasks;
+            &self.task
+        };
+        draft.update(cx, |f, cx| f.set(text, cx));
     }
     /// Follow what the microphone picks up.
     fn hear(&mut self, event: Result<Voice>, cx: &mut Context<Self>) {
@@ -832,14 +962,22 @@ impl Panel {
             Ok(Voice::Ready) => ear.ready = true,
             Ok(Voice::Speech) => {
                 ear.words = Some(String::new());
+                self.utterances
+                    .push_back((self.voice_target(), Instant::now()));
                 // Nothing may act until it is clear what the user wants.
                 self.send(Request::Hold, cx);
             }
-            Ok(Voice::Partial(text)) => ear.words = Some(text),
+            Ok(Voice::Partial(text)) => {
+                ear.words = Some(text.clone());
+                self.preview_words(&text, cx);
+            }
             Ok(Voice::Phrase { words, more }) => {
+                self.experience.preview = None;
                 ear.words = more.then(String::new);
                 if !words.text.is_empty() {
                     self.obey(&words, cx);
+                } else {
+                    self.utterances.pop_front();
                 }
                 // This ends a hold but not a pause. See `Request::Release`.
                 if self.control.is_some() {
@@ -859,48 +997,78 @@ impl Panel {
         }
         cx.notify();
     }
-    /// The task that the user's words can be about: the one that runs, else
-    /// the newest that waits for them.
+    /// Never guess between several open approvals or paused tasks.
     fn subject(&self) -> Option<&Record> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         let recent = (now.saturating_sub(RECENT)).as_millis() as i64;
-        let waits = |r: &&Record| {
-            matches!(r.state.as_str(), "approval" | "paused" | "restart") && r.updated > recent
-        };
+        let waits =
+            |r: &&Record| matches!(r.state.as_str(), "approval" | "paused") && r.updated > recent;
+        self.jobs.iter().find(|r| r.state == "running").or_else(|| {
+            let mut waiting = self.jobs.iter().filter(waits);
+            let first = waiting.next()?;
+            waiting.next().is_none().then_some(first)
+        })
+    }
+    fn voice_target(&self) -> Option<Target> {
+        self.editing.or_else(|| self.subject().map(Target::from))
+    }
+    fn follow_record(&self, target: Target) -> Option<&Record> {
         self.jobs
             .iter()
-            .find(|r| r.state == "running")
-            .or_else(|| self.jobs.iter().filter(waits).max_by_key(|r| r.id))
-    }
-    /// The same, if a model works on it and can understand a correction.
-    fn thinker(&self) -> Option<i64> {
-        self.subject()
-            .filter(|r| r.task.brain != COMMANDS && r.task.active != COMMANDS)
-            .map(|r| r.id)
+            .find(|r| Target::from(*r) == target && can_follow(r))
     }
     fn obey(&mut self, words: &Words, cx: &mut Context<Self>) {
         self.status.clear();
         let text = words.text.trim();
+        let (target, start) = self
+            .utterances
+            .pop_front()
+            .unwrap_or_else(|| (self.voice_target(), Instant::now()));
+        self.speech_ms = start.elapsed().as_millis() as u64;
         let meaning = match spoken(text) {
             clear if words.sure => clear,
             // To stop is safe even if nobody asked for it.
             safe @ (Spoken::Stop | Spoken::Halt | Spoken::Wait) => safe,
             _ => Spoken::Unknown,
         };
+        if !matches!(
+            meaning,
+            Spoken::Stop | Spoken::Halt | Spoken::Sleep | Spoken::Wait
+        ) {
+            if self.locked {
+                return;
+            }
+            if words.sure && self.overlay_command(text, true, cx) {
+                return;
+            }
+            if target != self.voice_target()
+                || target.is_some_and(|t| !self.jobs.iter().any(|r| Target::from(r) == t))
+            {
+                self.heard = "Task changed. Review it in the inbox and repeat your request.".into();
+                if self.jobs.iter().any(|r| r.state == "running") {
+                    self.send(Request::Pause, cx);
+                }
+                return;
+            }
+        }
         match meaning {
             Spoken::Stop => {
+                self.epoch = self.epoch.wrapping_add(1);
+                self.end_experience();
+                self.dismiss_follow_up(cx);
                 self.tracking = None;
+                self.pending = false;
+                self.starting = None;
                 self.cancelled.store(true, Ordering::SeqCst);
                 self.heard = "Stopped".into();
                 self.send(Request::Stop, cx);
             }
             Spoken::Halt => {
-                self.tracking = None;
-                self.cancelled.store(true, Ordering::SeqCst);
                 self.locked = true;
                 self.send(Request::Halt, cx);
+                self.cancel_local(cx);
             }
             Spoken::Wait if self.subject().is_some() => {
                 self.heard = "Say “Continue”, “Stop”, or what to change".into();
@@ -908,7 +1076,7 @@ impl Panel {
             }
             Spoken::Wait => self.heard = "Nothing is running".into(),
             Spoken::Continue => self.resume(cx),
-            Spoken::Correct(text) => self.correct(text, cx),
+            Spoken::Correct(text) => self.correct(target, text, cx),
             Spoken::Switch(mode) => {
                 self.switch(mode, cx);
                 self.heard = format!("{} mode", mode.name());
@@ -922,8 +1090,10 @@ impl Panel {
                 self.open(cx);
             }
             // While a model works, every request is about its task.
-            Spoken::Run(goal, _) | Spoken::Ask(goal) if self.thinker().is_some() => {
-                self.correct(goal, cx)
+            Spoken::Run(goal, _) | Spoken::Ask(goal)
+                if target.is_some_and(|t| self.follow_record(t).is_some()) =>
+            {
+                self.correct(target, goal, cx)
             }
             Spoken::Run(goal, mode) => self.command_by_voice(goal, mode, cx),
             Spoken::Ask(goal) => {
@@ -958,9 +1128,13 @@ impl Panel {
             );
             return;
         }
-        // It would wait behind a paused command.
         if self.phase == Phase::Paused {
-            self.send(Request::Stop, cx);
+            if let Some(target) = self.subject().map(Target::from) {
+                self.replace_command(target, Some((goal, mode)), cx);
+            } else {
+                self.heard = "Choose a paused task in the inbox.".into();
+            }
+            return;
         }
         self.say(goal, mode, true, cx)
     }
@@ -974,34 +1148,83 @@ impl Panel {
                 .map_or_else(String::new, views::approval_prompt),
             Some(r) => {
                 let (id, goal) = (r.id, r.task.goal.clone());
-                self.ask(Request::Resume, cx, move |s, _| s.tracking = Some(id));
+                self.ask(Request::Resume(r.into()), cx, move |s, _| {
+                    s.tracking = Some(id)
+                });
                 goal
             }
             None => "Nothing to continue".into(),
         };
     }
     /// Change what the current task does.
-    fn correct(&mut self, text: String, cx: &mut Context<Self>) {
-        if let Some(id) = self.thinker() {
-            self.heard = text.clone();
-            self.ask(Request::Interrupt(text), cx, move |s, _| {
-                s.tracking = Some(id)
-            });
+    fn correct(&mut self, target: Option<Target>, text: String, cx: &mut Context<Self>) {
+        if let Some(target) = target
+            && self.follow_record(target).is_some()
+        {
+            if self.editing.is_some() && !self.follow.read(cx).value().is_empty() {
+                self.status = "Finish or discard your draft before speaking a correction.".into();
+                return;
+            }
+            self.follow_up(target, text, cx);
             return;
         }
-        // A built-in command cannot be changed, only replaced.
-        let running = self.subject().is_some();
-        if running {
-            self.tracking = None;
-            self.send(Request::Stop, cx);
+        if target.is_some()
+            && !self
+                .subject()
+                .is_some_and(|r| r.task.active == COMMANDS || r.task.brain == COMMANDS)
+        {
+            self.heard = "Choose a task in the inbox.".into();
+            return;
         }
-        match replacement(&text) {
-            Some((goal, mode)) => self.command_by_voice(goal, mode, cx),
-            None if running => {
-                self.heard = "Stopped. Say the whole command, such as “Click Search”".into()
-            }
-            None => self.heard = format!("Not a command: “{}”", text.trim()),
+        if let Some(target) = target {
+            self.replace_command(target, replacement(&text), cx);
+        } else {
+            self.heard = format!("Not a command: “{}”", text.trim());
         }
+    }
+    fn replace_command(
+        &mut self,
+        target: Target,
+        command: Option<(String, Mode)>,
+        cx: &mut Context<Self>,
+    ) {
+        let command = command.filter(|(_, mode)| *mode <= self.mode);
+        self.heard = match &command {
+            Some((goal, _)) => goal.clone(),
+            None => "Say the whole command in the selected mode, such as “Click Search”.".into(),
+        };
+        self.tracking = None;
+        self.ask(
+            Request::Replace {
+                target,
+                command,
+                speech_ms: self.speech_ms,
+            },
+            cx,
+            |s, reply| s.tracking = reply.submitted,
+        );
+    }
+    fn dismiss_follow_up(&mut self, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            self.follow
+                .update(cx, |field, cx| field.set(String::new(), cx));
+        }
+    }
+    fn follow_up(&mut self, target: Target, text: String, cx: &mut Context<Self>) {
+        if self.locked || self.follow_record(target).is_none() {
+            self.status = "Task changed. Review it in the inbox before trying again.".into();
+            return;
+        }
+        if text.trim().is_empty() || text.len() > 2048 {
+            self.status = "Enter a follow-up of up to 2048 bytes.".into();
+            return;
+        }
+        self.experience.preview = None;
+        self.heard = text.clone();
+        self.dismiss_follow_up(cx);
+        self.ask(Request::Interrupt { target, text }, cx, move |s, _| {
+            s.tracking = Some(target.id)
+        });
     }
     /// Run a voice command now, in the app that is already in front.
     fn say(&mut self, goal: String, mode: Mode, commands: bool, cx: &mut Context<Self>) {
@@ -1015,12 +1238,12 @@ impl Panel {
             mode,
             commands,
             spoken: true,
+            speech_ms: self.speech_ms,
+            focus_ms: 0,
             // Built-in commands are faster, but they cannot do everything.
             fallback: (commands && self.ready()).then_some(self.mode),
         };
-        self.ask(submit, cx, |s, res| {
-            s.tracking = res.jobs.iter().map(|r| r.id).max()
-        });
+        self.ask(submit, cx, |s, res| s.tracking = res.submitted);
     }
     fn launch(&mut self, job: Job, id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
@@ -1071,36 +1294,47 @@ impl Panel {
         self.starting = Some(mode.clone());
         self.status = "Starting…".into();
         self.compact(window, cx);
-        let work = cx
-            .background_executor()
-            .scheduler_executor()
-            .spawn_dedicated(move |ex| async move {
-                ex.timer(Duration::from_secs(3)).await;
-                anyhow::ensure!(!cancelled.load(Ordering::SeqCst), "Stopped");
-                request(match id {
-                    Some(id) => Request::Review {
-                        id,
-                        approve: true,
-                        updated,
-                    },
-                    None => Request::Submit {
-                        goal: job.goal,
-                        mode: *mode.lock().unwrap(),
-                        commands,
-                        spoken: false,
-                        fallback: None,
-                    },
-                })
-            });
+        // Send on the same ordered queue as Stop. A delayed start cannot
+        // overtake cancellation, and its reply cannot reopen a closed bar.
+        let started = Instant::now();
+        let outbox = self.outbox.clone();
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            if cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+            let req = match id {
+                Some(id) => Request::Review {
+                    id,
+                    approve: true,
+                    updated,
+                },
+                None => Request::Submit {
+                    goal: job.goal,
+                    mode: *mode.lock().unwrap(),
+                    commands,
+                    spoken: false,
+                    speech_ms: 0,
+                    focus_ms: started.elapsed().as_millis() as u64,
+                    fallback: None,
+                },
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            let _ = outbox.send((req, tx));
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Agent disconnected")));
+            if cancelled.load(Ordering::SeqCst) {
+                return;
+            }
             let _ = this.update(cx, |s, cx| {
                 s.pending = false;
                 s.busy = false;
                 s.starting = None;
                 match result {
                     Ok(res) => {
-                        s.tracking = id.or_else(|| res.jobs.iter().map(|r| r.id).max());
+                        s.tracking = id.or(res.submitted);
                         s.status.clear();
                         s.sync(res, cx);
                     }
@@ -1175,7 +1409,8 @@ impl Panel {
             ),
             Cmd::Refresh => self.refresh(cx),
             Cmd::Choose(mode) => self.switch(mode, cx),
-            Cmd::Unlock => self.send(Request::Unlock, cx),
+            // An old unlocked status poll must never undo a newer emergency.
+            Cmd::Unlock => self.ask(Request::Unlock, cx, |s, reply| s.locked = reply.locked),
             Cmd::Example(t) => {
                 self.task.update(cx, |f, cx| f.set(t.into(), cx));
                 window.focus(&self.task.focus_handle(cx), cx);
@@ -1185,22 +1420,83 @@ impl Panel {
                 self.persist(cx);
                 self.page = Page::Tasks;
             }
-            Cmd::Submit => self.launch(
-                Job {
-                    goal: self.task.read(cx).value(),
-                    mode: self.mode,
-                    ..Default::default()
-                },
-                None,
-                window,
-                cx,
-            ),
+            Cmd::Submit => {
+                if self.locked {
+                    self.status = EMERGENCY.into();
+                } else if self.control.is_none() && self.mic.is_some() {
+                    self.status = "Finish dictating and review your draft first.".into();
+                } else if self.editing.is_some() {
+                    self.status =
+                        "Finish or discard the follow-up before starting a new task.".into();
+                } else {
+                    let goal = self.task.read(cx).value();
+                    if self.overlay_command(&goal, false, cx) {
+                        return;
+                    }
+                    self.launch(
+                        Job {
+                            goal,
+                            mode: self.mode,
+                            ..Default::default()
+                        },
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Cmd::Compose(target) => {
+                if self.locked || self.follow_record(target).is_none() {
+                    self.status = "Task changed. Review the current task in the inbox.".into();
+                } else if self.editing.is_some_and(|old| old.id != target.id) {
+                    self.status = "Finish or discard the current follow-up first.".into();
+                } else {
+                    self.editing = Some(target);
+                    self.send(Request::Compose(target), cx);
+                    window.focus(&self.follow.focus_handle(cx), cx);
+                }
+            }
+            Cmd::ReviewDraft => {
+                if let Some(target) = self.editing {
+                    self.choice = Some(target.id);
+                    self.page = Page::Inbox;
+                    self.open(cx);
+                }
+            }
+            Cmd::FollowUp => {
+                if let Some(target) = self.editing {
+                    let text = self.follow.read(cx).value();
+                    if self.locked {
+                        self.status = EMERGENCY.into();
+                    } else if self.control.is_none() && self.mic.is_some() {
+                        self.status = "Finish dictating and review your draft first.".into();
+                    } else if self.overlay_command(&text, false, cx) {
+                        self.dismiss_follow_up(cx);
+                    } else {
+                        self.follow_up(target, text, cx);
+                        if self.editing.is_none() && !cx.is_test() {
+                            self.compact(window, cx);
+                        }
+                    }
+                }
+            }
+            Cmd::Discard => {
+                if self.control.is_none() && self.mic.is_some() {
+                    self.end_listening(cx);
+                }
+                self.dismiss_follow_up(cx);
+                if self.phase == Phase::Paused {
+                    self.status = "Paused. Choose Continue when ready.".into();
+                }
+            }
+            Cmd::Exit => self.exit_session(cx),
             Cmd::Stop => self.stop(cx),
             Cmd::Resume => self.resume(cx),
             Cmd::Control => self.toggle_control(window, cx),
             Cmd::Mic if self.control.is_some() => self.toggle_control(window, cx),
+            Cmd::Mic if self.locked => self.status = EMERGENCY.into(),
             Cmd::Mic => {
-                if let Some(stop) = self.mic.take() {
+                if let Some(stop) = &self.mic {
                     stop.store(true, Ordering::SeqCst);
                     self.status = "Transcribing…".into();
                 } else if !self.scan.speech {
@@ -1210,20 +1506,28 @@ impl Panel {
                     let (stop, heard) = self.record(cx, |stop, options, hear| {
                         voice::dictate(stop, options, hear)
                     });
+                    let target = self.editing;
                     self.mic = Some(stop.clone());
                     self.send(Request::Listening(true), cx);
                     cx.spawn(async move |this, cx| {
                         while let Ok(event) = heard.recv().await {
-                            if this.update(cx, |s, cx| s.dictated(event, cx)).is_err() {
+                            if this
+                                .update(cx, |s, cx| {
+                                    s.accept_draft(&stop, target, event, cx);
+                                })
+                                .is_err()
+                            {
                                 return;
                             }
                         }
                         let _ = this.update(cx, |s, cx| {
                             // The user may have turned on voice control since.
-                            if s.mic.as_ref().is_some_and(|mic| Arc::ptr_eq(mic, &stop)) {
+                            if s.owns_recording(&stop) {
                                 s.end_listening(cx);
+                                if target == s.editing && target.is_none() {
+                                    s.open(cx);
+                                }
                             }
-                            s.open(cx);
                         });
                     })
                     .detach();
@@ -1312,20 +1616,20 @@ impl Panel {
             }
             Cmd::Compact => self.compact(window, cx),
             Cmd::Open => self.open(cx),
-            Cmd::Review(id, true) => {
-                if let Some(r) = self.jobs.iter().find(|j| j.id == id) {
-                    self.launch(r.task.clone(), Some(id), window, cx)
+            Cmd::Review(target, true) => {
+                if self.editing.is_some() {
+                    self.status = "Finish or discard the follow-up before approving.".into();
+                } else if let Some(r) = self.jobs.iter().find(|j| Target::from(*j) == target) {
+                    self.launch(r.task.clone(), Some(target.id), window, cx)
+                } else {
+                    self.status = "The requested action changed. Review it again.".into();
                 }
             }
-            Cmd::Review(id, false) => self.send(
+            Cmd::Review(target, false) => self.send(
                 Request::Review {
-                    id,
+                    id: target.id,
                     approve: false,
-                    updated: self
-                        .jobs
-                        .iter()
-                        .find(|j| j.id == id)
-                        .map_or(0, |j| j.updated),
+                    updated: target.updated,
                 },
                 cx,
             ),
@@ -1527,7 +1831,10 @@ fn visits<A: Action>(cx: &mut App, page: Page) {
 /// Shortcuts for every system, and the menu bar on the Mac.
 fn commands(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &Hide, cx| cx.hide());
+    on::<Hide>(cx, |s, _, cx| {
+        s.indicator_hidden(cx);
+        cx.hide();
+    });
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &About, _| native::about());
@@ -1540,6 +1847,7 @@ fn commands(cx: &mut App) {
     visits::<ShowSkills>(cx, Page::Skills);
     visits::<Preferences>(cx, Page::Settings);
     on::<CloseWindow>(cx, |s, w, cx| {
+        s.indicator_hidden(cx);
         if put_away(s.tray.is_some(), w, cx) {
             w.remove_window()
         }
@@ -1554,7 +1862,12 @@ fn commands(cx: &mut App) {
     on::<FloatingBar>(cx, |s, w, cx| s.command(Cmd::Compact, w, cx));
     on::<Dictate>(cx, |s, w, cx| s.command(Cmd::Mic, w, cx));
     on::<VoiceControl>(cx, |s, w, cx| s.command(Cmd::Control, w, cx));
-    on::<Minimize>(cx, |_, w, _| w.minimize_window());
+    on::<Minimize>(cx, |s, w, cx| {
+        if !s.pill {
+            s.indicator_hidden(cx);
+        }
+        w.minimize_window();
+    });
     on::<Zoom>(cx, |_, w, _| w.zoom_window());
     on::<FocusNext>(cx, |_, w, cx| w.focus_next(cx));
     on::<FocusPrevious>(cx, |_, w, cx| w.focus_prev(cx));
@@ -1680,6 +1993,12 @@ fn put_away(tray: bool, window: &mut Window, cx: &mut App) -> bool {
 /// Fill the main window.
 fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
     let panel = cx.new(|cx| {
+        cx.observe_window_visibility(window, |s: &mut Panel, visibility, _, cx| {
+            if !s.pill && !visibility.is_visible() {
+                s.indicator_hidden(cx);
+            }
+        })
+        .detach();
         cx.observe_window_appearance(window, |_, w, cx| ui::Theme::sync(w, cx))
             .detach();
         cx.observe_window_activation(window, |s: &mut Panel, w, cx| {
@@ -1697,7 +2016,12 @@ fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
     window.focus(&panel.read(cx).task.focus_handle(cx), cx);
     let weak = panel.downgrade();
     window.on_window_should_close(cx, move |window, cx| {
-        let tray = weak.upgrade().is_some_and(|p| p.read(cx).tray.is_some());
+        let tray = weak
+            .update(cx, |s, cx| {
+                s.indicator_hidden(cx);
+                s.tray.is_some()
+            })
+            .unwrap_or(false);
         put_away(tray, window, cx)
     });
     panel
@@ -1715,6 +2039,39 @@ mod tests {
             .center();
         cx.simulate_click(pos, Modifiers::default());
         cx.run_until_parked();
+    }
+    #[gpui::test]
+    fn profile_speed_and_media_options_are_independent(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        cx.simulate_resize(size(px(970.), px(2400.)));
+        p.update(cx, |p, cx| {
+            p.page = Page::Settings;
+            cx.notify();
+        });
+        click(cx, "Fast");
+        click(cx, "250 ms");
+        click(cx, "Ctrl+Shift+J");
+        p.update(cx, |p, _| {
+            assert!(p.prefs.fast && !p.prefs.openai_fast);
+            assert_eq!(p.prefs.shortcut, 2);
+            assert_eq!(p.prefs.pace_ms, 250);
+            assert!(!p.prefs.move_pointer && !p.prefs.live_screen && !p.prefs.live_audio);
+        });
+        click(cx, "Share one window");
+        p.update(cx, |p, _| {
+            assert!(p.prefs.live_screen && !p.prefs.live_audio && !p.prefs.live_desktop);
+            assert!(p.live_status().is_none());
+        });
+        #[cfg(target_os = "macos")]
+        click(cx, "Include other windows");
+        click(cx, "Share one window");
+        click(cx, "Share voice audio");
+        click(cx, "Start Live");
+        p.update(cx, |p, _| {
+            assert!(p.prefs.live_audio && !p.prefs.live_screen && !p.prefs.live_desktop);
+            assert!(p.live_status().is_none() && p.mic.is_none());
+            assert!(p.status.contains("unlocked background agent"));
+        });
     }
     #[gpui::test]
     fn first_run_offers_tasks_without_a_provider(cx: &mut TestAppContext) {
@@ -1815,14 +2172,14 @@ mod tests {
             p.jobs = vec![record(7, "running", task.clone())];
             for words in ["Use the other one.", "Click Save.", "Computer, be quick."] {
                 let sent = say(p, words, cx);
-                assert!(sent[1].starts_with("Interrupt("), "{words}: {sent:?}");
+                assert!(sent[1].starts_with("Interrupt {"), "{words}: {sent:?}");
                 assert_eq!(sent.len(), 3);
             }
             assert_eq!(say(p, "Wait.", cx), ["Hold", "Pause", "Release"]);
             // Nobody knows what this means, so nothing goes on by itself.
             assert_eq!(say(p, "Lovely weather.", cx), ["Hold", "Pause", "Release"]);
             assert!(p.heard.contains("“Continue”"));
-            assert_eq!(say(p, "Continue.", cx), ["Hold", "Resume", "Release"]);
+            assert!(say(p, "Continue.", cx)[1].starts_with("Resume(Target { id: 7,"));
             assert_eq!(p.heard, "Send the report");
             assert_eq!(say(p, "Never mind.", cx), ["Hold", "Stop", "Release"]);
 
@@ -1836,7 +2193,7 @@ mod tests {
             });
             assert_eq!(say(p, "Continue.", cx), ["Hold", "Release"]);
             assert!(p.heard.starts_with("Select to approve"), "{}", p.heard);
-            assert!(say(p, "No, the other one.", cx)[1].starts_with("Interrupt("));
+            assert!(say(p, "No, the other one.", cx)[1].starts_with("Interrupt {"));
             // Words today are not about a request from this morning.
             p.jobs[0].updated -= 3_600_000;
             assert_eq!(say(p, "No, the other one.", cx), ["Hold", "Release"]);
@@ -1879,15 +2236,10 @@ mod tests {
             };
             p.jobs = vec![record(7, "running", task)];
             let sent = say(p, "No, open Safari instead.", cx);
-            assert_eq!(sent[1], "Stop");
-            assert!(
-                sent[2].starts_with("Submit { goal: \"open Safari\""),
-                "{sent:?}"
-            );
-            assert_eq!(
-                say(p, "Use the other one.", cx),
-                ["Hold", "Stop", "Release"]
-            );
+            assert!(sent[1].starts_with("Replace { target: Target { id: 7,"));
+            assert!(sent[1].contains("open Safari"));
+            assert_eq!(sent.len(), 3);
+            assert!(say(p, "Use the other one.", cx)[1].contains("command: None"));
             assert!(p.heard.contains("whole command"), "{}", p.heard);
             // The next command waits its turn, but not behind a pause.
             let sent = say(p, "Scroll down.", cx);
@@ -1895,7 +2247,7 @@ mod tests {
             p.phase = Phase::Paused;
             let sent = say(p, "Scroll down.", cx);
             assert!(
-                sent[1] == "Stop" && sent[2].starts_with("Submit"),
+                sent[1].starts_with("Replace {") && sent[1].contains("Scroll down"),
                 "{sent:?}"
             );
             // With nothing to correct, this is just conversation.
@@ -1979,7 +2331,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, _| views::Pill(p.downgrade()));
         click(cx, "Continue");
         p.update(cx, |p, cx| {
-            assert_eq!(*p.sent.borrow(), ["Resume"]);
+            assert!(p.sent.borrow()[0].starts_with("Resume(Target { id: 7,"));
             p.phase = Phase::Idle;
             cx.notify();
         });
@@ -2013,6 +2365,167 @@ mod tests {
         assert!(cx.debug_bounds(missing).is_some());
         click(cx, "Desk");
         p.update(cx, |p, _| assert_eq!(p.prefs.microphone, "Desk"));
+    }
+    #[gpui::test]
+    fn dictation_never_interrupts_and_cancellation_discards_late_words(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            p.busy = true;
+            p.jobs = vec![record(2, "running", Job::default())];
+            let first = Arc::new(AtomicBool::new(false));
+            p.mic = Some(first.clone());
+            let phrase = |text| {
+                Ok(Voice::Phrase {
+                    words: sure(text),
+                    more: false,
+                })
+            };
+            p.accept_draft(&first, None, phrase("Draft only"), cx);
+            assert_eq!(p.task.read(cx).value(), "Draft only");
+            assert!(p.sent.borrow().is_empty());
+            p.stop(cx);
+            assert!(first.load(Ordering::SeqCst));
+            p.mic = Some(Default::default());
+            p.accept_draft(&first, None, phrase("Late words"), cx);
+            assert_eq!(p.task.read(cx).value(), "Draft only");
+            assert_eq!(*p.sent.borrow(), ["Stop", "Listening(false)"]);
+        });
+    }
+    #[gpui::test]
+    fn enabling_voice_preserves_mode_and_lock_stops_recording(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update_in(cx, |p, w, cx| {
+            p.pill = true;
+            p.mode = Mode::Guide;
+            p.busy = true;
+            p.scan.speech = true;
+            p.scan.access = [true; 5];
+            p.jobs = vec![record(
+                3,
+                "running",
+                Job {
+                    mode: Mode::Guide,
+                    ..Default::default()
+                },
+            )];
+            p.command(Cmd::Control, w, cx);
+            let recording = p.mic.clone().unwrap();
+            assert_eq!(p.mode, Mode::Guide);
+            assert_eq!(*p.sent.borrow(), ["Listening(true)"]);
+            p.sync(
+                Status {
+                    locked: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert!(recording.load(Ordering::SeqCst));
+            assert!(p.control.is_none() && p.mic.is_none());
+            p.command(Cmd::Mic, w, cx);
+            assert!(p.mic.is_none() && p.locked);
+        });
+    }
+    #[gpui::test]
+    fn spoken_target_cannot_move_to_a_new_task_or_revision(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            listening(p);
+            p.jobs = vec![record(5, "running", Job::default())];
+            for change_id in [false, true] {
+                p.sent.borrow_mut().clear();
+                p.hear(Ok(Voice::Speech), cx);
+                if change_id {
+                    p.jobs[0].id += 1;
+                } else {
+                    p.jobs[0].updated += 1;
+                }
+                p.hear(
+                    Ok(Voice::Phrase {
+                        words: sure("Use the second one."),
+                        more: false,
+                    }),
+                    cx,
+                );
+                assert_eq!(*p.sent.borrow(), ["Hold", "Pause", "Release"]);
+            }
+        });
+    }
+    #[gpui::test]
+    fn floating_follow_up_keeps_voice_task_and_never_approves(cx: &mut TestAppContext) {
+        let (p, _) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            p.pill = true;
+            listening(p);
+            p.jobs = vec![record(
+                7,
+                "running",
+                Job {
+                    goal: "Write a note".into(),
+                    mode: Mode::Guide,
+                    ..Default::default()
+                },
+            )];
+            assert!(say(p, "Use the first title.", cx)[1].contains("Target { id: 7,"));
+            p.jobs[0].updated += 1;
+            p.jobs[0].state = "approval".into();
+            p.sent.borrow_mut().clear();
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            cx.observe(&p, |_, _, cx| cx.notify()).detach();
+            views::Pill(p.downgrade())
+        });
+        cx.simulate_resize(size(px(850.), px(80.)));
+        click(cx, "Follow up");
+        cx.simulate_input("Change the title to Monday");
+        cx.simulate_keystrokes("enter");
+        p.update(cx, |p, _| {
+            let sent = p.sent.borrow();
+            let target = Target::from(&p.jobs[0]);
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert_eq!(sent[0], format!("Compose({target:?})"));
+            assert_eq!(
+                sent[1],
+                format!("Interrupt {{ target: {target:?}, text: \"Change the title to Monday\" }}")
+            );
+            assert!(p.editing.is_none() && p.mic.is_some());
+        });
+        click(cx, "Exit");
+        p.update(cx, |p, _| {
+            assert!(!p.pill && p.mic.is_none() && p.control.is_none());
+            assert!(p.sent.borrow().iter().any(|s| s == "Exit"));
+        });
+    }
+    #[gpui::test]
+    fn inbox_requires_review_when_the_follow_up_target_changes(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            p.jobs = vec![record(
+                5,
+                "done",
+                Job {
+                    goal: "A recently completed task".into(),
+                    ..Default::default()
+                },
+            )];
+            p.show_inbox();
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(980.), px(700.)));
+        click(cx, "Follow up");
+        cx.simulate_input("Try a different font");
+        p.update(cx, |p, cx| {
+            p.jobs[0].updated += 1;
+            cx.notify();
+        });
+        cx.simulate_keystrokes("enter");
+        p.update(cx, |p, _| assert_eq!(p.sent.borrow().len(), 1));
+        click(cx, "Use latest");
+        click(cx, "Update");
+        p.update(cx, |p, _| {
+            let sent = p.sent.borrow();
+            assert_eq!(sent.len(), 3, "{sent:?}");
+            assert!(sent[2].starts_with("Interrupt {") && sent[2].contains("Try a different font"));
+        });
     }
     #[gpui::test]
     fn dictation_fills_the_task_while_the_user_speaks(cx: &mut TestAppContext) {
@@ -2062,8 +2575,8 @@ mod tests {
             assert!(p.tracking.is_none() && p.control.is_some());
             assert_eq!(say(p, "Stop listening.", cx), ["Hold", "Listening(false)"]);
             assert!(p.control.is_none() && p.mic.is_none() && p.pill);
-            // Control ends with voice control.
-            assert_eq!(p.mode, Mode::Ask);
+            // Ending voice input preserves the chosen mode.
+            assert_eq!(p.mode, Mode::Control);
         });
     }
     #[gpui::test]
@@ -2091,7 +2604,7 @@ mod tests {
             listening(p);
             p.obey(&sure("Emergency stop."), cx);
             assert!(p.locked);
-            p.end_listening(cx);
+            assert!(p.mic.is_none() && p.control.is_none());
             p.scan.speech = true;
             p.scan.access = [true; 5];
             p.command(Cmd::Control, w, cx);
@@ -2104,10 +2617,13 @@ mod tests {
         assert!(cx.debug_bounds("Turn back on").is_some());
         p.update(cx, |p, cx| {
             p.sync(Status::default(), cx);
-            assert!(!p.locked);
+            assert!(p.locked, "A stale status reply cannot clear emergency stop");
         });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("Turn back on").is_none());
+        click(cx, "Turn back on");
+        p.update(cx, |p, _| {
+            assert_eq!(p.sent.borrow().last().unwrap(), "Unlock");
+            assert!(p.locked, "Wait for the daemon to confirm the unlock");
+        });
     }
     #[gpui::test]
     fn a_mode_chosen_during_the_countdown_counts(cx: &mut TestAppContext) {

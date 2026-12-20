@@ -4,7 +4,7 @@ mod x11;
 pub use x11::{Display, WindowInfo, connect, frontmost};
 
 use anyhow::{Context, Result, ensure};
-use skyhand_core::{Element, Observation, Policy};
+use skyhand_core::{Element, Observation, Policy, WindowFrame};
 use std::{
     collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
@@ -65,6 +65,20 @@ pub fn permissions() -> (bool, bool) {
     };
     let ax = run(async { applications(&bus().await?).await }).is_ok();
     (ax && x11::check_composite(&display.conn).is_ok(), ax)
+}
+
+pub fn front_window() -> Result<u64> {
+    let window = Display::new()?.active()?;
+    Ok(crate::window_key(window.pid, window.xid))
+}
+
+pub fn front_frame() -> Result<(u64, Option<WindowFrame>)> {
+    let display = Display::new()?;
+    let window = display.active()?;
+    Ok((
+        crate::window_key(window.pid, window.xid),
+        Some(display.frame(&window)),
+    ))
 }
 
 async fn applications(bus: &Connection) -> Result<Vec<Object>> {
@@ -234,6 +248,8 @@ impl Snapshot {
             "Protected application or window"
         );
         let mut obs = Observation {
+            window: crate::window_key(window.pid, window.xid),
+            frame: Some(display.frame(&window)),
             app: window.app.clone(),
             title: window.title.clone(),
             width: window.display.0,
@@ -284,6 +300,7 @@ impl Snapshot {
         );
         ensure!(window == display.active()?, "Foreground window changed");
         let mut rgba = if pixels {
+            crate::allow_capture(&obs)?;
             display.capture(&window)?
         } else {
             Vec::new()
@@ -320,7 +337,12 @@ fn same_tree(current: &Observation, expected: &Observation) -> bool {
 }
 
 pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
-    Ok(run(Snapshot::read(policy, pixels))?.obs)
+    let obs = run(Snapshot::read(policy, pixels))?.obs;
+    if pixels {
+        // Finish the first AT-SPI runtime before starting a fresh inspection.
+        crate::recheck_capture(&obs, policy)?;
+    }
+    Ok(obs)
 }
 
 /// Scrolling has no mark ID. Check the same process, window and visible

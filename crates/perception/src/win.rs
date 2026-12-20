@@ -1,12 +1,13 @@
 //! UI Automation and Windows.Graphics.Capture share one foreground HWND.
 //! UIA rectangles and input coordinates are physical desktop pixels.
 use anyhow::{Context, Result, ensure};
-use skyhand_core::{Element, Observation, Policy};
+use skyhand_core::{Element, Observation, Policy, WindowFrame};
 use std::{collections::VecDeque, path::Path, sync::mpsc, time::Duration};
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
         Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -122,6 +123,26 @@ pub fn frontmost() -> Result<(i32, String)> {
     identity(Window::foreground()?)
 }
 
+pub fn front_window() -> Result<u64> {
+    foreground().map(|(id, _)| id)
+}
+
+pub fn front_frame() -> Result<(u64, Option<WindowFrame>)> {
+    let (id, hwnd) = foreground()?;
+    Ok((id, window_frame(hwnd)))
+}
+
+fn foreground() -> Result<(u64, HWND)> {
+    let window = Window::foreground()?;
+    let pid = window.process_id()?;
+    ensure!(
+        pid != 0 && pid != std::process::id(),
+        "Focus another application"
+    );
+    let hwnd = HWND(window.as_raw_hwnd());
+    Ok((crate::window_key(pid, hwnd.0 as usize), hwnd))
+}
+
 pub struct Automation {
     pub uia: IUIAutomation,
     pub hwnd: HWND,
@@ -230,6 +251,7 @@ fn tree(client: &Automation, obs: &mut Observation) -> Result<()> {
                 break;
             }
             if node.CurrentProcessId()? != client.pid {
+                obs.partial = true;
                 continue;
             }
             if node.CurrentIsPassword()?.as_bool() {
@@ -264,7 +286,16 @@ fn tree(client: &Automation, obs: &mut Observation) -> Result<()> {
                 }
             }
             let mut child = walker.GetFirstChildElement(&node);
-            while let Ok(item) = child {
+            loop {
+                let item = match child {
+                    Ok(item) => item,
+                    // A successful UIA call with no more nodes yields a null
+                    // interface, which windows-rs reports as Error::empty().
+                    Err(error) => {
+                        obs.partial |= error.code().is_err();
+                        break;
+                    }
+                };
                 if queue.len() + visited >= 640 {
                     obs.partial = true;
                     break;
@@ -336,7 +367,22 @@ fn bounds(hwnd: HWND) -> Result<RECT> {
     Ok(rect)
 }
 
-fn capture(client: &Automation, obs: &mut Observation) -> Result<()> {
+fn window_frame(hwnd: HWND) -> Option<WindowFrame> {
+    let rect = bounds(hwnd).ok()?;
+    // SAFETY: query a borrowed HWND. A missing monitor gives a null handle,
+    // which disables translation. The guide also requires full visibility.
+    let display = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+    Some(WindowFrame {
+        x: rect.left,
+        y: rect.top,
+        w: rect.right.abs_diff(rect.left),
+        h: rect.bottom.abs_diff(rect.top),
+        display: display.0 as usize as u64,
+    })
+}
+
+fn capture(client: &Automation, obs: &mut Observation, policy: &Policy) -> Result<()> {
+    crate::allow_capture(obs)?;
     let (out, rx) = mpsc::channel();
     let rect = bounds(client.hwnd)?;
     let flags = Snapshot {
@@ -367,6 +413,7 @@ fn capture(client: &Automation, obs: &mut Observation) -> Result<()> {
     stream.stop()?;
     let mut rgba = data.context("Window capture timed out")??;
     client.focused()?;
+    crate::recheck_capture(obs, policy)?;
     ensure!(bounds(client.hwnd)? == rect, "Window moved during capture");
     let (w, h) = crate::compact_size(obs.width, obs.height);
     obs.fingerprint = crate::fingerprint(obs, &rgba);
@@ -381,6 +428,8 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
     let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     ensure!(width > 0 && height > 0, "Primary display unavailable");
     let mut obs = Observation {
+        window: crate::window_key(client.pid as u32, client.hwnd.0 as usize),
+        frame: window_frame(client.hwnd),
         app: client.app.clone(),
         title: client.title.clone(),
         width: width as u32,
@@ -388,9 +437,13 @@ pub fn observe(pixels: bool, policy: &Policy) -> Result<Observation> {
         ..Default::default()
     };
     tree(&client, &mut obs)?;
+    ensure!(
+        obs.frame == window_frame(client.hwnd),
+        "Window moved during inspection"
+    );
     ensure!(!obs.secure, "Secure field in the focused window");
     if pixels {
-        capture(&client, &mut obs)?;
+        capture(&client, &mut obs, policy)?;
     } else {
         obs.fingerprint = crate::fingerprint(&obs, &[]);
     }

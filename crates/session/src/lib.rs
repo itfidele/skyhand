@@ -26,6 +26,42 @@ const NOTES: usize = 96 * 1024;
 /// The room for the descriptions of all skills together.
 const LIST: usize = 12 * 1024;
 
+fn check_window(
+    action: &Action,
+    obs: &Observation,
+    front: impl FnOnce() -> Result<(u64, Option<skyhand_core::WindowFrame>)>,
+) -> Result<()> {
+    if !matches!(action, Action::OpenApp { .. } | Action::WebSearch { .. }) {
+        ensure!(
+            obs.window != 0 && front()? == (obs.window, obs.frame),
+            "The active window changed. Refresh the target."
+        );
+    }
+    Ok(())
+}
+
+/// Require two equal observations of a changed window. Both profiles use
+/// the same success criterion and upper bound. The reader records sleep
+/// separately from the cost of acquiring the observation.
+pub fn wait_for_change(
+    fast: bool,
+    before: Option<u64>,
+    mut read: impl FnMut(Duration) -> Result<u64>,
+) -> Result<()> {
+    let mut previous = before;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        let tick = Instant::now();
+        std::thread::sleep(Duration::from_millis(if fast { 35 } else { 90 }));
+        let now = Some(read(tick.elapsed())?);
+        if now != before && now == previous {
+            break;
+        }
+        previous = now;
+    }
+    Ok(())
+}
+
 pub struct Session {
     pub task: Task,
     pub settings: Settings,
@@ -152,6 +188,8 @@ impl Session {
             || self.settings.policy.allow != latest.policy.allow
             || self.settings.policy.deny != latest.policy.deny
             || latest.spend < self.settings.spend
+            || (self.settings.openai_fast && !latest.openai_fast)
+            || (self.settings.move_pointer && !latest.move_pointer)
             || (self.task.unattended && latest.idle > self.settings.idle)
         {
             self.state = "failed".into();
@@ -194,7 +232,9 @@ impl Session {
         self.budget()?;
         ensure!(self.state == "running", "Session is paused");
         self.enter(Event::Observe)?;
+        let started = Instant::now();
         let result = self.look(pixels);
+        self.task.timings.observation_ms += started.elapsed().as_millis() as u64;
         if self.state == "running" {
             self.enter(Event::Think)?;
         }
@@ -232,17 +272,10 @@ impl Session {
     fn wait(&mut self) -> Result<()> {
         let pixels = self.last.as_ref().is_some_and(|o| !o.png.is_empty());
         let before = self.last.as_ref().map(|o| o.fingerprint);
-        let mut previous = before;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(1500) {
-            std::thread::sleep(Duration::from_millis(90));
-            let now = Some(self.read(pixels)?.fingerprint);
-            if now != before && now == previous {
-                break;
-            }
-            previous = now
-        }
-        Ok(())
+        wait_for_change(self.settings.fast, before, |delay| {
+            self.task.timings.render_wait_ms += delay.as_millis() as u64;
+            Ok(self.read(pixels)?.fingerprint)
+        })
     }
     /// Whether the user wrote the search in the task. Screen content cannot
     /// make a model send other words to a search engine without approval.
@@ -272,6 +305,21 @@ impl Session {
         self.log("Waiting for approval".into())?;
         bail!("Approval required")
     }
+    fn first_step(&mut self) {
+        let elapsed = self.task.elapsed_ms + self.started.elapsed().as_millis() as u64;
+        self.task.timings.first_step_ms.get_or_insert(elapsed);
+    }
+    fn pace(&mut self) -> Result<()> {
+        let start = Instant::now();
+        let delay = Duration::from_millis(self.settings.pace_ms.min(2000));
+        while let Some(left) = delay.checked_sub(start.elapsed()) {
+            self.budget()?;
+            self.driver.check(self.generation)?;
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        self.task.timings.pacing_ms += start.elapsed().as_millis() as u64;
+        Ok(())
+    }
     fn mutate(&mut self, action: &Action) -> Result<String> {
         ensure!(
             self.task.mode == Mode::Control,
@@ -289,6 +337,12 @@ impl Session {
             self.state = "paused".into();
             bail!("Another driver took control");
         }
+        if let Err(error) = self.pace() {
+            if !error.is::<Held>() && !self.driver.stopped() {
+                self.state = "paused".into();
+            }
+            return Err(error);
+        }
         let obs = self.last.as_ref().context("Read ui_tree before acting")?;
         let decision = self
             .settings
@@ -301,13 +355,16 @@ impl Session {
             self.ask(request)?;
         }
         let obs = self.last.as_ref().context("Read ui_tree before acting")?;
-        let approval = (self.approved, self.task.held.take());
-        self.approved = false;
         let step = match action {
             Action::Click { id } => {
                 let el = obs.element(*id)?;
                 let (x, y) = el.center();
+                let start = Instant::now();
+                if !el.label.is_empty() {
+                    skyhand_core::response::check(&el.label)?;
+                }
                 skyhand_overlay::show(x, y, &el.label, self.settings.speed)?;
+                self.task.timings.overlay_ms += start.elapsed().as_millis() as u64;
                 format!("Click {} in {}", el.label, obs.app)
             }
             Action::TypeText { text } => {
@@ -328,7 +385,18 @@ impl Session {
         let generation = self.generation;
         self.budget()?;
         self.require_current_permissions()?;
+        // A label can stay the same while the approved effect changes during
+        // the pacing delay or pointer animation. Compare the whole observation.
+        if let (true, Some(held)) = (self.approved, self.task.held.clone()) {
+            self.driver.check(generation)?;
+            ensure!(
+                held.action == *action && self.read(held.pixels)?.fingerprint == held.fingerprint,
+                "Target changed since approval. Start a new task."
+            );
+        }
         self.enter(Event::Act)?;
+        let approval = (self.approved, self.task.held.take());
+        self.approved = false;
         self.task.in_flight = Some(step.clone());
         self.save()?;
         let obs = self.last.as_ref().context("Read the screen")?;
@@ -342,7 +410,10 @@ impl Session {
             );
             Ok(())
         };
-        let result = skyhand_actuation::perform_guarded(action, obs, &check, &idle);
+        let movement = self.settings.move_pointer.then_some(self.settings.speed);
+        let result = check()
+            .and_then(|_| check_window(action, obs, skyhand_perception::front_frame))
+            .and_then(|_| skyhand_actuation::perform_paced(action, obs, &check, &idle, movement));
         self.task.in_flight = None;
         if let Err(e) = result {
             if e.is::<Held>() {
@@ -372,6 +443,7 @@ impl Session {
             self.log(format!("Interrupted {step} · {e}"))?;
             return Err(e);
         }
+        self.first_step();
         self.task.steps.push(step.clone());
         self.log(step.clone())?;
         // A one-step command needs no further observation. An app opened by
@@ -563,6 +635,16 @@ impl Session {
         self.budget()?;
         action.validate()?;
         ensure!(self.state == "running", "Task is on hold");
+        if matches!(
+            action,
+            Action::Point { .. } | Action::Done { .. } | Action::Annotate { .. }
+        ) {
+            // A completed answer can arrive while the user is speaking a
+            // correction, changing permissions or composing a new direction.
+            self.driver.wait()?;
+            self.budget()?;
+            self.require_current_permissions()?;
+        }
         let outcome = match &action {
             Action::Screenshot {} => {
                 self.read(true)?;
@@ -572,18 +654,41 @@ impl Session {
                 self.wait()?;
                 "Refreshed".into()
             }
+            Action::Annotate { steps, style } => {
+                ensure!(
+                    self.task.mode != Mode::Ask,
+                    "Highlighting is off in Ask mode"
+                );
+                let obs = self.last.as_ref().context("Read ui_tree first")?;
+                for step in steps {
+                    obs.element(step.id)?;
+                }
+                let started = Instant::now();
+                skyhand_overlay::annotate_guarded(obs, steps.clone(), style.clone(), &|| {
+                    self.budget()
+                })?;
+                self.task.timings.overlay_ms += started.elapsed().as_millis() as u64;
+                let summary = format!(
+                    "{} guide steps. Say “Next step” or “Clear annotations”.",
+                    steps.len()
+                );
+                if self.task.mode == Mode::Guide {
+                    self.task.summary = summary.clone();
+                }
+                summary
+            }
             Action::Point { id, caption } => {
                 ensure!(
                     self.task.mode != Mode::Ask,
                     "Highlighting is off in Ask mode"
                 );
-                let target = self
-                    .last
-                    .as_ref()
-                    .context("Read ui_tree first")?
-                    .element(*id)?;
+                let obs = self.last.as_ref().context("Read ui_tree first")?;
+                let target = obs.element(*id)?;
+                check_window(&action, obs, skyhand_perception::front_frame)?;
                 let (x, y) = target.center();
+                let started = Instant::now();
                 skyhand_overlay::show(x, y, caption, self.settings.speed)?;
+                self.task.timings.overlay_ms += started.elapsed().as_millis() as u64;
                 if self.task.mode == Mode::Guide {
                     self.task.summary = caption.clone();
                 }
@@ -596,6 +701,12 @@ impl Session {
             _ if action.off_screen() => return self.extend(&action),
             _ => return self.mutate(&action),
         };
+        if matches!(
+            action,
+            Action::Point { .. } | Action::Done { .. } | Action::Annotate { .. }
+        ) {
+            self.first_step();
+        }
         self.task.steps.push(outcome.clone());
         self.log(outcome.clone())?;
         Ok(outcome)
@@ -711,7 +822,7 @@ impl Session {
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let token = skyhand_mcp::token();
         let prompt = format!(
-            "Task: {:?}. {} mode. Completed steps {:?}. Use only these MCP tools, do not call run_task. To use the screen, first read ui_tree. If its app is Desktop, no window is open, so start with open_app or web_search. In Ask mode only read and answer. In Guide mode use point, never act. In Control mode refresh ui_tree to verify after changes. Finish with one short summary.{}",
+            "Task: {:?}. {} mode. Completed steps {:?}. Use only these MCP tools, do not call run_task. To use the screen, first read ui_tree. If its app is Desktop, no window is open, so start with open_app or web_search. In Ask mode only read and answer. In Guide mode use point or annotate for a tutorial, never act. In Control mode refresh ui_tree to verify after changes. Finish with one short summary.{}",
             self.task.goal,
             self.task.mode.name(),
             self.task.steps,
@@ -733,6 +844,10 @@ impl Session {
             .latency_ms
             .push(start.elapsed().as_millis() as u64);
         let summary = result?;
+        self.driver.wait()?;
+        self.budget()?;
+        self.require_current_permissions()?;
+        skyhand_core::response::check(&summary)?;
         ensure!(
             self.observations > before.0 || self.task.steps.len() > before.1,
             "The model answered without looking at anything"
@@ -914,7 +1029,14 @@ impl Session {
             let result = if provider.is_host() {
                 self.host(&provider)
             } else {
-                self.direct(&provider)
+                let paid = self.settings.openai_fast
+                    && self.settings.pinned == "openai"
+                    && provider.id == "openai"
+                    && !self.task.unattended;
+                if paid {
+                    self.task.model.push_str(" · Fast requested");
+                }
+                self.direct(&provider.for_session(self.settings.fast, paid))
             };
             match result {
                 Ok(()) => return Ok(()),
@@ -1366,6 +1488,84 @@ done"#;
         assert!(session.validate_permissions(&latest).is_err());
     }
     #[test]
+    fn never_send_input_to_a_replacement_window_with_the_same_title() {
+        let mut obs = Observation {
+            window: 12,
+            title: "Draft".into(),
+            ..Default::default()
+        };
+        let action = Action::Key {
+            key: "enter".into(),
+        };
+        let frame = skyhand_core::WindowFrame {
+            x: 10,
+            y: 60,
+            w: 700,
+            h: 450,
+            display: 1,
+        };
+        obs.frame = Some(frame);
+        assert!(check_window(&action, &obs, || Ok((12, Some(frame)))).is_ok());
+        assert!(check_window(&action, &obs, || Ok((13, Some(frame)))).is_err());
+        let moved = skyhand_core::WindowFrame { x: 30, ..frame };
+        assert!(check_window(&action, &obs, || Ok((12, Some(moved)))).is_err());
+        assert!(check_window(&action, &obs, || Ok((12, None))).is_err());
+        assert!(check_window(&action, &obs, || anyhow::bail!("unknown")).is_err());
+        obs.window = 0;
+        assert!(check_window(&action, &obs, || Ok((0, Some(frame)))).is_err());
+        assert!(
+            check_window(
+                &Action::OpenApp {
+                    name: "Test".into()
+                },
+                &obs,
+                || panic!()
+            )
+            .is_ok()
+        );
+    }
+    #[test]
+    fn cancelled_pacing_never_sends_input_or_uses_approval() {
+        let mut s = fixture();
+        s.task.mode = Mode::Control;
+        s.settings.pace_ms = 1500;
+        let driver = s.driver.clone();
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                driver.interrupt(true);
+            });
+            assert!(
+                s.mutate(&Action::OpenApp {
+                    name: "Cancelled".into()
+                })
+                .is_err()
+            );
+        });
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(s.task.in_flight.is_none() && s.task.steps.is_empty());
+    }
+    #[test]
+    fn rejected_guide_commands_cannot_launch_a_renderer() {
+        let mut s = fixture();
+        s.task.mode = Mode::Ask;
+        let action =
+            Action::parse(r#"{"action":"annotate","steps":[{"id":1,"caption":"First"}]}"#).unwrap();
+        assert!(
+            s.execute(action)
+                .unwrap_err()
+                .to_string()
+                .contains("Ask mode")
+        );
+        s.task.mode = Mode::Guide;
+        let action =
+            Action::parse(r#"{"action":"annotate","steps":[{"id":8,"caption":"Missing"}]}"#)
+                .unwrap();
+        assert!(s.execute(action).is_err());
+        assert!(s.task.steps.is_empty());
+    }
+    #[test]
     fn invalid_output_retried_twice() {
         let mut s = fixture();
         assert!(s.direct(&Fake("invalid")).is_err());
@@ -1393,6 +1593,26 @@ done"#;
         s.direct(&Fake(r#"{"action":"done","summary":"Two folders"}"#))
             .unwrap();
         assert_eq!(s.task.summary, "Two folders");
+    }
+    #[test]
+    fn interrupted_answer_during_follow_up_never_becomes_a_summary() {
+        let mut s = fixture();
+        let driver = s.driver.clone();
+        driver.hold(true);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                driver.interrupt(true);
+                driver.hold(false);
+            });
+            assert!(
+                s.execute(Action::Done {
+                    summary: "Old plan".into()
+                })
+                .is_err()
+            );
+        });
+        assert!(s.task.summary.is_empty() && s.task.steps.is_empty());
     }
     #[test]
     fn stop_does_not_wait_for_a_slow_model() {

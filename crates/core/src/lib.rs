@@ -1,3 +1,5 @@
+pub mod annotation;
+pub mod response;
 mod risk;
 pub mod safety;
 pub mod schedule;
@@ -37,8 +39,26 @@ impl Element {
         )
     }
 }
+
+/// Native window bounds, in the same desktop units as the accessible controls.
+/// A zero display means that motion cannot be attributed to one known monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowFrame {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub display: u64,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Observation {
+    /// Native identity of the selected window. Never sent to a model.
+    #[serde(skip)]
+    pub window: u64,
+    /// Local-only evidence for tracking a moving window across observations.
+    #[serde(skip)]
+    pub frame: Option<WindowFrame>,
     pub app: String,
     pub title: String,
     pub secure: bool,
@@ -168,6 +188,11 @@ impl Mode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    Annotate {
+        steps: Vec<annotation::Step>,
+        #[serde(default)]
+        style: annotation::Style,
+    },
     Point {
         id: u32,
         caption: String,
@@ -229,6 +254,14 @@ impl Action {
         };
         ensure!(
             match self {
+                Self::Annotate { steps, style } => {
+                    style.validate()?;
+                    for step in steps {
+                        step.validate()?;
+                        response::check(&step.caption)?;
+                    }
+                    (1..=12).contains(&steps.len())
+                }
                 Self::Point { id, caption } => *id > 0 && line(caption, 300),
                 Self::Click { id } => *id > 0,
                 Self::TypeText { text } => line(text, 4096),
@@ -261,6 +294,11 @@ impl Action {
             },
             "Invalid action fields"
         );
+        match self {
+            Self::Point { caption, .. } => response::check(caption)?,
+            Self::Done { summary } => response::check(summary)?,
+            _ => {}
+        }
         Ok(())
     }
 }
@@ -278,6 +316,7 @@ pub struct Task {
     pub active: String,
     pub model: String,
     pub latency_ms: Vec<u64>,
+    pub timings: Timings,
     pub replans: u8,
     pub held: Option<safety::Approval>,
     pub elapsed_ms: u64,
@@ -293,6 +332,18 @@ pub struct Task {
     /// the task waits, so that a model can go on from there.
     pub notes: Vec<(String, String)>,
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Timings {
+    pub observation_ms: u64,
+    pub overlay_ms: u64,
+    pub render_wait_ms: u64,
+    pub pacing_ms: u64,
+    pub first_step_ms: Option<u64>,
+    pub approval_ms: u64,
+    pub focus_ms: u64,
+    pub speech_ms: u64,
+}
 impl Task {
     pub fn prompt(&self) -> String {
         let choices = match self.mode {
@@ -300,7 +351,7 @@ impl Task {
                 r#"ASK mode. Answer from the observation and change nothing. Return {"action":"done","summary":"the answer in one to three short sentences"}. If the observation does not contain the answer, say so in the summary. Never click, type or highlight."#
             }
             Mode::Guide => {
-                r#"GUIDE mode. Return {"action":"point","id":1,"caption":"where to look"}. Never click. If unavailable explain via done."#
+                r#"GUIDE mode. Return {"action":"point","id":1,"caption":"where to look"}. For tutorials or drawings use {"action":"annotate","steps":[{"id":1,"caption":"Start here","shape":"circle"}],"style":{"text":"white","background":"navy"}}. Use 1-12 visible targets in order, captions up to 110 characters, shape circle, rectangle, arrow or {"path":{"points":[[0,100],[50,0],[100,100]]}} in target percentages. Never click. If unavailable explain via done."#
             }
             Mode::Control => {
                 r#"CONTROL mode. Choose one of {"action":"click","id":1}, {"action":"key","key":"enter"}, {"action":"type_text","text":"value"}, {"action":"scroll","dy":240}, {"action":"open_app","name":"Finder"}, {"action":"web_search","query":"words from the task"}, {"action":"wait_for_change"}. If the app is Desktop, no window is open. Start with open_app or web_search. Use point only for guidance."#

@@ -10,7 +10,7 @@ anyhow.workspace = true
 png = "0.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13.2", features = ["composite", "res"] }
+x11rb = { version = "0.13.2", features = ["composite", "res", "randr"] }
 zbus = { version = "6.6", default-features = false, features = ["tokio", "proxy"] }
 tokio = { version = "1", features = ["rt", "time"] }
 
@@ -27,7 +27,7 @@ objc2-screen-capture-kit = "0.3.2"
 [target.'cfg(windows)'.dependencies]
 windows-capture = "1.5.0"
 windows = { version = "0.61.3", features = [
-  "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Com",
+  "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Com",
   "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_HiDpi",
   "Win32_UI_WindowsAndMessaging"
 ] }

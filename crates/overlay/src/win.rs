@@ -1,6 +1,6 @@
 //! Win32 layered tool window. Only the small sprite area is repainted. No
 //! activation, input hooks, capture or real pointer movement is involved.
-use super::{Mark, arrived};
+use super::{Drawing, Link, Mark, arrived};
 use anyhow::{Result, ensure};
 use std::{
     ptr::{null, null_mut},
@@ -64,16 +64,26 @@ impl Drop for Surface {
 }
 
 impl Surface {
-    fn new() -> Result<Self> {
+    fn new(large: bool) -> Result<Self> {
         // SAFETY: this dedicated thread has no prior windows. STATIC is a
         // system class. The hidden top-level popup has no owner or input.
         unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let scale = (GetDpiForSystem() as f64 / 96.).clamp(1., 4.);
             let px = |v: i32| (f64::from(v) * scale).round() as i32;
-            let size = SIZE {
-                cx: px(520),
-                cy: px(194),
+            let size = if large {
+                let cx = GetSystemMetrics(SM_CXSCREEN);
+                let cy = GetSystemMetrics(SM_CYSCREEN);
+                ensure!(
+                    cx > 0 && cy > 0 && i64::from(cx) * i64::from(cy) <= 36_000_000,
+                    "Unsupported tutorial display size"
+                );
+                SIZE { cx, cy }
+            } else {
+                SIZE {
+                    cx: px(520),
+                    cy: px(194),
+                }
             };
             let window = CreateWindowExW(
                 STYLES,
@@ -108,7 +118,7 @@ impl Surface {
                 clear: CreateSolidBrush(CLEAR),
                 lime: CreateSolidBrush(LIME),
                 navy: CreateSolidBrush(NAVY),
-                edge: CreatePen(PS_SOLID, px(2), NAVY),
+                edge: CreatePen(PS_SOLID, px(if large { 6 } else { 2 }), NAVY),
                 ring: CreatePen(PS_SOLID, px(3), LIME),
                 font: CreateFontW(
                     -px(15),
@@ -253,7 +263,7 @@ impl Surface {
 }
 
 pub(crate) fn present(mark: Mark) -> Result<()> {
-    let surface = Surface::new()?;
+    let surface = Surface::new(false)?;
     let mut cursor = POINT::default();
     // SAFETY: metrics are queried in the same pixel coordinate system as the
     // window. GetCursorPos writes into the provided stack slot.
@@ -314,6 +324,91 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(12));
     }
+}
+
+pub(crate) fn draw(drawing: Drawing, mut link: Link) -> Result<()> {
+    let surface = Surface::new(true)?;
+    let scene = drawing.layout(surface.size.cx, surface.size.cy, surface.scale)?;
+    let dest = POINT::default();
+    let dc = surface.dc;
+    let px = |v: i32| (f64::from(v) * surface.scale).round() as i32;
+    let bgr = |[r, g, b]: [u8; 3]| {
+        let c = u32::from_le_bytes([r, g, b, 0]);
+        // Keep user colors distinct from the transparent color key.
+        if c == CLEAR { c - 1 } else { c }
+    };
+    // SAFETY: the dedicated helper owns the non-activating, transparent window
+    // and the GDI handles. All point and UTF-16 buffers live through each call.
+    unsafe {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: surface.size.cx,
+            bottom: surface.size.cy,
+        };
+        ensure!(
+            FillRect(dc, &area, surface.clear) != 0,
+            "Cannot clear tutorial"
+        );
+        for pen in [surface.edge, surface.ring] {
+            SelectObject(dc, pen);
+            for stroke in &scene.strokes {
+                let points: Vec<_> = stroke.iter().map(|&[x, y]| POINT { x, y }).collect();
+                ensure!(
+                    Polyline(dc, points.as_ptr(), points.len() as i32) != 0,
+                    "Cannot draw tutorial"
+                );
+            }
+        }
+        let [x, y, w, h] = scene.label;
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc, bgr(scene.background));
+        RoundRect(dc, x, y, x + w, y + h, px(24), px(24));
+        SetTextColor(dc, bgr(scene.text));
+        for (i, line) in scene.lines.iter().enumerate() {
+            let line: Vec<_> = line.encode_utf16().collect();
+            let top = y + px(8) + px(20) * i as i32;
+            let mut text = RECT {
+                left: x + px(8),
+                top,
+                right: x + w - px(8),
+                bottom: top + px(20),
+            };
+            DrawTextW(
+                dc,
+                line.as_ptr(),
+                line.len() as i32,
+                &mut text,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+        ensure!(
+            UpdateLayeredWindow(
+                surface.window,
+                null_mut(),
+                &dest,
+                &surface.size,
+                dc,
+                &dest,
+                CLEAR,
+                null(),
+                ULW_COLORKEY
+            ) != 0,
+            "Cannot present tutorial"
+        );
+        link.verify_position()?;
+        ShowWindow(surface.window, SW_SHOWNOACTIVATE);
+        arrived()?;
+        while link.alive() {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                ensure!(msg.message != WM_QUIT, "Overlay closed");
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 mod cloud;
 pub mod commands;
 mod host;
+pub mod live;
 mod local;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -37,7 +38,7 @@ pub struct Provider {
 enum Transport {
     Host(host::Cli),
     Local(u16),
-    OpenAi,
+    OpenAi { fast: bool },
     Api(Api),
     Builtin,
 }
@@ -111,7 +112,7 @@ fn cloud_providers(has_key: impl Fn(&str) -> bool) -> impl Iterator<Item = Provi
             id: "openai".into(),
             model: OPENAI_MODEL.into(),
             local: false,
-            transport: Transport::OpenAi,
+            transport: Transport::OpenAi { fast: false },
         },
         Api::Gemini.provider(),
         Api::OpenRouter.provider(),
@@ -146,10 +147,40 @@ fn response(result: Result<ureq::Response, ureq::Error>) -> Result<Value> {
     )?)
 }
 
+/// In the fast profile, retain a bounded HTTP connection pool across the
+/// steps of this task only. Paid model speed has its own separate consent.
+#[derive(Clone)]
+pub struct SessionBrain {
+    provider: Provider,
+    client: Option<ureq::Agent>,
+}
+
+impl Brain for SessionBrain {
+    fn next(&self, prompt: &str, obs: &Observation) -> Result<Reply> {
+        match &self.client {
+            Some(client) => self.provider.request(client, prompt, obs),
+            None => self.provider.next(prompt, obs),
+        }
+    }
+}
 impl Brain for Provider {
     fn next(&self, prompt: &str, obs: &Observation) -> Result<Reply> {
+        self.request(&http(Duration::from_secs(75)), prompt, obs)
+    }
+}
+impl Provider {
+    pub fn for_session(&self, fast: bool, paid_fast: bool) -> SessionBrain {
+        let mut provider = self.clone();
+        if let Transport::OpenAi { fast } = &mut provider.transport {
+            *fast = paid_fast;
+        }
+        SessionBrain {
+            provider,
+            client: fast.then(|| http(Duration::from_secs(75))),
+        }
+    }
+    fn request(&self, client: &ureq::Agent, prompt: &str, obs: &Observation) -> Result<Reply> {
         ensure!(!obs.secure, "capture is sensitive");
-        let client = http(Duration::from_secs(75));
         match self.transport {
             Transport::Host(_) => bail!("agent-host brain requires an MCP session"),
             Transport::Builtin => Ok(Reply {
@@ -164,14 +195,14 @@ impl Brain for Provider {
                 obs,
             ),
             Transport::Local(port) => self.direct(
-                &client,
+                client,
                 &format!("http://127.0.0.1:{port}/v1/chat/completions"),
                 None,
                 prompt,
                 obs,
             ),
-            Transport::OpenAi => self.direct(
-                &client,
+            Transport::OpenAi { .. } => self.direct(
+                client,
                 "https://api.openai.com/v1/responses",
                 Some(&api_key("openai")?),
                 prompt,
@@ -204,12 +235,12 @@ impl Provider {
             Transport::Host(_) | Transport::Builtin | Transport::Api(_) => {
                 bail!("wrong brain transport")
             }
-            Transport::OpenAi => {
+            Transport::OpenAi { fast } => {
                 let mut content = vec![json!({"type":"input_text","text":user})];
                 if let Some(data) = image {
                     content.push(json!({"type":"input_image","image_url":data,"detail":"high"}));
                 }
-                json!({"model":self.model, "instructions":GUARD, "store":false, "max_output_tokens":1024,
+                json!({"model":self.model, "service_tier":if fast {"fast"} else {"default"}, "instructions":GUARD, "store":false, "max_output_tokens":1024,
                     "reasoning":{"effort":"none"}, "text":{"format":{"type":"json_object"}},
                     "input":[{"role":"user","content":content}]})
             }
@@ -227,7 +258,7 @@ impl Provider {
             Transport::Host(_) | Transport::Builtin | Transport::Api(_) => {
                 bail!("wrong brain transport")
             }
-            Transport::OpenAi => {
+            Transport::OpenAi { fast } => {
                 ensure!(data["status"] == "completed", "API response incomplete");
                 let text = data["output"]
                     .as_array()
@@ -243,11 +274,27 @@ impl Provider {
                 let output = data["usage"]["output_tokens"]
                     .as_u64()
                     .context("missing API output usage")?;
+                // The service can downgrade individual requests. Bill estimates
+                // follow the tier actually returned and count cache hits separately.
+                let priority = match data["service_tier"].as_str() {
+                    Some("priority" | "fast") => true,
+                    Some("default") => false,
+                    _ => fast,
+                };
+                let cached = data["usage"]["input_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    .min(input);
+                let factor = if priority { 2.0 } else { 1.0 };
                 (
                     text,
                     input,
                     output,
-                    (0.75 * input as f64 + 4.5 * output as f64) / 1e6,
+                    factor
+                        * (0.75 * (input - cached) as f64
+                            + 0.075 * cached as f64
+                            + 4.5 * output as f64)
+                        / 1e6,
                 )
             }
             Transport::Local(_) => (
@@ -351,7 +398,7 @@ mod tests {
             id: "openai".into(),
             local: false,
             model: OPENAI_MODEL.into(),
-            transport: Transport::OpenAi,
+            transport: Transport::OpenAi { fast: false },
         };
         let reply = p
             .direct(
@@ -368,10 +415,37 @@ mod tests {
         let req = log.join().unwrap();
         assert!(req[0].0.contains("Authorization: Bearer test-secret"));
         assert_eq!(req[0].1["store"], false);
+        assert_eq!(req[0].1["service_tier"], "default");
         assert_eq!(req[0].1["input"][0]["content"].as_array().unwrap().len(), 1);
         assert_eq!(req[0].1["instructions"], GUARD);
     }
 
+    #[test]
+    fn faster_provider_bills_the_served_tier_and_accounts_for_caching() {
+        let p = cloud_providers(|id| id == "openai").next().unwrap();
+        let fast = p.for_session(false, true);
+        assert!(fast.client.is_none());
+        assert!(p.for_session(true, false).client.is_some());
+        for (served, multiplier) in [("default", 1.), ("fast", 2.), ("priority", 2.)] {
+            let (port, log) = mock(vec![json!({
+                "status":"completed","service_tier":served,
+                "usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":500},"output_tokens":100},
+                "output":[{"type":"message","content":[{"type":"output_text","text":"{}"}]}]
+            })]);
+            let reply = fast
+                .provider
+                .direct(
+                    &http(Duration::from_secs(5)),
+                    &format!("http://127.0.0.1:{port}/"),
+                    None,
+                    "ok",
+                    &Observation::default(),
+                )
+                .unwrap();
+            assert_eq!(log.join().unwrap()[0].1["service_tier"], "fast");
+            assert!((reply.cost_usd - 0.0008625 * multiplier).abs() < 1e-9);
+        }
+    }
     #[test]
     fn redirects_never_leave_loopback() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

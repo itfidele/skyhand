@@ -1,5 +1,5 @@
-//! Explicit single-window allowlist. Even newly opened background windows
-//! and overlays cannot enter the capture.
+//! Capture only an explicit list of windows. Never include entire applications
+//! or fall back to the unfiltered display when a target is unavailable.
 use std::{ptr::NonNull, sync::mpsc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -14,7 +14,7 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
 
-fn same_frame(a: CGRect, b: CGRect) -> bool {
+pub(super) fn same_frame(a: CGRect, b: CGRect) -> bool {
     [
         (a.origin.x, b.origin.x),
         (a.origin.y, b.origin.y),
@@ -25,6 +25,14 @@ fn same_frame(a: CGRect, b: CGRect) -> bool {
     .all(|(x, y)| (x - y).abs() <= 2.)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Window {
+    pub pid: i32,
+    pub number: Option<u32>,
+    pub frame: CGRect,
+    pub title: String,
+}
+
 pub(super) fn capture(
     pid: i32,
     frame: CGRect,
@@ -32,11 +40,34 @@ pub(super) fn capture(
     width: usize,
     height: usize,
 ) -> Result<CFRetained<CGImage>> {
+    selected(
+        CGMainDisplayID(),
+        vec![Window {
+            pid,
+            number: None,
+            frame,
+            title: title.to_owned(),
+        }],
+        width,
+        height,
+    )
+}
+
+pub(super) fn selected(
+    display_id: u32,
+    targets: Vec<Window>,
+    width: usize,
+    height: usize,
+) -> Result<CFRetained<CGImage>> {
     ensure!(
         objc2::available!(macos = 14.0),
         "Capturing requires macOS 14 or later"
     );
-    let title = title.to_owned();
+    ensure!(!targets.is_empty(), "No verified windows to capture");
+    ensure!(
+        targets.len() == 1 || targets.iter().all(|t| t.number.is_some()),
+        "Missing window identity"
+    );
     let (tx, rx) = mpsc::channel();
     let content = RcBlock::new(move |raw: *mut SCShareableContent, _: *mut NSError| {
         let result = (|| -> Result<()> {
@@ -49,31 +80,50 @@ pub(super) fn capture(
                 let display = content
                     .displays()
                     .iter()
-                    .find(|d| d.displayID() == CGMainDisplayID())
+                    .find(|d| d.displayID() == display_id && display_id == CGMainDisplayID())
                     .context("Main display unavailable")?;
-                let matching: Vec<_> = content
-                    .windows()
-                    .iter()
-                    .filter(|w| {
+                let available = content.windows();
+                let mut matching = Vec::with_capacity(targets.len());
+                for target in &targets {
+                    let mut candidates = available.iter().filter(|w| {
                         w.isOnScreen()
-                            && w.owningApplication().is_some_and(|a| a.processID() == pid)
-                            && same_frame(w.frame(), frame)
+                            && w.owningApplication()
+                                .is_some_and(|a| a.processID() == target.pid)
+                            && same_frame(w.frame(), target.frame)
                             && w.title()
-                                .map(|s| s.to_string().trim().chars().take(180).collect::<String>())
+                                .map(|s| {
+                                    let text = s.to_string();
+                                    if target.number.is_some() {
+                                        text.trim().to_owned()
+                                    } else {
+                                        text.trim().chars().take(180).collect()
+                                    }
+                                })
                                 .unwrap_or_default()
-                                == title
-                    })
-                    .collect();
-                ensure!(
-                    matching.len() == 1,
-                    "No unambiguous capture target. Focus one window on the main display."
-                );
+                                == target.title
+                    });
+                    let window = candidates.next().context("Window no longer available")?;
+                    ensure!(candidates.next().is_none(), "Ambiguous capture target");
+                    if let Some(id) = target.number {
+                        ensure!(
+                            window.windowID() == id
+                                && window.windowLayer() == 0
+                                && window.isActive(),
+                            "Selected window changed"
+                        );
+                    }
+                    matching.push(window);
+                }
                 let filter = SCContentFilter::initWithDisplay_includingWindows(
                     SCContentFilter::alloc(),
                     &display,
                     &NSArray::from_retained_slice(&matching),
                 );
                 let config = SCStreamConfiguration::new();
+                if objc2::available!(macos = 14.2) {
+                    filter.setIncludeMenuBar(false);
+                    config.setIncludeChildWindows(false);
+                }
                 config.setWidth(width);
                 config.setHeight(height);
                 config.setShowsCursor(false);
