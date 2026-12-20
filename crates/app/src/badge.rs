@@ -14,8 +14,8 @@ pub(super) struct Stage {
     pub expanded: bool,
     pub hidden: bool,
     /// A reply that could not be painted in the target window. Display
-    /// the bar without taking input focus until the user opens it.
-    pub inline: Option<Target>,
+    /// a standalone reader in place of the input, without taking focus.
+    pub reader: Option<Target>,
     pub size: (u32, u32),
     pub answer: Option<answer::Showing>,
 }
@@ -23,6 +23,7 @@ pub(super) struct Stage {
 impl Panel {
     pub(super) fn compact_allowed(&self) -> bool {
         !self.locked
+            && self.download.is_none()
             && self.chat.prompt.is_none()
             && self.chat.clarification.is_none()
             && self.chat.region.is_none()
@@ -39,7 +40,7 @@ impl Panel {
     pub(super) fn is_badge(&self) -> bool {
         self.page == Page::Tasks
             && !self.stage.expanded
-            && self.stage.inline.is_none()
+            && self.stage.reader.is_none()
             && self.compact_allowed()
     }
 
@@ -61,13 +62,26 @@ impl Panel {
             return "Listening";
         }
         if self.pending {
-            return "Thinking";
+            return if launch_action(&self.heard).is_some() {
+                "Opening"
+            } else {
+                "Thinking"
+            };
         }
         let state = self.current().map(|r| r.state.as_str());
         if state == Some("paused") || state == Some("running") && self.phase == Phase::Paused {
             return "Paused";
         }
         if state == Some("running") || self.tracking.is_some() {
+            if self.phase == Phase::WaitingForMouse {
+                return "Mouse busy";
+            }
+            if self
+                .current()
+                .is_some_and(|r| skyhand_session::local_launch(&r.task, None).is_some())
+            {
+                return "Opening";
+            }
             return match self.phase {
                 Phase::Observing => "Looking",
                 Phase::Acting => "Working",

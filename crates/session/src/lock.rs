@@ -37,12 +37,12 @@ pub fn monitor() -> Result<Arbiter> {
             let driver = Arbiter::default();
             let copy = driver.clone();
             // Keep the callback short. The system disables slow input taps.
-            skyhand_actuation::monitor(move |stop| {
-                if stop {
-                    copy.halt()
-                } else {
-                    copy.interrupt(false)
-                }
+            use skyhand_actuation::Input;
+            skyhand_actuation::monitor(move |event| match event {
+                Input::Stop => copy.halt(),
+                Input::Mouse => copy.mouse_input(),
+                Input::Button { index, down } => copy.mouse_button(index, down),
+                Input::Other => copy.interrupt(false),
             })
             .map_err(|e| e.to_string())?;
             std::thread::spawn(watch);

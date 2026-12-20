@@ -3,6 +3,7 @@ mod answer;
 mod badge;
 mod bar;
 mod chat;
+mod downloads;
 mod experience;
 mod field;
 mod native;
@@ -21,7 +22,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowKind,
     WindowOptions, actions, div, point, prelude::*, px, size,
 };
-use skyhand_brains::commands::{Spoken, complete, replacement, spoken};
+use skyhand_brains::commands::{Spoken, complete, launch_action, replacement, spoken};
 use skyhand_core::{
     COMMANDS, Mode, PRODUCT, Task as Job,
     store::{Record, Settings, Store},
@@ -163,6 +164,27 @@ type Outbox = mpsc::Sender<(
     Arc<AtomicBool>,
     async_channel::Sender<Result<Status>>,
 )>;
+
+// Launch Services and its equivalents can open these destinations even
+// when the front app has no windows. The session still enforces policy.
+fn direct_launch(req: &Request) -> bool {
+    match req {
+        Request::Start {
+            goal,
+            commands: true,
+            mode: Mode::Control,
+            region: None,
+            ..
+        }
+        | Request::Replace {
+            command: Some((goal, Mode::Control)),
+            ..
+        }
+        | Request::Interrupt { text: goal, .. } => launch_action(goal).is_some(),
+        _ => false,
+    }
+}
+
 /// A stop can arrive while the previous app is regaining focus. Invalidate
 /// requests still in transit before letting the daemon begin any new work.
 fn dispatch(req: Request, cancelled: &AtomicBool) -> Result<Status> {
@@ -181,7 +203,9 @@ fn dispatch(req: Request, cancelled: &AtomicBool) -> Result<Status> {
     );
     if focus {
         anyhow::ensure!(!cancelled.load(Ordering::SeqCst), "Cancelled");
-        skyhand_perception::prepare(true)?;
+        if !direct_launch(&req) {
+            skyhand_perception::prepare(true)?;
+        }
         anyhow::ensure!(!cancelled.load(Ordering::SeqCst), "Cancelled");
     }
     request(req)
@@ -209,6 +233,7 @@ struct Panel {
     filter: Entity<Field>,
     prefs: Settings,
     scan: Scan,
+    download: Option<downloads::Download>,
     status: String,
     jobs: Vec<Record>,
     /// Set to true to stop dictation or voice control, whichever is running.
@@ -270,6 +295,7 @@ enum Cmd {
     Microphone(String),
     Sensitivity(f32),
     Download,
+    CancelDownload,
     Local,
     Share(String),
     Pin(String),
@@ -323,6 +349,7 @@ impl Panel {
             key: cx.new(|cx| Field::new("Paste an API key", true, cx)),
             filter: cx.new(|cx| Field::new("Apps to block, separated by commas", false, cx)),
             prefs: Settings::default(),
+            download: None,
             scan: Scan {
                 access: [false; 5],
                 brains: vec![],
@@ -378,6 +405,7 @@ impl Panel {
         });
         std::thread::spawn(voice::prepare);
         cx.on_app_quit(|s, _| {
+            s.download = None;
             s.clear_answer();
             s.end_experience();
             s.end_voice_stream();
@@ -1312,15 +1340,8 @@ impl Panel {
                     .detach();
                 }
             }
-            Cmd::Download if !self.prefs.local_only => {
-                self.chat.prompt = None;
-                self.status = "Downloading the speech model…".into();
-                self.work(cx, voice::download, |s, _, cx| {
-                    s.status = "Speech recognition is ready.".into();
-                    s.refresh(cx);
-                });
-            }
-            Cmd::Download => self.status = "Local-only mode blocks model downloads.".into(),
+            Cmd::Download => self.start_download(downloads::Kind::Speech, cx),
+            Cmd::CancelDownload => self.cancel_download(),
             Cmd::Voice => {
                 self.prefs.voice = !self.prefs.voice;
                 self.persist(cx);
@@ -1335,6 +1356,9 @@ impl Panel {
             }
             Cmd::Local => {
                 self.prefs.local_only = !self.prefs.local_only;
+                if self.prefs.local_only {
+                    self.cancel_download();
+                }
                 self.scan.brains.clear();
                 self.persist(cx);
                 self.refresh(cx);
@@ -1344,6 +1368,11 @@ impl Panel {
                 self.persist(cx);
             }
             Cmd::Pin(id) => {
+                if matches!(self.chat.prompt, Some(chat::Prompt::Connect)) {
+                    self.chat.prompt = None;
+                    self.heard.clear();
+                    self.status = "Model selected. You can send your request now.".into();
+                }
                 self.prefs.pinned = if self.prefs.pinned == id {
                     String::new()
                 } else {
@@ -1529,17 +1558,7 @@ impl Panel {
                 self.persist(cx);
                 self.work(cx, move || servers::remove(&id), |s, _, cx| s.refresh(cx));
             }
-            Cmd::Builtin => {
-                if self.prefs.local_only {
-                    self.status = "Downloads are disabled in local-only mode.".into();
-                } else {
-                    self.status = "Preparing local model…".into();
-                    self.work(cx, skyhand_inference::builtin::download, |s, _, cx| {
-                        s.status = "Local model downloaded.".into();
-                        s.refresh(cx);
-                    });
-                }
-            }
+            Cmd::Builtin => self.start_download(downloads::Kind::Language, cx),
         }
         cx.notify()
     }
@@ -1829,6 +1848,12 @@ fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
 mod tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    fn press_enter(cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+    }
     fn click(cx: &mut VisualTestContext, name: &'static str) {
         cx.run_until_parked();
         let pos = cx
@@ -1956,7 +1981,7 @@ mod tests {
         click(cx, "Collapse");
         assert!(cx.debug_bounds("Draft").is_some());
         assert!(cx.debug_bounds("Send").is_none());
-        cx.simulate_keystrokes("enter");
+        press_enter(cx);
         assert!(cx.debug_bounds("Send").is_some());
         p.update(cx, |p, cx| {
             assert_eq!(p.task.read(cx).value(), "Find Save");
@@ -2136,12 +2161,77 @@ mod tests {
         });
     }
     #[gpui::test]
+    fn opening_news_needs_no_focused_field_or_model(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            listening(p);
+            p.online = true;
+            p.prefs.pinned = "codex".into();
+            p.prefs.consent = vec!["codex".into()];
+            p.scan.brains = vec![Choice {
+                id: "codex".into(),
+                model: String::new(),
+                local: false,
+            }];
+            p.scan.access[1] = false;
+            if cfg!(target_os = "macos") {
+                p.scan.access[2] = false;
+            }
+            for phrase in [
+                "Open Google News.",
+                "Open Google in any browser",
+                "Open Chrome",
+            ] {
+                let sent = say(p, phrase, cx);
+                assert!(
+                    sent[1].starts_with("Start")
+                        && sent[1].contains("commands: true")
+                        && sent[1].contains("fallback: None"),
+                    "{sent:?}"
+                );
+            }
+            let task = Job {
+                goal: "Open Google in any browser".into(),
+                mode: Mode::Control,
+                manual_resume: true,
+                brain: COMMANDS.into(),
+                ..Default::default()
+            };
+            p.jobs = vec![record(7, "running", task)];
+            let sent = say(p, "open chrkme", cx);
+            assert!(
+                sent[1].starts_with("Replace") && sent[1].contains("Open Google in Google Chrome"),
+                "{sent:?}"
+            );
+            p.jobs.clear();
+            p.chat.allow_control = false;
+            let sent = say(p, "Open Google News.", cx);
+            assert!(!sent.iter().any(|s| s.starts_with("Start")));
+            assert!(matches!(p.chat.prompt, Some(chat::Prompt::Control(..))));
+        });
+    }
+    #[test]
+    fn skip_focus_only_for_a_complete_launch() {
+        let replace = |text: &str, mode| Request::Replace {
+            target: Target { id: 8, updated: 3 },
+            command: Some((text.into(), mode)),
+            speech_ms: 0,
+        };
+        assert!(direct_launch(&replace("Open Chrome", Mode::Control)));
+        assert!(direct_launch(&replace("open google news", Mode::Control)));
+        assert!(!direct_launch(&replace(
+            "Open Chrome and type hello",
+            Mode::Control
+        )));
+        assert!(!direct_launch(&replace("Open Chrome", Mode::Guide)));
+    }
+    #[gpui::test]
     fn voice_hands_a_command_to_the_chosen_model_if_needed(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update(cx, |p, cx| {
             listening(p);
             p.online = true;
-            let two = "Open Google Chrome.";
+            let two = "Open Calculator.";
             assert!(say(p, two, cx)[1].contains("fallback: None"));
             p.prefs.pinned = "codex".into();
             p.scan.brains = vec![Choice {
@@ -2358,7 +2448,7 @@ mod tests {
         });
         cx.simulate_resize(size(px(620.), px(340.)));
         cx.simulate_input("Change the title to Monday");
-        cx.simulate_keystrokes("enter");
+        press_enter(cx);
         p.update(cx, |p, _| {
             let sent = p.sent.borrow();
             let target = Target::from(&p.jobs[0]);
@@ -2399,7 +2489,7 @@ mod tests {
             p.jobs[0].updated += 1;
             cx.notify();
         });
-        cx.simulate_keystrokes("enter");
+        press_enter(cx);
         p.update(cx, |p, _| assert_eq!(p.sent.borrow().len(), 1));
         click(cx, "Use latest");
         click(cx, "Update");
@@ -2580,7 +2670,7 @@ mod tests {
         // A new task is ready for typing, and Enter starts it.
         cx.simulate_keystrokes(ui::chord!("n"));
         cx.simulate_input("Find Save");
-        cx.simulate_keystrokes("enter");
+        press_enter(cx);
         p.update(cx, |p, cx| {
             assert_eq!(p.task.read(cx).value(), "Find Save");
             assert!(p.page == Page::Tasks && !p.status.is_empty());
@@ -2617,7 +2707,7 @@ mod tests {
             assert_eq!(p.choice, Some(1));
             p.status = "untouched".into();
         });
-        cx.simulate_keystrokes("enter");
+        press_enter(cx);
         p.update(cx, |p, _| {
             assert_eq!(p.status, "untouched");
             assert!(p.page == Page::Inbox && !p.busy);
@@ -2699,7 +2789,7 @@ mod tests {
         });
         cx.simulate_resize(size(px(bar::WIDTH), px(360.)));
         cx.simulate_input("Click this");
-        cx.simulate_keystrokes("enter");
+        press_enter(cx);
         p.update(cx, |p, _| {
             assert!(p.sent.borrow().is_empty());
             assert!(matches!(
@@ -2810,7 +2900,7 @@ mod tests {
                 [format!("Compose({:?})", Target::from(&p.jobs[0]))]
             );
         });
-        cx.simulate_keystrokes("enter");
+        press_enter(cx);
         p.update(cx, |p, cx| {
             assert_eq!(p.sent.borrow().len(), 2);
             assert!(p.sent.borrow()[1].starts_with("Question { target: Target { id: 57,"));
@@ -2892,7 +2982,7 @@ mod tests {
             w.focus(&p.task.focus_handle(cx), cx);
         });
         cx.simulate_input("Help me redesign this website");
-        cx.simulate_keystrokes("enter");
+        press_enter(cx);
         p.update(cx, |p, cx| {
             assert!(p.sent.borrow().is_empty());
             assert!(p.task.read(cx).value().is_empty());
@@ -2902,7 +2992,7 @@ mod tests {
             );
         });
         cx.simulate_input("Both, make the layout simpler");
-        cx.simulate_keystrokes("enter");
+        press_enter(cx);
         click(cx, "Allow control");
         p.update(cx, |p, _| {
             let sent = p.sent.borrow();
@@ -2923,7 +3013,7 @@ mod tests {
             w.focus(&p.task.focus_handle(cx), cx);
         });
         cx.simulate_input("Open Calculator every Monday at 9 AM");
-        cx.simulate_keystrokes("enter");
+        press_enter(cx);
         p.update(cx, |p, _| {
             assert!(p.sent.borrow().is_empty() && p.page == Page::Tasks);
             assert_eq!(chat::recurrence("0 9 * * 1"), "Mondays at 09:00");

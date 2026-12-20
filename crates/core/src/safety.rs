@@ -24,6 +24,8 @@ impl std::error::Error for Held {}
 #[derive(Clone)]
 pub struct Arbiter {
     epoch: Arc<AtomicU64>,
+    last_non_mouse: Arc<AtomicU64>,
+    buttons: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     last: Arc<AtomicU64>,
     origin: Instant,
@@ -37,6 +39,8 @@ impl Default for Arbiter {
     fn default() -> Self {
         Self {
             epoch: Default::default(),
+            last_non_mouse: Default::default(),
+            buttons: Default::default(),
             stop: Default::default(),
             last: Default::default(),
             origin: Instant::now(),
@@ -51,9 +55,39 @@ impl Arbiter {
         if stop {
             self.stop.store(true, SeqCst);
         }
+        let epoch = self.record_input();
+        self.last_non_mouse.fetch_max(epoch, SeqCst);
+    }
+    fn record_input(&self) -> u64 {
         self.last
             .store(self.origin.elapsed().as_millis() as u64 + 1, SeqCst);
-        self.epoch.fetch_add(1, SeqCst);
+        self.epoch.fetch_add(1, SeqCst) + 1
+    }
+    pub fn mouse_input(&self) {
+        self.record_input();
+    }
+    pub fn mouse_button(&self, index: u32, down: bool) {
+        let Some(mask) = 1u64.checked_shl(index) else {
+            self.interrupt(false);
+            return;
+        };
+        if down {
+            self.buttons.fetch_or(mask, SeqCst);
+            self.mouse_input();
+        } else {
+            self.mouse_input();
+            self.buttons.fetch_and(!mask, SeqCst);
+        }
+    }
+    /// A drag can predate the task's first input snapshot.
+    pub fn mouse_down(&self) -> bool {
+        self.buttons.load(SeqCst) != 0
+    }
+    /// A later mouse event must never mask a keyboard or monitor interruption.
+    pub fn mouse_only_since(&self, generation: u64) -> bool {
+        self.generation() > generation
+            && self.last_non_mouse.load(SeqCst) <= generation
+            && !self.stopped()
     }
     pub fn generation(&self) -> u64 {
         self.epoch.load(SeqCst)
@@ -106,14 +140,14 @@ impl Arbiter {
             return Err(Held.into());
         }
         ensure!(
-            self.generation() == generation,
+            self.generation() == generation && !self.mouse_down(),
             "Another driver took control"
         );
         Ok(())
     }
     pub fn quiet(&self, ms: u64) -> bool {
         let t = self.last.load(SeqCst);
-        t == 0 || self.origin.elapsed().as_millis() as u64 >= t + ms
+        !self.mouse_down() && (t == 0 || self.origin.elapsed().as_millis() as u64 >= t + ms)
     }
     pub fn lock(&self) -> Result<File> {
         let f = OpenOptions::new()
@@ -246,6 +280,23 @@ impl Policy {
             ensure!(self.allows(name, "") && !guarded(name), "App is blocked");
             return Ok(Decision::Allow);
         }
+        if let Action::OpenSite { site, browser } = action {
+            let destination = format!("{} {}", site.name(), site.url());
+            if let Some(browser) = browser {
+                ensure!(
+                    self.allows(browser.name(), &destination),
+                    "The browser or site is blocked"
+                );
+            } else {
+                // The OS chooses the handler. With app restrictions, require
+                // a named browser so we can verify it before launching.
+                ensure!(
+                    self.allow.is_empty() && self.deny.is_empty(),
+                    "Name a permitted browser, for example “Open Google in Safari”."
+                );
+            }
+            return Ok(Decision::Allow);
+        }
         // A search sends its words to another service. The session skips this
         // approval only when the user wrote those words in the task.
         if let Action::WebSearch { query } = action {
@@ -258,7 +309,8 @@ impl Policy {
         }
         ensure!(!obs.is_desktop(), "Open an app window first");
         ensure!(!guarded(&obs.app), "Command surfaces are blocked");
-        let focus = obs.elements.iter().find(|e| e.focused);
+        let mut focused = obs.elements.iter().filter(|e| e.focused);
+        let focus = focused.next();
         let target = if let Action::Click { id } = action {
             Some(obs.element(*id)?)
         } else {
@@ -274,9 +326,10 @@ impl Policy {
             Action::TypeText { text } => {
                 let text = text.to_lowercase();
                 ensure!(
-                    focus.is_some() && !text.contains("javascript:"),
-                    "No verified input or unsafe text"
+                    focus.is_some() && focused.next().is_none(),
+                    "Focus a single editable field, then check the window again."
                 );
+                ensure!(!text.contains("javascript:"), "Unsafe text");
                 focus.is_none_or(|e| risk::typing(obs, e))
                     || ["file:", "data:", "shell:", "powershell", "sudo "]
                         .iter()
@@ -331,6 +384,31 @@ pub fn tool(action: &Action, goal: &str, mode: Mode, reads: Option<bool>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_idle_requires_button_release_and_never_clears_keyboard_takeover() {
+        let a = Arbiter::default();
+        let before = a.generation();
+        assert!(!a.mouse_only_since(before));
+        a.mouse_button(0, true);
+        a.mouse_button(1, true);
+        a.mouse_button(0, false);
+        assert!(a.mouse_only_since(before));
+        assert!(!a.quiet(0));
+        a.mouse_button(1, false);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert!(a.quiet(0) && a.mouse_only_since(before));
+        a.interrupt(false);
+        a.mouse_input();
+        assert!(!a.mouse_only_since(before));
+        let next = a.generation();
+        a.mouse_input();
+        assert!(a.mouse_only_since(next));
+        a.halt();
+        a.mouse_input();
+        assert!(!a.mouse_only_since(next));
+    }
+
     #[test]
     fn tools_that_only_read_run_and_others_wait() {
         let call = |tool: &str, input: serde_json::Value| Action::UseTool {
@@ -455,6 +533,47 @@ mod tests {
         }
     }
     #[test]
+    fn site_launch_requires_local_control_and_respects_app_restrictions() {
+        let desktop = Observation::desktop();
+        let launch = |browser| Action::OpenSite {
+            site: Site::Google,
+            browser,
+        };
+        let chrome = launch(Some(Browser::Chrome));
+        let mut policy = Policy::default();
+        assert!(
+            Action::parse(r#"{"action":"open_site","site":"google","browser":"chrome"}"#).is_err()
+        );
+        assert!(policy.authorize(&chrome, &desktop, Mode::Ask).is_err());
+        assert!(policy.authorize(&chrome, &desktop, Mode::Guide).is_err());
+        assert_eq!(
+            policy
+                .authorize(&launch(None), &desktop, Mode::Control)
+                .unwrap(),
+            Decision::Allow
+        );
+        policy.allow.push("Google Chrome".into());
+        assert!(
+            policy
+                .authorize(&launch(None), &desktop, Mode::Control)
+                .is_err()
+        );
+        assert!(
+            policy
+                .authorize(&launch(Some(Browser::Edge)), &desktop, Mode::Control)
+                .is_err()
+        );
+        assert_eq!(
+            policy.authorize(&chrome, &desktop, Mode::Control).unwrap(),
+            Decision::Allow
+        );
+        for blocked in ["chrome", "google.com"] {
+            policy.deny = vec![blocked.into()];
+            assert!(policy.authorize(&chrome, &desktop, Mode::Control).is_err());
+        }
+    }
+
+    #[test]
     fn empty_desktop_only_opens_apps_and_searches() {
         let desktop = Observation::desktop();
         let policy = Policy {
@@ -520,6 +639,38 @@ mod tests {
         obs.elements[0].secure = true;
         assert!(!policy.named(1, &obs));
         assert!(!policy.named(2, &obs));
+    }
+    #[test]
+    fn typing_requires_exactly_one_focused_control_and_retains_sensitive_review() {
+        let policy = Policy::default();
+        let type_text = Action::TypeText {
+            text: "Weather".into(),
+        };
+        let mut obs = Observation {
+            app: "Editor".into(),
+            elements: vec![Element {
+                id: 1,
+                role: "AXSearchField".into(),
+                label: "Search".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let decide = |obs: &Observation| policy.authorize(&type_text, obs, Mode::Control);
+        assert!(decide(&obs).is_err());
+        obs.elements[0].focused = true;
+        assert!(matches!(decide(&obs), Ok(Decision::Allow)));
+        obs.elements.push(Element {
+            id: 2,
+            focused: true,
+            ..Default::default()
+        });
+        assert!(decide(&obs).is_err());
+        obs.elements.pop();
+        obs.elements[0].label = "Verification code".into();
+        assert!(matches!(decide(&obs), Ok(Decision::Ask(_))));
+        obs.elements[0].secure = true;
+        assert!(decide(&obs).is_err());
     }
     #[test]
     fn decisions() {

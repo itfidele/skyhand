@@ -518,25 +518,28 @@ impl Panel {
                     .into_any_element(),
             );
         }
-        if self.scan.brains.is_empty() {
+        if self.scan.brains.is_empty() || self.can_download_model() {
             models.push(
                 t.setting(
                     if self.checking {
                         "Looking for models…"
+                    } else if self.can_download_model() {
+                        "On this Mac"
                     } else {
                         "No models found"
                     },
-                    "Start a local vision server, then choose Detect again.",
-                )
-                .when(
-                    skyhand_inference::builtin::SUPPORTED && !self.prefs.local_only,
-                    |d| {
-                        d.child(
-                            t.button("model", "Download local model (563 MB)")
-                                .on_click(run(cx, Cmd::Builtin)),
-                        )
+                    if self.can_download_model() {
+                        "SmolVLM · About 563 MB"
+                    } else {
+                        "Start a local model server, then choose Detect again."
                     },
                 )
+                .when(self.can_download_model() && !self.checking, |d| {
+                    d.child(
+                        t.button("model", "Download & use")
+                            .on_click(run(cx, Cmd::Builtin)),
+                    )
+                })
                 .into_any_element(),
             );
         }
@@ -1348,6 +1351,9 @@ impl Render for Panel {
                             cx,
                             cx.weak_entity(),
                         )))
+                    })
+                    .when(self.download.is_some(), |d| {
+                        d.child(self.download_row(t, cx))
                     })
                     .child(self.status_bar(t)),
             )

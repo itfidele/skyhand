@@ -9,15 +9,20 @@ use skyhand_core::{
 use std::{
     io::{BufRead, Read, Write},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
 mod answer;
 mod drawing;
+mod motion;
 mod placement;
 mod tutorial;
-pub use answer::show_answer;
+pub use answer::{reading_time, show_answer, show_question};
 use drawing::Drawing;
 use placement::Answer;
 pub use tutorial::{active, annotate, annotate_guarded, control};
@@ -34,6 +39,8 @@ mod win;
 struct Mark {
     x: i32,
     y: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<(i32, i32)>,
     caption: String,
     speed: f32,
     #[serde(default)]
@@ -141,6 +148,7 @@ impl Mark {
         Self {
             x,
             y,
+            previous: None,
             caption: caption
                 .unwrap_or(skyhand_core::PRODUCT)
                 .split_whitespace()
@@ -154,23 +162,8 @@ impl Mark {
             verify: true,
         }
     }
-    fn duration(&self) -> f64 {
-        let seconds = if self.click { 0.20 } else { 0.38 };
-        seconds / f64::from(self.speed.clamp(0.25, 4.0))
-    }
     fn dwell(&self) -> f64 {
         if self.click { 0.35 } else { 2.40 }
-    }
-    // A short independent approach. Do not query, move or grab the OS cursor.
-    fn origin(&self, width: i32, height: i32) -> (i32, i32) {
-        let offset = |target: i32, size: i32, distance: i32| {
-            if target + distance < size {
-                target + distance
-            } else {
-                (target - distance).max(0)
-            }
-        };
-        (offset(self.x, width, 45), offset(self.y, height, 30))
     }
     fn verify_position(&self) -> Result<()> {
         if self.verify {
@@ -191,12 +184,36 @@ pub fn show(x: i32, y: i32, caption: &str, speed: f32) -> Result<()> {
 }
 
 type Position = (u64, Option<WindowFrame>);
+
+/// Only a completed, verified cue can become the next animation's origin.
+/// Kept in the current session, never persisted or used for input.
+pub struct PreviousPointer {
+    position: Position,
+    generation: u64,
+    tip: (i32, i32),
+    at: Instant,
+    retired: Arc<AtomicBool>,
+}
+
+impl PreviousPointer {
+    fn origin(self, obs: &Observation, generation: u64) -> Option<(i32, i32)> {
+        // Retire a lingering pulse before the next pointer appears.
+        self.retired.store(true, Ordering::Relaxed);
+        (self.at.elapsed() < Duration::from_secs(12)
+            && self.position == (obs.window, obs.frame)
+            && self.generation == generation
+            && obs.region.is_none())
+        .then_some(self.tip)
+    }
+}
+
 /// Dropping without fade cancels the mark, e.g. if an action fails revalidation.
 pub struct Pointer {
     child: Option<Child>,
     position: Position,
     driver: Arbiter,
     generation: u64,
+    tip: Option<(i32, i32)>,
 }
 impl Drop for Pointer {
     fn drop(&mut self) {
@@ -208,10 +225,19 @@ impl Drop for Pointer {
 }
 impl Pointer {
     /// Let the animation finish only while this window still owns the target.
-    pub fn fade(mut self) {
+    pub fn fade(mut self) -> Option<PreviousPointer> {
+        let retired = Arc::new(AtomicBool::new(false));
+        let previous = self.tip.map(|tip| PreviousPointer {
+            position: self.position,
+            generation: self.generation,
+            tip,
+            at: Instant::now(),
+            retired: retired.clone(),
+        });
         std::thread::spawn(move || {
             let started = Instant::now();
             while started.elapsed() < Duration::from_secs(4)
+                && !retired.load(Ordering::Relaxed)
                 && !self.driver.stopped()
                 && !self.driver.held()
                 && self.generation == self.driver.generation()
@@ -226,11 +252,24 @@ impl Pointer {
                 std::thread::sleep(Duration::from_millis(80));
             }
         });
+        previous
     }
 }
 
 /// A guide keeps its explanatory caption. An action shows only a Skyhand badge.
 pub fn target(
+    obs: &Observation,
+    id: u32,
+    caption: Option<&str>,
+    speed: f32,
+    driver: &Arbiter,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Pointer> {
+    target_from(None, obs, id, caption, speed, driver, check)
+}
+
+pub fn target_from(
+    previous: Option<PreviousPointer>,
     obs: &Observation,
     id: u32,
     caption: Option<&str>,
@@ -252,9 +291,10 @@ pub fn target(
     if let Some(caption) = caption {
         skyhand_core::response::check(caption)?;
     }
-    let mark = Mark::new(x, y, caption, speed);
     let position = (obs.window, obs.frame);
     let generation = driver.generation();
+    let mut mark = Mark::new(x, y, caption, speed);
+    mark.previous = previous.and_then(|p| p.origin(obs, generation));
     let guard = || {
         check()?;
         ensure!(!driver.held(), Held);
@@ -270,6 +310,7 @@ pub fn target(
         position,
         driver: driver.clone(),
         generation,
+        tip: obs.region.is_none().then_some((x, y)),
     })
 }
 
@@ -489,17 +530,50 @@ mod tests {
     }
 
     #[test]
+    fn a_previous_pointer_expires_on_input_window_change_selection_or_delay() {
+        let mut obs = Observation {
+            window: 11,
+            frame: Some(WindowFrame {
+                x: 20,
+                y: 30,
+                w: 640,
+                h: 480,
+                display: 1,
+            }),
+            width: 1280,
+            height: 800,
+            ..Default::default()
+        };
+        let position = (obs.window, obs.frame);
+        let prior = |age| PreviousPointer {
+            position,
+            tip: (300, 200),
+            generation: 4,
+            at: Instant::now() - Duration::from_secs(age),
+            retired: Arc::default(),
+        };
+        let incoming = prior(0);
+        let retired = incoming.retired.clone();
+        assert_eq!(incoming.origin(&obs, 4), Some((300, 200)));
+        assert!(retired.load(Ordering::Relaxed));
+        assert_eq!(prior(13).origin(&obs, 4), None);
+        assert_eq!(prior(0).origin(&obs, 5), None);
+        obs.window = 12;
+        assert_eq!(prior(0).origin(&obs, 4), None);
+        obs.window = 11;
+        obs.frame.as_mut().unwrap().x += 1;
+        assert_eq!(prior(0).origin(&obs, 4), None);
+        obs.frame = position.1;
+        obs.region = Some(skyhand_core::Region::window(&obs).unwrap());
+        assert_eq!(prior(0).origin(&obs, 4), None);
+    }
+
+    #[test]
     fn bounded_animation() {
         let duration = |speed| {
-            Mark {
-                x: 0,
-                y: 0,
-                speed,
-                caption: String::new(),
-                click: false,
-                verify: true,
-            }
-            .duration()
+            Mark::new(0, 0, Some("Look"), speed)
+                .motion(1920, 1080, 1.)
+                .duration
         };
         assert!(duration(0.0) < 2.0);
         assert!(duration(1.0) > duration(2.0));
@@ -513,10 +587,14 @@ mod tests {
             assert_eq!(click.caption, "Skyhand");
             assert_eq!(guide.caption, "Look here");
             assert!(click.verify && guide.verify && click.click && !guide.click);
-            assert!(click.duration() < guide.duration() && click.dwell() < guide.dwell());
-            let (sx, sy) = click.origin(1920, 1080);
-            assert!((0..1920).contains(&sx) && (0..1080).contains(&sy));
-            assert_ne!((x, y), (sx, sy));
+            let motion = click.motion(1920, 1080, 1.);
+            assert!(
+                motion.duration < guide.motion(1920, 1080, 1.).duration
+                    && click.dwell() < guide.dwell()
+            );
+            let (sx, sy) = motion.point(0.);
+            assert!((0.0..1920.).contains(&sx) && (0.0..1080.).contains(&sy));
+            assert_ne!((f64::from(x), f64::from(y)), (sx, sy));
             assert_eq!(ARROW[0], (0, 0));
         }
     }

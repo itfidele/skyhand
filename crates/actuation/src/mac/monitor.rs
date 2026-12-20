@@ -1,5 +1,5 @@
 //! One passive session tap. Do not retain key codes, characters or events.
-//! Only the distinction between user activity and global stop crosses the tap.
+//! Only activity categories and the global stop chord cross the tap.
 use super::SOURCE_TAG;
 use anyhow::{Context, Result, ensure};
 use objc2_core_foundation::{CFMachPort, CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
@@ -20,7 +20,7 @@ use std::{
 static STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-type Callback = Box<dyn Fn(bool) + Send + Sync>;
+type Callback = Box<dyn Fn(crate::Input) + Send + Sync>;
 
 thread_local! {
     static NOTIFY: std::cell::OnceCell<Callback> = const { std::cell::OnceCell::new() };
@@ -56,10 +56,10 @@ fn activity(kind: Kind, tag: i64, pid: i64, option_esc: bool) -> Option<bool> {
     Some(kind == Kind::KeyDown && option_esc)
 }
 
-fn notify(stop: bool) {
+fn notify(event: crate::Input) {
     // A failed callback must neither unwind through Core Graphics nor leave
     // the actuation path armed.
-    let result = std::panic::catch_unwind(|| NOTIFY.with(|f| f.get().map(|cb| cb(stop))));
+    let result = std::panic::catch_unwind(|| NOTIFY.with(|f| f.get().map(|cb| cb(event))));
     if !matches!(result, Ok(Some(()))) {
         ACTIVE.store(false, Ordering::Release);
     }
@@ -76,7 +76,7 @@ unsafe extern "C-unwind" fn receive(
         Kind::TapDisabledByTimeout | Kind::TapDisabledByUserInput
     ) {
         ACTIVE.store(false, Ordering::Release);
-        notify(false);
+        notify(crate::Input::Other);
     } else {
         // SAFETY: for ordinary input callbacks the event is borrowed for this
         // call. Disabled-tap notifications above never dereference that argument.
@@ -91,7 +91,27 @@ unsafe extern "C-unwind" fn receive(
             field(CGEventField::EventSourceUnixProcessID),
             option_esc,
         ) {
-            notify(stop);
+            use crate::Input;
+            notify(match kind {
+                _ if stop => Input::Stop,
+                Kind::MouseMoved | Kind::ScrollWheel => Input::Mouse,
+                Kind::LeftMouseDown
+                | Kind::RightMouseDown
+                | Kind::OtherMouseDown
+                | Kind::LeftMouseUp
+                | Kind::RightMouseUp
+                | Kind::OtherMouseUp
+                | Kind::LeftMouseDragged
+                | Kind::RightMouseDragged
+                | Kind::OtherMouseDragged => Input::Button {
+                    index: field(CGEventField::MouseEventButtonNumber) as u32,
+                    down: !matches!(
+                        kind,
+                        Kind::LeftMouseUp | Kind::RightMouseUp | Kind::OtherMouseUp
+                    ),
+                },
+                _ => Input::Other,
+            });
         }
     }
     event.as_ptr()
@@ -109,10 +129,10 @@ pub fn monitoring_permission() -> bool {
     CGPreflightListenEventAccess()
 }
 
-/// Install once per process. Keep `callback` nonblocking. It receives true for
-/// global stop, false for competing input or loss of monitoring. A disabled
+/// Install once per process. Keep `callback` nonblocking. It receives only
+/// the stop chord or the kind of competing input. A disabled
 /// tap permanently disarms actuation until the user restarts the process.
-pub fn monitor(callback: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
+pub fn monitor(callback: impl Fn(crate::Input) + Send + Sync + 'static) -> Result<()> {
     ensure!(
         monitoring_permission(),
         "Input Monitoring permission required for Control"
@@ -170,7 +190,7 @@ pub fn monitor(callback: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
                 }
             }
             if ACTIVE.swap(false, Ordering::AcqRel) {
-                notify(false)
+                notify(crate::Input::Other)
             }
             source.invalidate();
             tap.invalidate();

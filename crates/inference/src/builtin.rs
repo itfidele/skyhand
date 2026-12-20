@@ -2,7 +2,10 @@
 //! only from the exact verified b13414 archive, never from the ambient PATH.
 use anyhow::{Context, Result, ensure};
 use libloading::Library;
-use sha2::{Digest, Sha256};
+mod download;
+use download::verify;
+pub(crate) use download::{Asset, check, fetch};
+pub use download::{Phase, Progress};
 use skyhand_core::{
     Observation,
     store::{Store, home},
@@ -10,29 +13,31 @@ use skyhand_core::{
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     fs::{self, File},
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read},
     path::Path,
-    sync::Mutex,
-    time::Duration,
+    sync::{Mutex, atomic::AtomicBool},
 };
 
 pub const SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 const RUNTIME: &str = "llama-b13414-bin-macos-arm64.tar.gz";
 const MODEL: &str = "SmolVLM-500M-Instruct-Q8_0.gguf";
 const PROJECTOR: &str = "mmproj-SmolVLM-500M-Instruct-Q8_0.gguf";
-const ASSETS: [(&str, &str, u64); 3] = [
+const ASSETS: [(&str, &str, &str, u64); 3] = [
     (
         RUNTIME,
+        "Model runtime",
         "59ab463eb8f8689673c3911c7ed8604a014131d947b7630b70f24caf12856fea",
         20_000_000,
     ),
     (
         MODEL,
+        "Language model",
         "9d4612de6a42214499e301494a3ecc2be0abdd9de44e663bda63f1152fad1bf4",
         450_000_000,
     ),
     (
         PROJECTOR,
+        "Vision adapter",
         "d1eb8b6b23979205fdf63703ed10f788131a3f812c7b1f72e0119d5d81295150",
         120_000_000,
     ),
@@ -48,85 +53,30 @@ fn url(file: &str) -> String {
 }
 
 pub fn ready() -> bool {
-    SUPPORTED && home().is_ok_and(|dir| ASSETS.iter().all(|(name, _, _)| dir.join(name).is_file()))
-}
-
-fn verify(mut src: impl Read, mut dst: impl Write, expected: &str, limit: u64) -> Result<()> {
-    let mut digest = Sha256::new();
-    let mut block = [0u8; 65536];
-    let mut remaining = limit;
-    loop {
-        let n = src.read(&mut block)?;
-        if n == 0 {
-            break;
-        }
-        remaining = remaining
-            .checked_sub(n as u64)
-            .context("Download exceeded size limit")?;
-        digest.update(&block[..n]);
-        dst.write_all(&block[..n])?;
-    }
-    ensure!(
-        format!("{:x}", digest.finalize()) == expected,
-        "SHA-256 mismatch"
-    );
-    Ok(())
-}
-
-/// A file that the user agreed to download.
-pub(crate) struct Asset<'a> {
-    pub name: &'a str,
-    pub url: &'a str,
-    /// SHA-256. A file with any other content is never saved.
-    pub digest: &'a str,
-    pub limit: u64,
-}
-/// Download the files that `dir` does not have yet.
-pub(crate) fn fetch(db: &Store, dir: &Path, assets: &[Asset]) -> Result<()> {
-    let agent = ureq::AgentBuilder::new()
-        .https_only(true)
-        .timeout(Duration::from_secs(1200))
-        .build();
-    for asset in assets {
-        let name = asset.name;
-        ensure!(
-            !db.settings()?.local_only,
-            "Local-only mode blocks downloads"
-        );
-        let target = dir.join(name);
-        if let Ok(file) = File::open(&target)
-            && verify(file, std::io::sink(), asset.digest, asset.limit).is_ok()
-        {
-            continue;
-        }
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        let stream = agent
-            .get(asset.url)
-            .call()
-            .map_err(|_| anyhow::anyhow!("Could not download {name}"))?
-            .into_reader();
-        verify(stream, &mut tmp, asset.digest, asset.limit)
-            .with_context(|| format!("Invalid {name}"))?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(target)?;
-    }
-    Ok(())
+    SUPPORTED && home().is_ok_and(|dir| ASSETS.iter().all(|(name, ..)| dir.join(name).is_file()))
 }
 
 pub fn download() -> Result<()> {
+    download_with_progress(&AtomicBool::new(false), |_| {})
+}
+
+/// Run off the UI thread. Never install an incomplete or unverified file.
+pub fn download_with_progress(cancel: &AtomicBool, progress: impl FnMut(Progress)) -> Result<()> {
+    check(cancel)?;
     ensure!(SUPPORTED, "The built-in model needs an Apple Silicon Mac");
-    let urls = ASSETS.map(|(name, _, _)| url(name));
+    let urls = ASSETS.map(|(name, ..)| url(name));
     let assets: Vec<_> = ASSETS
         .iter()
         .zip(&urls)
-        .map(|((name, digest, limit), url)| Asset {
+        .map(|((name, label, digest, limit), url)| Asset {
+            label,
             name,
             url,
             digest,
             limit: *limit,
         })
         .collect();
-    fetch(&Store::open()?, &home()?, &assets)
+    fetch(&Store::open()?, &home()?, &assets, cancel, progress)
 }
 
 struct Runtime {
@@ -177,11 +127,11 @@ fn extract(src: impl Read, dir: &Path) -> Result<()> {
 impl Runtime {
     fn open(dir: &Path) -> Result<Self> {
         let mut bytes = Vec::new();
-        let (name, digest, limit) = ASSETS[0];
+        let (name, _, digest, limit) = ASSETS[0];
         verify(File::open(dir.join(name))?, &mut bytes, digest, limit)?;
         let temp = tempfile::tempdir()?;
         extract(&bytes[..], temp.path())?;
-        for (name, digest, limit) in &ASSETS[1..] {
+        for (name, _, digest, limit) in &ASSETS[1..] {
             verify(File::open(dir.join(name))?, std::io::sink(), digest, *limit)?;
         }
         // SAFETY: load only libraries extracted into a new private directory
@@ -466,6 +416,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn digest_and_size_guards() {

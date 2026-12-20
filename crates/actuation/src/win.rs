@@ -1,5 +1,6 @@
 mod activate;
 mod monitor;
+pub use activate::matches_app;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use monitor::{idle_seconds, monitor, monitoring_permission};
@@ -278,7 +279,10 @@ pub(super) fn dispatch(
         return activate::activate(name, check);
     }
     if let Action::WebSearch { query } = action {
-        return activate::browse(&crate::search_url(query), check);
+        return activate::browse(&crate::search_url(query), None, check);
+    }
+    if let Action::OpenSite { site, browser } = action {
+        return activate::browse(site.url(), *browser, check);
     }
     let a = Automation::new(&Policy::default())?;
     ensure!(

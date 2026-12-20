@@ -11,8 +11,9 @@ mod win;
 pub use linux::{front_frame, front_window, frontmost, observe, permissions, prepare};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Desktop, ax_attr, ax_bounds, ax_label, ax_secure, ax_text, ax_window, background, front_frame,
-    front_window, frontmost, observe, permissions, prepare,
+    Desktop, activate_existing, ax_attr, ax_bounds, ax_input_key, ax_label, ax_secure, ax_text,
+    ax_text_role, ax_window, ax_window_key, background, front_frame, front_window, frontmost,
+    observe, permissions, prepare,
 };
 #[cfg(windows)]
 pub use win::{
@@ -110,6 +111,9 @@ pub fn fingerprint(obs: &Observation, rgba: &[u8]) -> u64 {
         obs.partial,
     )
         .hash(&mut h);
+    if let Some(control) = obs.focused_control {
+        control.hash(&mut h);
+    }
     for e in &obs.elements {
         (&e.role, &e.label, e.x, e.y, e.w, e.h, e.focused, e.secure).hash(&mut h);
     }

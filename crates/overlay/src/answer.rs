@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn reading_time(text: &str) -> Duration {
+pub fn reading_time(text: &str) -> Duration {
     // Count long unbroken text too, including languages without word spaces.
     let words = text
         .split_whitespace()
@@ -32,6 +32,17 @@ fn still_matches(original: &Observation, now: &Observation, id: Option<u32>) -> 
         || now.secure
         || now.safety_view().secure
         || now.safety_view().elements.iter().any(|e| e.secure)
+    {
+        return false;
+    }
+    // A panel can open underneath an answer without changing the title
+    // or anchor. Retire it if the clear space we measured may be gone.
+    let geometry = |e: &skyhand_core::Element| (e.x, e.y, e.w, e.h, e.secure);
+    if !original.safety_view().elements.iter().map(geometry).eq(now
+        .safety_view()
+        .elements
+        .iter()
+        .map(geometry))
     {
         return false;
     }
@@ -100,6 +111,29 @@ pub fn show_answer(
     cancel: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
 ) -> Result<()> {
+    display(obs, anchor, text, cancel, visible, reading_time(text))
+}
+
+/// A question waits for its owner. The same focus, cancellation and
+/// protected-window checks apply throughout the conversation.
+pub fn show_question(
+    obs: &Observation,
+    anchor: Option<(u32, Shape)>,
+    text: &str,
+    cancel: Arc<AtomicBool>,
+    visible: Arc<AtomicBool>,
+) -> Result<()> {
+    display(obs, anchor, text, cancel, visible, Duration::from_secs(600))
+}
+
+fn display(
+    obs: &Observation,
+    anchor: Option<(u32, Shape)>,
+    text: &str,
+    cancel: Arc<AtomicBool>,
+    visible: Arc<AtomicBool>,
+    lifetime: Duration,
+) -> Result<()> {
     let cancelled = || cancel.load(Ordering::Acquire);
     if cancelled() {
         return Ok(());
@@ -136,7 +170,7 @@ pub fn show_answer(
         };
         let (mut child, mut pipe) = present(&answer, Some(position), &check)?;
         visible.store(true, Ordering::Release);
-        let deadline = Instant::now() + reading_time(text);
+        let deadline = Instant::now() + lifetime;
         while Instant::now() < deadline
             && check().is_ok()
             && skyhand_perception::front_frame().ok() == Some(position)
@@ -245,6 +279,16 @@ mod tests {
             edit(&mut current);
             assert!(!matches(&current));
         }
+        let mut current = original.clone();
+        current.elements.push(Element {
+            id: 4,
+            x: 50,
+            y: 50,
+            w: 180,
+            h: 190,
+            ..Default::default()
+        });
+        assert!(!still_matches(&original, &current, None));
         let mut current = original.clone();
         current.title.clear();
         assert!(!still_matches(&original, &current, None));

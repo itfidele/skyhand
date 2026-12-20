@@ -44,7 +44,7 @@ fn run(goal: &str, mode: Mode, commands: bool) -> Route {
 
 /// Remove only introductory politeness. Never normalize spelling, case or
 /// interior spacing in a literal text payload.
-fn request(text: &str) -> (&str, bool) {
+pub(super) fn request(text: &str) -> (&str, bool) {
     let said = addressed(text.trim()).0;
     let lower = said.to_ascii_lowercase();
     let rest = strip(
@@ -408,6 +408,10 @@ mod tests {
             ("Click Save", Control, true),
             ("Make the background blue", Control, false),
             ("Open Safari then click Settings", Control, false),
+            ("Focus Search", Control, true),
+            ("Focus Search then type Weather", Control, false),
+            ("Switch to Notes and type hello", Control, false),
+            ("How do I focus Search then type Weather?", Ask, false),
             ("Where is the export button?", Guide, true),
             ("Show me Search", Guide, true),
             ("Circle Search then box Settings", Guide, true),

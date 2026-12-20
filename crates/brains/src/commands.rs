@@ -3,8 +3,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use skyhand_core::{Action, Element, Mode, Observation, Task};
 
+mod launch;
 mod routing;
 mod schedule;
+pub use launch::{corrected_launch, launch_action};
 pub use routing::{HELP_CHOICE, Route, route, side_question};
 
 const HELP: &str = "Try “Find Search” in Guide, or “Click Search”, “Focus Name”, “Type hello”, “Scroll down”, “Open Calculator”, “Go back” or “Search for events near me” in Control.";
@@ -36,8 +38,14 @@ pub fn standalone(task: &Task) -> Result<Option<Action>> {
         Action::WebSearch {
             query: query.into(),
         }
+    } else if let Some(action) = launch_action(goal) {
+        action
     } else if let Some(name) = strip(&lower, &["open ", "launch ", "switch to "]) {
         ensure!(!several(name), "{ONE_STEP}");
+        ensure!(
+            !launch::invalid_app_target(name),
+            "Try a single app name or a supported site, such as “Open Google in Chrome”."
+        );
         let name = goal[goal.len() - name.len()..].trim();
         Action::OpenApp {
             name: full_name(name).into(),
@@ -57,8 +65,6 @@ fn full_name(name: &str) -> &str {
     }
     match name.to_ascii_lowercase().as_str() {
         "settings" | "system preferences" => "System Settings",
-        "chrome" => "Google Chrome",
-        "edge" => "Microsoft Edge",
         "word" => "Microsoft Word",
         "excel" => "Microsoft Excel",
         "powerpoint" => "Microsoft PowerPoint",
@@ -510,6 +516,8 @@ fn acts(lower: &str) -> bool {
         ],
     )
     .is_some()
+        || (lower.starts_with("go to ") || lower.starts_with("visit "))
+            && launch_action(lower).is_some()
         || SCROLLS.iter().any(|(phrase, _)| *phrase == lower)
         || shortcut(lower).is_some()
         || !matches!(search(lower, lower), Ok(None))

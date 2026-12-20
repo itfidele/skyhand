@@ -6,7 +6,7 @@ These changes are in the source tree. Run `cargo build --locked --workspace` and
 
 Launch Skyhand with the app you want to use in front. Choose the microphone on the small badge at the top of the screen to speak. Click the symbol or its label to type. **Ctrl Shift Space** also opens the typing bar. Drag the logo in the expanded bar to move it.
 
-Submitting a request folds the bar into a status badge. Watch for **Listening**, **Looking**, **Thinking** and **Working**. The white stop button beside **Listening** turns off voice control. During work, **Stop** cancels the request and turns off the microphone. A small microphone next to a different status means voice is still on. Permission prompts, action approvals and Live sharing keep their controls visible.
+Submitting a request folds the bar into a status badge. The badge stays above ordinary windows on macOS, Windows and supported X11 desktops. Wayland controls its own window placement. Watch for **Listening**, **Looking**, **Opening**, **Thinking**, **Working** and **Mouse busy**. The white stop button beside **Listening** turns off voice control. During work, **Stop** cancels the request and turns off the microphone. A small microphone next to a different status means voice is still on. Permission prompts, action approvals and Live sharing keep their controls visible.
 
 | On the bar | What to do |
 | --- | --- |
@@ -19,13 +19,15 @@ Submitting a request folds the bar into a status badge. Watch for **Listening**,
 
 The bar chooses how to help from your words. `Explain this document` asks for a read-only answer. `Where is the export button?` requests a highlight. `Open Safari` or `Make the background blue` requests desktop control. The first control request in a session prompts for **Allow control**. Review the request before allowing it. Follow any operating-system permission prompts, or check **More → Permissions**.
 
-Built-in commands handle simple instructions locally. Explanations and multi-step work can require a model. Fresh installs use automatic selection among local models and remote connections you have authorized. Check **More → Connections** to choose a provider, limit Skyhand to built-in commands or review access. See [model setup](../README.md#connect-a-model).
+Built-in commands handle simple instructions locally. Explanations and multi-step work can require a model. Automatic selection checks for local models first. Text-only models use the accessibility tree without screenshots. On Apple silicon, **Download & use** installs an optional local vision model. Both speech and vision downloads show the current file, transferred bytes, a percentage when the size is known, and **Cancel**. Local-only mode blocks downloads. Check **More → Connections** to choose a provider, limit Skyhand to built-in commands or review access. See [model setup](../README.md#connect-a-model).
+
+Try `Open Google in any browser` or `Open Google News in Chrome`. A browser correction during a pending launch keeps the destination. Skyhand can bring an already running app forward. For tasks that need typing, Skyhand checks the intended app, waits briefly for a selected field to gain focus and stops if the field is ambiguous, protected or has changed. If an action might already have gone through, check the result before retrying.
 
 ## On-screen answers
 
 Ask a question such as `What does the Export button do?` Skyhand looks for an open spot in the same window, preferably beside the item. A short answer appears in white text with a shadow. A mint outline, circle, arrow or underline can identify the relevant control. You can click through the text and marks. These marks give you information without clicking or typing in the app.
 
-Skyhand checks the foreground window and its accessibility information before showing the answer. Placement uses the controls that the app exposes and needs no extra screenshot. Apps can omit content from this information. A changing page, a protected field or a moved window can prevent an overlay. If the text is too long or no gap fits, Skyhand can show the answer in its bar. Click the symbol to read it again or ask a follow-up.
+Skyhand checks the foreground window and its accessibility information before showing the answer. Placement uses the controls that the app exposes and needs no extra screenshot. Apps can omit content from this information. A changing page, a protected field or a moved window can prevent an overlay. If no gap fits, a temporary reader can replace the badge without taking keyboard focus. Open **More → Activity** to read a previous reply. A question awaiting your input stays available through **Reply**. Type, speak or draw a frame to answer. The question clears when you send your answer and the task can continue.
 
 The answer clears after 12 to 30 seconds, when you switch windows, or when you start the next request. Say or type `Hide answer` to clear it sooner. Each answer is shown automatically only for the current interactive request. Opening Skyhand again or running a schedule does not replay it.
 
@@ -39,7 +41,7 @@ Open [the practice editor](guide-practice.html) from your local checkout in an o
 4. With no frame selected, enter `Focus Practice note`, then `Type blue` as separate requests. Check that the note contains one copy.
 5. Enter `Click Send` and review the target on screen. Choose **Deny**, then repeat and choose **Approve once**. Only the approved click should increment the page counter. The page has no recipient or send mechanism. A changed target requires a new review.
 6. With a model connected, try `Turn on Outline and add blue to Practice note`. While it works, ask `What have you done so far?`. Check the answer before choosing **Continue**. Try a correction such as `Wait, keep the original text` while a model task runs. Check the task history in **More → Activity**.
-7. Move the mouse during an interactive action. Check that the task stays paused until you continue. Choose **More → End session** or press Escape twice. Check that voice, Live and guides stop. Use emergency stop only on disposable work. Reopening Skyhand should still require **Turn back on**.
+7. Move the mouse during an interactive action. Check for **Mouse busy**. Release any held buttons and wait two seconds. Skyhand resumes if the original target still matches. A keyboard interruption, explicit pause or changed target requires manual review. Choose **More → End session** or press Escape twice. Check that voice, Live and guides stop. Use emergency stop only on disposable work. Reopening Skyhand should still require **Turn back on**.
 
 These are manual checks. The automated examples use synthetic speech, simulated controls, in-memory transports and isolated agents.
 
@@ -57,7 +59,7 @@ Choose **More → Settings → Voice input** to install local English recognitio
 
 Opening the typing bar during a running model task pauses it and ties your reply to that exact request. If the task changes before you send the draft, review it in **Activity**. A correction keeps the completed steps and permissions, replaces the pending plan and invalidates its approval. A side question is read-only. The original task stays paused after the answer until you choose **Continue**. If Skyhand asks a clarifying question, type or say your reply. You can also draw a frame and choose **Use frame as answer**, or include the frame with your typed reply. A reply or a spoken “yes” cannot approve a sensitive action. Review the exact action on screen and choose **Approve once** or **Deny**.
 
-Model tasks support follow-ups while running and for ten minutes after pausing, requesting approval or completing. You can follow up after the on-screen text disappears. Choose older conversations explicitly in **Activity**. A question about a finished task does not restart it. Built-in commands require a complete replacement command. Unattended tasks and named rules cannot receive follow-ups.
+Model tasks support follow-ups while running and for ten minutes after pausing, requesting approval or completing. You can follow up after the on-screen text disappears. Choose older conversations explicitly in **Activity**. A question about a finished task does not restart it. Most built-in commands require a complete replacement command. A pending browser launch can also take a browser correction. Unattended tasks and named rules cannot receive follow-ups.
 
 Type `Do this every Monday` to draft a recurrence for the last goal, or include a goal and time, such as `Every Monday at 9 AM open Calendar`. Review the goal and local time before confirming. Omitting the time uses 8 AM. A temporary frame cannot be scheduled. Schedules run as unattended Control tasks. Open **More → Settings → Manage schedules** to review or remove saved rules.
 
@@ -65,7 +67,8 @@ Type `Do this every Monday` to draft a recurrence for the last goal, or include 
 
 | Control | Behavior |
 | --- | --- |
-| Mouse or keyboard takeover | Pauses an interactive control task until **Continue**. Inspect the app first. A step already sent to the operating system cannot be undone by stopping. |
+| Mouse takeover | Pauses input while you move, scroll or hold a button. After two seconds of idle time, Skyhand checks the target before resuming. A step already sent to the operating system cannot be undone by stopping. |
+| Keyboard takeover or explicit pause | Inspect the active window, then choose **Continue**. |
 | Ctrl Shift Space | Opens or folds the typing bar and keeps your draft. In Settings choose Ctrl Shift H, Ctrl Shift J or Off instead. |
 | Double Escape | Two separate unmodified presses within 500 ms end an active session. The Off setting disables the configurable chord. Double Escape remains available while the listener works. |
 | More → End session | Ends interactive tasks, their pending approvals, guides, voice and Live. Scheduled work stays separate. |

@@ -96,6 +96,13 @@ impl Panel {
                     card.text =
                         "This request needs a model. Choose a local model or connect an account."
                             .into();
+                    if let Some(local) = self.scan.brains.iter().find(|p| p.local) {
+                        card.actions
+                            .push(("Use local model", Cmd::Pin(local.id.clone())));
+                    } else if self.can_download_model() {
+                        card.actions
+                            .push(("Download & use local model (563 MB)", Cmd::Builtin));
+                    }
                     card.actions.push(("Connections", Cmd::Visit(Page::Brains)));
                 }
             }
@@ -170,8 +177,12 @@ impl Panel {
                     }
                 }
                 "running" | "queued" | "approved" | "restart" => {
-                    card.title = if task.query.is_some() {
+                    card.title = if r.state == "running" && self.phase == Phase::WaitingForMouse {
+                        "Mouse in use · Resuming when idle"
+                    } else if task.query.is_some() {
                         "Answering your question"
+                    } else if skyhand_session::local_launch(task, None).is_some() {
+                        "Opening"
                     } else if r.state != "running" {
                         "Getting ready"
                     } else {
@@ -182,10 +193,21 @@ impl Panel {
                             _ => "Working",
                         }
                     };
-                    card.text = task.query.clone().unwrap_or_else(|| task.goal.clone());
+                    card.text = task.query.clone().unwrap_or_else(|| {
+                        if let Some((goal, reply)) = task.goal.rsplit_once("\nUser correction: ") {
+                            skyhand_brains::commands::corrected_launch(goal, reply)
+                                .unwrap_or_else(|| reply.into())
+                        } else {
+                            task.goal.clone()
+                        }
+                    });
                     if r.state == "running" {
                         card.actions.push(("Pause", Cmd::Chat(Event::Pause)));
                     }
+                }
+                _ if self.stage.expanded => {
+                    // Opening a fresh editor must not bring the previous
+                    // answer (or a previous failure) back below the field.
                 }
                 _ => {
                     card.text = body();
@@ -238,7 +260,24 @@ impl Panel {
             self.busy || self.tracking.is_some() || self.subject().is_some() || self.pending;
         let listening = self.mic.is_some();
         let has_text = !self.task.read(cx).value().is_empty();
-        let card = self.response();
+        let mut card = self.response();
+        let reading = self.stage.reader.is_some()
+            && !self.stage.expanded
+            && self.compact_allowed()
+            && !has_text;
+        if reading {
+            card.dismiss = true;
+            card.actions
+                .push((if active { "Reply" } else { "Ask Skyhand" }, Cmd::Expand));
+            card.actions.push((
+                if listening {
+                    "Turn off microphone"
+                } else {
+                    "Microphone"
+                },
+                Cmd::Control,
+            ));
+        }
         let mut height = HEIGHT;
         let mut panel = col()
             .w_full()
@@ -347,7 +386,22 @@ impl Panel {
             .when(has_text, |d| {
                 d.child(circle("Send", "send", Cmd::Submit, fill, icon))
             });
-        panel = panel.child(top);
+        // The reader temporarily occupies the badge's location. It has no
+        // editor to grab focus from the window the user was working in.
+        let mut editor = (!reading).then_some(top);
+        if reading {
+            height -= 64.;
+        }
+        let answering = self.current().is_some_and(|r| r.state == "question")
+            && self.chat.prompt.is_none()
+            && !self.locked;
+        if !answering && let Some(top) = editor.take() {
+            panel = panel.child(top);
+        }
+        if self.download.is_some() {
+            height += 54.;
+            panel = panel.child(self.download_row(t, cx));
+        }
         let mut chip = |label: String, action: Cmd| {
             t.base(label.clone(), &label.clone().into(), Role::Button)
                 .px(px(10.))
@@ -449,7 +503,7 @@ impl Panel {
             let footer = col()
                 .h(px(h))
                 .flex_shrink_0()
-                .border_t_1()
+                .when(!reading && !answering, |d| d.border_t_1())
                 .border_color(t.line)
                 .px(px(20.))
                 .py(px(12.))
@@ -477,6 +531,9 @@ impl Panel {
                 });
             panel = panel.child(footer);
         }
+        if let Some(top) = editor {
+            panel = panel.child(top);
+        }
         self.resize_panel(height, window, cx);
         div()
             .size_full()
@@ -489,7 +546,19 @@ impl Panel {
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && s.compact_allowed() {
                     s.command(Cmd::Compact, w, cx);
-                } else if e.keystroke.key == "enter" && s.task.focus_handle(cx).is_focused(w) {
+                }
+                // A global input monitor can see the submit key's release
+                // after the command starts and mistake it for a takeover.
+                if !e.is_held {
+                    s.chat.submit_on_release =
+                        e.keystroke.key == "enter" && s.task.focus_handle(cx).is_focused(w);
+                }
+            }))
+            .on_key_up(cx.listener(|s, e: &gpui::KeyUpEvent, w, cx| {
+                if e.keystroke.key == "enter"
+                    && std::mem::take(&mut s.chat.submit_on_release)
+                    && s.task.focus_handle(cx).is_focused(w)
+                {
                     s.command(Cmd::Submit, w, cx);
                 }
             }))

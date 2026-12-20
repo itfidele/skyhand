@@ -307,7 +307,7 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
     );
     let mut caption: Vec<u16> = mark.caption.encode_utf16().collect();
     caption.truncate(220);
-    let origin = mark.origin(width, height);
+    let motion = mark.motion(width, height, scale);
     mark.verify_position()?;
     let start = Instant::now();
     let mut visible = false;
@@ -323,7 +323,7 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
             }
         }
         let elapsed = start.elapsed().as_secs_f64();
-        let fade = (elapsed - mark.duration() - mark.dwell()) / super::FADE;
+        let fade = (elapsed - motion.duration - mark.dwell()) / super::FADE;
         if acknowledged && fade > 0. {
             if fade >= 1. {
                 return Ok(());
@@ -344,20 +344,13 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
             std::thread::sleep(Duration::from_millis(12));
             continue;
         }
-        let t = (elapsed / mark.duration()).min(1.);
-        let ease = t * t * (3. - 2. * t);
-        let interpolate =
-            |a: i32, b: i32| (a as f64 * (1. - ease) + b as f64 * ease).round() as i32;
+        let (x, y) = motion.point(elapsed);
         let point = POINT {
-            x: interpolate(origin.0, mark.x),
-            y: interpolate(origin.1, mark.y),
+            x: x.round() as i32,
+            y: y.round() as i32,
         };
-        surface.paint(
-            point,
-            width,
-            &caption,
-            (t >= 1.).then_some(elapsed - mark.duration()),
-        )?;
+        let pulse = (elapsed >= motion.duration).then_some(elapsed - motion.duration);
+        surface.paint(point, width, &caption, pulse)?;
         if !visible {
             // SAFETY: surface owns this popup and has already excluded it from capture.
             unsafe {
@@ -365,7 +358,7 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
             }
             visible = true;
         }
-        if t >= 1. && !acknowledged {
+        if pulse.is_some() && !acknowledged {
             arrived()?;
             acknowledged = true;
         }

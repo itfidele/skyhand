@@ -1,12 +1,12 @@
 //! Speech recognition with Whisper, and speech detection with Silero. Both
 //! run on this computer, in whisper.cpp.
 use super::{Detector, RATE, Recognizer, WINDOW, Words};
-use crate::builtin::{Asset, fetch};
+use crate::builtin::{Asset, Progress, check, fetch};
 use anyhow::{Context, Result, ensure};
 use skyhand_core::store::{Store, home};
 use std::{
     path::PathBuf,
-    sync::{Condvar, Mutex},
+    sync::{Condvar, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 use whisper_rs::{
@@ -14,12 +14,14 @@ use whisper_rs::{
     WhisperVadContext, WhisperVadContextParams,
 };
 const WORDS: Asset<'static> = Asset {
+    label: "Speech recognition",
     name: "ggml-base.en-q5_1.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin",
     digest: "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f",
     limit: 70_000_000,
 };
 const SPEECH: Asset<'static> = Asset {
+    label: "Voice detection",
     name: "ggml-silero-v6.2.0.bin",
     url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
     digest: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
@@ -37,11 +39,17 @@ pub fn ready() -> bool {
         .all(|asset| path(asset).is_ok_and(|p| p.is_file()))
 }
 pub fn download() -> Result<()> {
+    download_with_progress(&AtomicBool::new(false), |_| {})
+}
+pub fn download_with_progress(cancel: &AtomicBool, progress: impl FnMut(Progress)) -> Result<()> {
+    check(cancel)?;
     let dir = home()?;
-    fetch(&Store::open()?, &dir, &[WORDS, SPEECH])?;
+    fetch(&Store::open()?, &dir, &[WORDS, SPEECH], cancel, progress)?;
+    check(cancel)?;
     // The first use prepares the graphics processor, which can take 10 seconds.
     // Do that now instead of when the user wants to speak.
     engine()?;
+    check(cancel)?;
     // Earlier versions used this model.
     let _ = std::fs::remove_file(dir.join("ggml-tiny.en.bin"));
     Ok(())

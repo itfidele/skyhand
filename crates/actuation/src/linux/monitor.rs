@@ -118,7 +118,7 @@ struct Watch<F> {
     callback: F,
 }
 
-impl<F: Fn(bool)> Watch<F> {
+impl<F: Fn(crate::Input)> Watch<F> {
     fn new(callback: F) -> Result<Self> {
         let (conn, screen) = connect()?;
         inputs(&conn)?;
@@ -184,15 +184,23 @@ impl<F: Fn(bool)> Watch<F> {
                     .mask
                     .contains(KeyButMask::MOD1);
             *LAST.lock().unwrap() = Some(Instant::now());
-            (self.callback)(stop);
+            use crate::Input;
+            (self.callback)(match kind {
+                _ if stop => Input::Stop,
+                MOTION_NOTIFY_EVENT => Input::Mouse,
+                BUTTON_PRESS_EVENT | BUTTON_RELEASE_EVENT => Input::Button {
+                    index: detail,
+                    down: kind == BUTTON_PRESS_EVENT,
+                },
+                _ => Input::Other,
+            });
         }
     }
 }
 
-/// Install once per process. `callback` receives true for the stop chord and
-/// false for competing input. Losing the display permanently disarms input.
-pub fn monitor(callback: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
-    static CALLBACK: OnceLock<Box<dyn Fn(bool) + Send + Sync>> = OnceLock::new();
+/// Install once per process. Report stop or the type of competing input. Losing the display permanently disarms input.
+pub fn monitor(callback: impl Fn(crate::Input) + Send + Sync + 'static) -> Result<()> {
+    static CALLBACK: OnceLock<Box<dyn Fn(crate::Input) + Send + Sync>> = OnceLock::new();
     ensure!(
         !STARTED.swap(true, Ordering::AcqRel),
         "Input monitor already started"
@@ -218,7 +226,9 @@ pub fn monitor(callback: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch.run()));
             }
             ACTIVE.store(false, Ordering::Release);
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(false)));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                callback(crate::Input::Other)
+            }));
         })?;
     rx.recv_timeout(Duration::from_secs(3))
         .context("Unable to start the X11 input monitor")??;

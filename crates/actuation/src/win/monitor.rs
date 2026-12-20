@@ -18,7 +18,7 @@ use windows::{
     core::PCWSTR,
 };
 
-type Callback = Box<dyn Fn(bool) + Send + Sync>;
+type Callback = Box<dyn Fn(crate::Input) + Send + Sync>;
 static SINK: OnceLock<Callback> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST: AtomicU32 = AtomicU32::new(0);
@@ -52,11 +52,11 @@ pub fn idle_seconds() -> f64 {
     f64::from(now().wrapping_sub(latest)) / 1000.
 }
 
-fn activity(stop: bool) {
+fn activity(event: crate::Input) {
     LAST.store(now(), Ordering::Release);
     if std::panic::catch_unwind(|| {
         if let Some(cb) = SINK.get() {
-            cb(stop)
+            cb(event)
         }
     })
     .is_err()
@@ -76,7 +76,11 @@ unsafe extern "system" fn keyboard(code: i32, msg: WPARAM, arg: LPARAM) -> LRESU
                     && k.vkCode == VK_ESCAPE.0 as u32
                     && GetAsyncKeyState(VK_CONTROL.0.into()) < 0
                     && GetAsyncKeyState(VK_MENU.0.into()) < 0;
-                activity(stop);
+                activity(if stop {
+                    crate::Input::Stop
+                } else {
+                    crate::Input::Other
+                });
             }
         }
         CallNextHookEx(None, code, msg, arg)
@@ -89,7 +93,23 @@ unsafe extern "system" fn mouse(code: i32, msg: WPARAM, arg: LPARAM) -> LRESULT 
         if code == HC_ACTION as i32 && arg.0 != 0 {
             let mouse = &*(arg.0 as *const MSLLHOOKSTRUCT);
             if mouse.flags & LLMHF_INJECTED == 0 || mouse.dwExtraInfo != *super::TAG {
-                activity(false);
+                use crate::Input;
+                activity(match msg.0 as u32 {
+                    WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Input::Mouse,
+                    WM_LBUTTONDOWN | WM_LBUTTONUP => Input::Button {
+                        index: 0,
+                        down: msg.0 as u32 == WM_LBUTTONDOWN,
+                    },
+                    WM_RBUTTONDOWN | WM_RBUTTONUP => Input::Button {
+                        index: 1,
+                        down: msg.0 as u32 == WM_RBUTTONDOWN,
+                    },
+                    WM_MBUTTONDOWN | WM_MBUTTONUP => Input::Button {
+                        index: 2,
+                        down: msg.0 as u32 == WM_MBUTTONDOWN,
+                    },
+                    _ => Input::Other,
+                });
             }
         }
         CallNextHookEx(None, code, msg, arg)
@@ -104,7 +124,7 @@ pub(super) fn require_active() -> Result<()> {
     Ok(())
 }
 
-pub fn monitor(callback: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
+pub fn monitor(callback: impl Fn(crate::Input) + Send + Sync + 'static) -> Result<()> {
     ensure!(
         SINK.set(Box::new(callback)).is_ok(),
         "Input monitor already started"
@@ -141,7 +161,7 @@ pub fn monitor(callback: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
                     }
                 }
                 ACTIVE.store(false, Ordering::Release);
-                activity(false);
+                activity(crate::Input::Other);
                 let _ = UnhookWindowsHookEx(pointer);
                 let _ = UnhookWindowsHookEx(keys);
             }

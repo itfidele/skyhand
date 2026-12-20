@@ -1,12 +1,20 @@
 use super::Gate;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use skyhand_core::Browser;
+use std::path::PathBuf;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM},
-        System::{SystemInformation::GetSystemDirectoryW, Threading::*},
-        UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
+        System::{Com::CoTaskMemFree, SystemInformation::GetSystemDirectoryW, Threading::*},
+        UI::{
+            Shell::{
+                FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
+                KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
+            },
+            WindowsAndMessaging::*,
+        },
     },
-    core::{BOOL, HSTRING, PWSTR, w},
+    core::{BOOL, GUID, HSTRING, PWSTR, w},
 };
 
 fn executable(hwnd: HWND) -> Option<String> {
@@ -57,8 +65,60 @@ unsafe extern "system" fn find(hwnd: HWND, arg: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// Open an address that search_url() built, in the default browser.
-pub(super) fn browse(url: &str, check: Gate) -> Result<()> {
+fn install_path(browser: Browser) -> Option<&'static str> {
+    Some(match browser {
+        Browser::Chrome => r"Google\Chrome\Application\chrome.exe",
+        Browser::Edge => r"Microsoft\Edge\Application\msedge.exe",
+        Browser::Firefox => r"Mozilla Firefox\firefox.exe",
+        Browser::Brave => r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        Browser::Safari => return None,
+    })
+}
+
+fn folder(id: &GUID) -> Option<PathBuf> {
+    // SAFETY: the Shell owns the folder mapping. Copy the path before
+    // releasing the returned COM allocation, even on conversion failure.
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let result = path.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(path.0.cast()));
+        result
+    }
+}
+
+fn browser_program(browser: Browser) -> Result<PathBuf> {
+    let suffix = install_path(browser).context("Browser unavailable on Windows")?;
+    [
+        FOLDERID_ProgramFiles,
+        FOLDERID_ProgramFilesX86,
+        FOLDERID_LocalAppData,
+    ]
+    .iter()
+    .filter_map(folder)
+    .map(|base| base.join(suffix))
+    .find(|path| path.is_absolute() && path.is_file())
+    .with_context(|| {
+        format!(
+            "Could not find {}. Try your default browser.",
+            browser.name()
+        )
+    })
+}
+
+fn start(program: PathBuf, url: Option<&str>, check: Gate) -> Result<()> {
+    check()?;
+    let mut child = std::process::Command::new(program).args(url).spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Only accept addresses from Site::url or search_url.
+pub(super) fn browse(url: &str, browser: Option<Browser>, check: Gate) -> Result<()> {
+    if let Some(browser) = browser {
+        return start(browser_program(browser)?, Some(url), check);
+    }
     check()?;
     // SAFETY: both strings are null terminated and outlive this call. The fixed
     // https scheme cannot start a program or a different protocol handler.
@@ -76,18 +136,29 @@ pub(super) fn browse(url: &str, check: Gate) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn activate(name: &str, check: Gate) -> Result<()> {
-    let name = name.trim().to_ascii_lowercase();
-    let target = match name.strip_suffix(".exe").unwrap_or(&name) {
+fn target(name: &str) -> Result<&str> {
+    Ok(match name.strip_suffix(".exe").unwrap_or(name) {
         "cmd" | "pwsh" | "powershell" | "code" | "windowsterminal" | "conhost" => {
             bail!("Command surfaces are blocked")
         }
-        "calculator" => "calculatorapp",
+        "calculator" | "calc" => "calculatorapp",
+        "paint" => "mspaint",
         "file explorer" => "explorer",
         "microsoft edge" => "msedge",
         "google chrome" => "chrome",
+        "brave browser" => "brave",
         other => other,
-    };
+    })
+}
+
+pub fn matches_app(requested: &str, observed: &str) -> bool {
+    let name = requested.trim().to_ascii_lowercase();
+    target(&name).is_ok_and(|app| !app.is_empty() && app.eq_ignore_ascii_case(observed))
+}
+
+pub(super) fn activate(name: &str, check: Gate) -> Result<()> {
+    let name = name.trim().to_ascii_lowercase();
+    let target = target(&name)?;
     let mut search = Search {
         target: target.to_owned(),
         window: None,
@@ -102,18 +173,25 @@ pub(super) fn activate(name: &str, check: Gate) -> Result<()> {
                 "Application changed"
             );
             check()?;
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            let restored = IsIconic(hwnd).as_bool() && ShowWindowAsync(hwnd, SW_RESTORE).as_bool();
+            if !SetForegroundWindow(hwnd).as_bool() {
+                if restored {
+                    return Err(anyhow::Error::msg(crate::Partial)
+                        .context("The window may have been restored. Check which app is active."));
+                }
+                bail!("Windows denied focus");
             }
-            ensure!(SetForegroundWindow(hwnd).as_bool(), "Windows denied focus");
             return Ok(());
         }
     }
+    if let Some(browser) = Browser::parse(&name).filter(|b| b.name().eq_ignore_ascii_case(&name)) {
+        return start(browser_program(browser)?, None, check);
+    }
     // Never pass model text to a shell, executable search path or URI handler.
     let app = match target {
-        "calculatorapp" | "calc" => "calc.exe",
+        "calculatorapp" => "calc.exe",
         "notepad" => "notepad.exe",
-        "paint" | "mspaint" => "mspaint.exe",
+        "mspaint" => "mspaint.exe",
         "explorer" => "explorer.exe",
         _ => bail!(crate::Missing),
     };
@@ -125,10 +203,34 @@ pub(super) fn activate(name: &str, check: Gate) -> Result<()> {
     if app == "explorer.exe" {
         ensure!(base.pop(), "Cannot locate Windows directory");
     }
-    check()?;
-    let mut child = std::process::Command::new(base.join(app)).spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    start(base.join(app), None, check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follow_up_checks_require_the_expected_executable() {
+        assert!(matches_app("File Explorer", "explorer"));
+        assert!(matches_app("Paint", "MSPaint"));
+        assert!(matches_app("Google Chrome", "chrome"));
+        assert!(!matches_app("Google Chrome", "chrome-helper"));
+        assert!(!matches_app("cmd.exe", "cmd"));
+        assert!(!matches_app("", ""));
+    }
+
+    #[test]
+    fn explicit_browsers_resolve_only_to_known_install_paths() {
+        for (browser, exe) in [
+            (Browser::Chrome, "chrome.exe"),
+            (Browser::Firefox, "firefox.exe"),
+            (Browser::Edge, "msedge.exe"),
+            (Browser::Brave, "brave.exe"),
+        ] {
+            let path = std::path::Path::new(install_path(browser).unwrap());
+            assert!(path.ends_with(exe) && path.is_relative());
+        }
+        assert!(install_path(Browser::Safari).is_none());
+    }
 }

@@ -1,14 +1,18 @@
 use anyhow::{Context, Result, bail, ensure};
 use objc2_application_services::{AXError, AXUIElement};
-use objc2_core_foundation::{CFRetained, CFString, CGPoint};
+use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CGPoint};
 use objc2_core_graphics::{
     CGError, CGEvent, CGEventField, CGEventFlags as Flags, CGEventSource, CGEventSourceStateID,
     CGEventTapLocation, CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGScrollEventUnit,
     CGWarpMouseCursorPosition,
 };
-use skyhand_core::{Action, Element, Observation};
-use skyhand_perception::{ax_attr, ax_bounds, ax_label, ax_secure, ax_text, ax_window, frontmost};
+use skyhand_core::{Action, Browser, Element, Observation};
+use skyhand_perception::{
+    ax_attr, ax_bounds, ax_input_key, ax_label, ax_secure, ax_text, ax_text_role, ax_window,
+    frontmost,
+};
 use std::{
+    process::{Command, ExitStatus},
     ptr::NonNull,
     time::{Duration, Instant},
 };
@@ -36,7 +40,8 @@ fn live_app(obs: &Observation) -> Result<CFRetained<AXUIElement>> {
     unsafe { app.set_messaging_timeout(0.2) };
     let window = ax_window(&app).context("No focused window")?;
     ensure!(
-        ax_text(&window, "AXTitle") == obs.title,
+        skyhand_perception::ax_window_key(pid, &window) == obs.window
+            && ax_text(&window, "AXTitle") == obs.title,
         "Focused window changed"
     );
     Ok(app)
@@ -127,49 +132,107 @@ fn key_pair(code: u16, flags: Flags, chars: &[u16], check: Gate, before_pixel: G
     Ok(())
 }
 
-fn type_text(obs: &Observation, text: &str, check: Gate, before_pixel: Gate) -> Result<()> {
+fn observed_input(obs: &Observation) -> Result<(&Element, u64)> {
+    let mut focused = obs.elements.iter().filter(|e| e.focused);
+    let expected = focused
+        .next()
+        .context("Focus an editable text field first")?;
+    ensure!(
+        !obs.secure && !expected.secure && ax_text_role(&expected.role) && focused.next().is_none(),
+        "Focus one unprotected text field first"
+    );
+    Ok((
+        expected,
+        obs.focused_control
+            .context("Cannot verify which field will receive text. Focus it and continue.")?,
+    ))
+}
+
+fn input_key(obs: &Observation, app: &AXUIElement, field: &AXUIElement) -> Result<u64> {
+    let win = ax_window(app).context("No focused window")?;
+    let (pid, _) = frontmost()?;
+    ensure!(
+        skyhand_perception::ax_window_key(pid, &win) == obs.window,
+        "Focused window changed"
+    );
+    ax_input_key(pid, &win, field).context("Cannot verify an editable field in this window")
+}
+
+fn same_bounds(field: &AXUIElement, el: &Element) -> bool {
+    ax_bounds(field).is_some_and(|rect| {
+        (
+            rect.origin.x.round() as i32,
+            rect.origin.y.round() as i32,
+            rect.size.width.round() as u32,
+            rect.size.height.round() as u32,
+        ) == (el.x, el.y, el.w, el.h)
+    })
+}
+
+fn verified_input(obs: &Observation, initial: bool) -> Result<CFRetained<AXUIElement>> {
+    let (expected, key) = observed_input(obs)?;
     let app = live_app(obs)?;
     let field = focused(&app)?;
-    let role = ax_text(&field, "AXRole");
     ensure!(
-        matches!(
-            role.as_str(),
-            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-        ),
-        "A focused text field is required"
+        input_key(obs, &app, &field)? == key
+            && ax_text(&field, "AXRole") == expected.role
+            && (!initial || (same_bounds(&field, expected) && ax_label(&field) == expected.label))
+            && ax_attr(&app, "AXFocusedUIElement")
+                .as_deref()
+                .and_then(|el| el.downcast_ref::<AXUIElement>())
+                == Some(&*field),
+        "Input changed. Focus the intended field and continue."
     );
+    Ok(field)
+}
+
+fn confirm_write(status: AXError) -> Result<()> {
+    // A failed AX write can have arrived before its response timed out.
+    // Do not fall back to key events or replay the text.
+    if status != AXError::Success {
+        return Err(anyhow::Error::msg(crate::Partial).context(
+            "Could not confirm whether the text was inserted. Check before trying again.",
+        ));
+    }
+    Ok(())
+}
+
+fn type_text(obs: &Observation, text: &str, check: Gate, before_pixel: Gate) -> Result<()> {
+    let field = verified_input(obs, true)?;
     // Prefer insertion at the selection. Replacing a full value is safe only
     // for an empty, readable field.
     for key in ["AXSelectedText", "AXValue"] {
-        if key == "AXValue"
-            && !ax_attr(&field, key)
-                .and_then(|v| v.downcast::<CFString>().ok())
-                .is_some_and(|s| s.to_string().is_empty())
-        {
-            continue;
-        }
         let attr = CFString::from_str(key);
         let mut writable = 0;
         // SAFETY: writable is a live one-byte Boolean output.
         let status = unsafe { field.is_attribute_settable(&attr, NonNull::from(&mut writable)) };
         if status == AXError::Success && writable != 0 {
-            ensure!(focused(&*live_app(obs)?)? == field, "Input changed");
+            ensure!(verified_input(obs, true)? == field, "Input changed");
+            if key == "AXValue"
+                && !ax_attr(&field, key)
+                    .and_then(|v| v.downcast::<CFString>().ok())
+                    .is_some_and(|s| s.to_string().is_empty())
+            {
+                continue;
+            }
             check()?;
             // SAFETY: AXSelectedText and text AXValue accept a retained CFString.
             let status = unsafe { field.set_attribute_value(&attr, &CFString::from_str(text)) };
-            ensure!(status == AXError::Success, "AX write failed {status:?}");
-            return Ok(());
+            return confirm_write(status);
         }
     }
+    let mut initial = true;
     crate::each(text.chars(), |ch| {
-        ensure!(focused(&*live_app(obs)?)? == field, "Input changed");
+        ensure!(verified_input(obs, initial)? == field, "Input changed");
         key_pair(
             0,
             Flags::empty(),
             ch.encode_utf16(&mut [0; 2]),
             check,
             before_pixel,
-        )
+        )?;
+        initial = false;
+        Ok(())
     })
 }
 
@@ -278,14 +341,40 @@ fn click(
             target = parent;
         }
         ensure!(matched, "Target changed. Refresh the tree.");
-        live_app(obs)?;
-        check()?;
-        // SAFETY: target is a retained AXUIElement. AXPress is a valid action name.
-        let result = unsafe { target.perform_action(&CFString::from_str("AXPress")) };
-        match result {
-            AXError::Success => return Ok(()),
-            AXError::ActionUnsupported | AXError::NotImplemented => {}
-            _ => bail!("AXPress failed {result:?}"),
+        let app = live_app(obs)?;
+        if ax_text_role(&el.role) {
+            // AXPress on a search field can submit the form. Ask only for
+            // focus, or click the verified field if AXFocused is read-only.
+            input_key(obs, &app, &target)?;
+            ensure!(same_bounds(&target, el), "Field moved");
+            let attr = CFString::from_str("AXFocused");
+            let mut writable = 0;
+            // SAFETY: writable is a live Boolean output.
+            let status =
+                unsafe { target.is_attribute_settable(&attr, NonNull::from(&mut writable)) };
+            if status == AXError::Success && writable != 0 {
+                check()?;
+                // SAFETY: AXFocused accepts a Core Foundation boolean.
+                let result = unsafe { target.set_attribute_value(&attr, CFBoolean::new(true)) };
+                ensure!(result == AXError::Success, "Could not focus the text field");
+                return Ok(());
+            }
+            ensure!(
+                matches!(
+                    status,
+                    AXError::Success | AXError::AttributeUnsupported | AXError::NotImplemented
+                ),
+                "Could not verify field focus"
+            );
+        } else {
+            check()?;
+            // SAFETY: target is a retained AXUIElement. AXPress is a valid action name.
+            let result = unsafe { target.perform_action(&CFString::from_str("AXPress")) };
+            match result {
+                AXError::Success => return Ok(()),
+                AXError::ActionUnsupported | AXError::NotImplemented => {}
+                _ => bail!("AXPress failed {result:?}"),
+            }
         }
     }
     // OCR coordinates alone cannot establish that the same native control
@@ -304,16 +393,7 @@ fn click(
                 && ax_label(&target) == el.label,
             "Pointer target changed"
         );
-        let bounds = ax_bounds(&target).context("Control bounds unavailable")?;
-        ensure!(
-            (
-                bounds.origin.x.round() as i32,
-                bounds.origin.y.round() as i32,
-                bounds.size.width.round() as u32,
-                bounds.size.height.round() as u32
-            ) == (el.x, el.y, el.w, el.h),
-            "Control moved"
-        );
+        ensure!(same_bounds(&target, el), "Control moved");
         Ok(())
     };
     if let Some(speed) = pace {
@@ -347,17 +427,164 @@ fn click(
             .context("Cannot create mouse press")?;
     let up = CGEvent::new_mouse_event(None, CGEventType::LeftMouseUp, point, CGMouseButton::Left)
         .context("Cannot create mouse release")?;
-    if pace.is_some() {
+    if pace.is_some() || ax_text_role(&el.role) {
         verify()?;
-        released_at(point)?;
+        if pace.is_some() {
+            released_at(point)?;
+        }
     } else {
         ensure!(hit_test(point)? == hit, "Pointer target changed");
     }
-    live_app(obs)?;
+    let app = live_app(obs)?;
+    if ax_text_role(&el.role) {
+        input_key(obs, &app, &target)?;
+    }
     gate(check, before_pixel)?;
     post(&down);
     post(&up);
     Ok(())
+}
+
+fn bundle(browser: Browser) -> &'static str {
+    match browser {
+        Browser::Chrome => "com.google.Chrome",
+        Browser::Safari => "com.apple.Safari",
+        Browser::Firefox => "org.mozilla.firefox",
+        Browser::Edge => "com.microsoft.edgemac",
+        Browser::Brave => "com.brave.Browser",
+    }
+}
+
+pub fn matches_app(requested: &str, observed: &str) -> bool {
+    let requested = requested.trim();
+    let name = Browser::parse(requested)
+        .map(Browser::name)
+        .unwrap_or(requested);
+    !name.is_empty() && name.eq_ignore_ascii_case(observed)
+}
+
+// Only fixed bundle IDs may override the user's default HTTPS handler.
+// Never forward the user's words to Launch Services as a URL or option.
+fn browser_command(browser: Option<Browser>, url: &str) -> Command {
+    let mut command = Command::new("/usr/bin/open");
+    if let Some(browser) = browser {
+        command.args(["-b", bundle(browser)]);
+    }
+    command.arg(url);
+    command
+}
+
+// Do not preserve a post-dispatch Held marker. It means the request was
+// never sent and the session could otherwise repeat an already-opened URL.
+fn uncertain_launch() -> anyhow::Error {
+    anyhow::Error::msg(crate::Partial)
+        .context("Could not confirm the launch. Check the active app before trying again.")
+}
+
+/// Briefly wait for the requested app, allowing for the previous app, Skyhand
+/// or no front process during the handoff. Never issue a second activation.
+fn settle_launch(
+    name: &str,
+    pid: Option<i32>,
+    check: Gate,
+    mut read: impl FnMut() -> Result<(i32, String)>,
+    mut pause: impl FnMut(),
+) -> Result<()> {
+    for _ in 0..40 {
+        // A hold after dispatch cannot mean that the caller can safely retry.
+        check().map_err(|_| uncertain_launch())?;
+        if let Ok((active, app)) = read()
+            && pid.is_none_or(|expected| expected == active)
+            && matches_app(name, &app)
+        {
+            return Ok(());
+        }
+        pause();
+    }
+    if pid.is_some() || check().is_err() {
+        return Err(uncertain_launch());
+    }
+    // Launch Services accepted a new launch. Slow startups are common, and
+    // subsequent input must confirm the new app from a fresh observation.
+    Ok(())
+}
+
+fn launch(name: &str, check: Gate) -> Result<()> {
+    let browser = Browser::parse(name).filter(|b| b.name().eq_ignore_ascii_case(name.trim()));
+    let pid = skyhand_perception::activate_existing(name, browser.map(bundle), check)?;
+    if pid.is_none() {
+        let mut command = Command::new("/usr/bin/open");
+        if let Some(browser) = browser {
+            command.args(["-b", bundle(browser)]);
+        } else {
+            command.args(["-a", name]);
+        }
+        if !open(&mut command, check)?.success() {
+            if let Some(browser) = browser {
+                bail!(
+                    "Could not open {}. Check that it is installed.",
+                    browser.name()
+                )
+            }
+            bail!(crate::Missing)
+        }
+    }
+    settle_launch(name, pid, check, frontmost, || {
+        std::thread::sleep(Duration::from_millis(25))
+    })
+}
+
+fn launch_status(
+    status: std::io::Result<Option<ExitStatus>>,
+    elapsed: Duration,
+    check: Gate,
+) -> Result<Option<ExitStatus>> {
+    match status {
+        Ok(Some(status)) if status.code().is_some() => Ok(Some(status)),
+        Ok(None) if elapsed < Duration::from_secs(8) && check().is_ok() => Ok(None),
+        _ => Err(uncertain_launch()),
+    }
+}
+
+// Wait for the short-lived Launch Services helper, never for the browser
+// itself. Once dispatched, an interrupted request must not be retried.
+fn open(command: &mut Command, check: Gate) -> Result<ExitStatus> {
+    check()?;
+    let mut child = command.spawn()?;
+    let started = Instant::now();
+    loop {
+        match launch_status(child.try_wait(), started.elapsed(), check) {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Explicit foreground browser handoff. This path can only open a
+/// canonical browser or a built-in HTTPS destination. It cannot synthesize
+/// mouse/keyboard input, enter text, or run arbitrary applications.
+pub fn handoff_browser(action: &Action, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    check()?;
+    match action {
+        Action::OpenApp { name } if Browser::parse(name).is_some_and(|b| b.name() == name) => {
+            launch(name, check)
+        }
+        Action::OpenSite { site, browser } => {
+            let status = open(&mut browser_command(*browser, site.url()), check)?;
+            ensure!(
+                status.success(),
+                "Could not open {}. Check that it is installed.",
+                browser.map_or("the default browser", Browser::name)
+            );
+            Ok(())
+        }
+        _ => bail!("Expected a direct browser request"),
+    }
 }
 
 pub(crate) fn dispatch(
@@ -374,23 +601,10 @@ pub(crate) fn dispatch(
     let check: Gate = &guarded;
     check()?;
     match action {
-        Action::OpenApp { name } => {
-            check()?;
-            let status = std::process::Command::new("/usr/bin/open")
-                .arg("-a")
-                .arg(name)
-                .status()?;
-            if status.success() {
-                Ok(())
-            } else {
-                bail!(crate::Missing)
-            }
-        }
+        Action::OpenApp { name } => launch(name, check),
+        Action::OpenSite { .. } => handoff_browser(action, check),
         Action::WebSearch { query } => {
-            check()?;
-            let status = std::process::Command::new("/usr/bin/open")
-                .arg(crate::search_url(query))
-                .status()?;
+            let status = open(&mut browser_command(None, &crate::search_url(query)), check)?;
             ensure!(status.success(), "Could not open the web browser");
             Ok(())
         }
@@ -404,24 +618,31 @@ pub(crate) fn dispatch(
         Action::Scroll { dy } => {
             // Scroll over the focused window, never an unrelated background app.
             let app = live_app(obs)?;
-            let pointer = CGEvent::location(Some(&*CGEvent::new(None).context("No pointer")?));
-            if hit_test(pointer).is_err() {
-                // The pointer is elsewhere, as it often is in voice control.
-                let frame = ax_window(&app)
-                    .and_then(|w| ax_bounds(&w))
-                    .context("Window bounds unavailable")?;
-                let center = CGPoint::new(
+            let win = ax_window(&app).context("No focused window")?;
+            let in_window = |point| {
+                hit_test(point).is_ok_and(|hit| {
+                    hit == win
+                        || ax_attr(&hit, "AXWindow")
+                            .as_deref()
+                            .and_then(|w| w.downcast_ref::<AXUIElement>())
+                            == Some(&*win)
+                })
+            };
+            let mut point = pointer()?;
+            if !in_window(point) {
+                let frame = ax_bounds(&win).context("Window bounds unavailable")?;
+                point = CGPoint::new(
                     frame.origin.x + frame.size.width / 2.,
                     frame.origin.y + frame.size.height / 2.,
                 );
-                hit_test(center)?;
-                gate(check, before_pixel)?;
-                CGWarpMouseCursorPosition(center);
             }
-            // An event takes its position from the pointer when it is created.
+            // Set the wheel event's position without moving the user's cursor.
             let event =
                 CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, -*dy, 0, 0)
                     .context("Cannot create scroll event")?;
+            CGEvent::set_location(Some(&event), point);
+            ensure!(in_window(point), "Cannot verify the scroll target");
+            live_app(obs)?;
             gate(check, before_pixel)?;
             post(&event);
             Ok(())
@@ -433,6 +654,163 @@ pub(crate) fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_handoff_rejects_non_browser_input_and_checks_stop() {
+        for action in [
+            Action::OpenApp {
+                name: "TextEdit".into(),
+            },
+            Action::TypeText {
+                text: "hello".into(),
+            },
+            Action::Click { id: 1 },
+        ] {
+            assert!(
+                handoff_browser(&action, &|| Ok(()))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("browser")
+            );
+        }
+        assert_eq!(
+            handoff_browser(
+                &Action::OpenApp {
+                    name: "Google Chrome".into()
+                },
+                &|| bail!("stop")
+            )
+            .unwrap_err()
+            .to_string(),
+            "stop"
+        );
+    }
+
+    #[test]
+    fn launch_waits_for_the_expected_process_without_reissuing_input() {
+        let mut sequence = [
+            Ok((9, "Notes".into())),
+            Err(anyhow::anyhow!("No active app")),
+            Ok((8, "Google Chrome".into())),
+            Ok((7, "Google Chrome".into())),
+        ]
+        .into_iter();
+        let mut pauses = 0;
+        settle_launch(
+            "Google Chrome",
+            Some(7),
+            &|| Ok(()),
+            || sequence.next().unwrap(),
+            || pauses += 1,
+        )
+        .unwrap();
+        assert_eq!(pauses, 3);
+        assert!(
+            settle_launch(
+                "Notes",
+                Some(7),
+                &|| Ok(()),
+                || Ok((9, "Notes".into())),
+                || {}
+            )
+            .unwrap_err()
+            .is::<crate::Partial>()
+        );
+        let result = settle_launch(
+            "Notes",
+            Some(7),
+            &|| bail!(skyhand_core::safety::Held),
+            || panic!("cancelled launch"),
+            || panic!("cancelled launch"),
+        );
+        let error = result.unwrap_err();
+        assert!(error.is::<crate::Partial>() && !error.is::<skyhand_core::safety::Held>());
+        assert!(matches_app("Chrome", "Google Chrome"));
+        assert!(!matches_app("Notes", "Notes Helper"));
+        assert!(!matches_app("", ""));
+    }
+
+    #[test]
+    fn launch_interruptions_after_spawn_do_not_signal_a_safe_retry() {
+        use std::os::unix::process::ExitStatusExt;
+        let held = || bail!(skyhand_core::safety::Held);
+        for result in [
+            launch_status(Ok(None), Duration::ZERO, &held),
+            launch_status(Ok(None), Duration::from_secs(8), &|| Ok(())),
+            launch_status(
+                Err(std::io::Error::other("lost helper")),
+                Duration::ZERO,
+                &|| Ok(()),
+            ),
+            launch_status(
+                Ok(Some(ExitStatus::from_raw(9))),
+                Duration::ZERO,
+                &|| Ok(()),
+            ),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.is::<crate::Partial>() && !error.is::<skyhand_core::safety::Held>());
+        }
+        let complete = launch_status(Ok(Some(ExitStatus::from_raw(0))), Duration::ZERO, &held);
+        assert!(complete.unwrap().unwrap().success());
+        // A hold before spawning remains safe to retry. The command is
+        // intentionally nonexistent and must never be reached.
+        let before = open(&mut Command::new(""), &held).unwrap_err();
+        assert!(before.is::<skyhand_core::safety::Held>() && !before.is::<crate::Partial>());
+    }
+
+    #[test]
+    fn typing_requires_one_verified_native_field_before_any_io() {
+        let field = Element {
+            role: "AXTextArea".into(),
+            focused: true,
+            ..Default::default()
+        };
+        let mut obs = Observation {
+            elements: vec![field.clone()],
+            ..Default::default()
+        };
+        assert!(observed_input(&obs).is_err());
+        obs.focused_control = Some(93);
+        assert_eq!(observed_input(&obs).unwrap(), (&field, 93));
+        obs.elements.push(field);
+        assert!(observed_input(&obs).is_err());
+        obs.elements.pop();
+        obs.elements[0].secure = true;
+        assert!(observed_input(&obs).is_err());
+        obs.elements[0].secure = false;
+        obs.elements[0].role = "AXWebArea".into();
+        assert!(observed_input(&obs).is_err());
+    }
+
+    #[test]
+    fn an_ambiguous_write_is_never_safe_to_repeat() {
+        assert!(confirm_write(AXError::Success).is_ok());
+        assert!(
+            confirm_write(AXError::CannotComplete)
+                .unwrap_err()
+                .is::<crate::Partial>()
+        );
+    }
+
+    #[test]
+    fn websites_use_one_fixed_url_and_only_an_explicit_browser_override() {
+        let google = skyhand_core::Site::Google.url();
+        let command = browser_command(None, google);
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [google]);
+        let command = browser_command(Some(Browser::Chrome), google);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["-b", "com.google.Chrome", google]
+        );
+        let news = skyhand_core::Site::GoogleNews.url();
+        let command = browser_command(Some(Browser::Safari), news);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["-b", "com.apple.Safari", news]
+        );
+    }
 
     #[test]
     fn motion_is_bounded_monotonic_and_interruptible() {

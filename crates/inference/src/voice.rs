@@ -22,6 +22,12 @@ mod whisper {
     pub fn download() -> Result<()> {
         engine().map(|_| ())
     }
+    pub fn download_with_progress(
+        _cancel: &AtomicBool,
+        _progress: impl FnMut(crate::builtin::Progress),
+    ) -> Result<()> {
+        download()
+    }
     pub fn finish() {}
     pub fn prepare() {}
     pub fn engine() -> Result<(Box<dyn Recognizer>, Box<dyn Detector>)> {
@@ -29,7 +35,7 @@ mod whisper {
     }
 }
 pub use sound::microphones;
-pub use whisper::{download, finish, prepare, ready};
+pub use whisper::{download, download_with_progress, finish, prepare, ready};
 
 /// Samples in a second. Engines get mono sound at this rate.
 const RATE: usize = 16000;

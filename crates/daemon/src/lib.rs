@@ -7,7 +7,7 @@ use skyhand_core::{
     store::{Record, Settings, Store, home, home_path},
 };
 use skyhand_session::{
-    lock,
+    local_launch, lock,
     state::{Activity, Controller, Event, Phase},
 };
 #[cfg(windows)]
@@ -29,7 +29,7 @@ const PATIENCE: Duration = Duration::from_secs(600);
 pub const PDF_RULE: &str = "Move PDFs from Downloads to ~/Documents/PDFs";
 /// Independent of release tags and Cargo's package version. Bump when either
 /// endpoint would interpret a command differently. Unversioned agents are 0.
-const IPC_PROTOCOL: u16 = 2;
+const IPC_PROTOCOL: u16 = 3;
 /// The task and the exact version the user was looking at when they started
 /// speaking or composing a follow-up. Never infer it from the newest row.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,7 +83,7 @@ pub enum Request {
     /// End the agent so that a newer version can replace it. Refused mid-task.
     Quit,
     Status,
-    /// Interactive task from the bar. A takeover always waits for Continue.
+    /// Interactive task from the bar. Mouse-only interruptions may resume after idle.
     Start {
         goal: String,
         mode: Mode,
@@ -417,7 +417,12 @@ impl Change {
                 task.mode = mode;
                 task.fallback = task.fallback.map(|_| mode);
             }
-            Change::Nothing => return,
+            Change::Nothing => {
+                if let Some(launch) = local_launch(task, None) {
+                    *task = launch;
+                }
+                return;
+            }
         }
         task.held = None;
     }
@@ -524,9 +529,16 @@ fn follow_up(
         task.in_flight.is_none(),
         "Check the action in progress before continuing."
     );
+    let launch = if !side && matches!(record.state.as_str(), "running" | "paused") {
+        local_launch(&task, Some(&text))
+    } else {
+        None
+    };
     task.held = None;
     let mut next = "restart";
-    if side {
+    if let Some(launch) = launch {
+        task = launch;
+    } else if side {
         task.query = Some(text);
         task.query_from_done = record.state == "done";
         task.answer = None;
@@ -678,10 +690,16 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                     "Task is no longer running"
                 );
                 // The user did something by hand meanwhile. Go on from there.
-                if !matches!(ctl.held(), Hold::No) && task.driver.generation() != task.held {
+                if !matches!(ctl.held(), Hold::No)
+                    && (task.driver.generation() != task.held
+                        || r.task.active != COMMANDS && local_launch(&r.task, None).is_some())
+                {
                     task.change(Change::Nothing, &ctl.session);
                 }
             } else if r.state == "paused" {
+                if let Some(launch) = local_launch(&r.task, None) {
+                    r.task = launch;
+                }
                 r.task.answer = None;
                 r.task.presentation = None;
                 r.task.summary.clear();
@@ -735,7 +753,7 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                     || !goal.trim().eq_ignore_ascii_case(PDF_RULE),
                 "The file rule cannot run inside a selected frame"
             );
-            submitted = Some(db.enqueue(&Task {
+            let task = Task {
                 goal,
                 mode,
                 spoken,
@@ -755,7 +773,9 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                     String::new()
                 },
                 ..Task::default()
-            })?);
+            };
+            let task = local_launch(&task, None).unwrap_or(task);
+            submitted = Some(db.enqueue(&task)?);
             // The new task is what the user was saying.
             if spoken {
                 release(ctl);
@@ -1610,6 +1630,94 @@ mod tests {
             ..Default::default()
         }
     }
+    fn stalled_launch() -> Task {
+        Task {
+            goal: "open google in any browser".into(),
+            mode: Mode::Control,
+            manual_resume: true,
+            active: "codex".into(),
+            model: "old".into(),
+            fallback: Some(Mode::Control),
+            ..Task::default()
+        }
+    }
+
+    #[test]
+    fn bar_launch_is_local_even_when_a_model_was_selected() {
+        let db = memory();
+        let ctl = Control::default();
+        for spoken in [false, true] {
+            let start = Request::Start {
+                goal: stalled_launch().goal,
+                mode: Mode::Control,
+                commands: false,
+                spoken,
+                speech_ms: 42,
+                fallback: None,
+                region: None,
+            };
+            let id = handle(&db, &ctl, start).unwrap().submitted.unwrap();
+            let task = db.get(id).unwrap().task;
+            assert_eq!(task.brain, COMMANDS);
+            assert_eq!(task.timings.speech_ms, 42);
+            assert_eq!(task.spoken, spoken);
+            assert!(task.manual_resume && task.fallback.is_none());
+        }
+    }
+
+    #[test]
+    fn a_browser_correction_or_resuming_it_retires_the_stalled_provider() {
+        for resume in [false, true] {
+            let db = memory();
+            let mut task = stalled_launch();
+            let id = if resume {
+                task.goal.push_str("\nUser correction: open chrkme");
+                let id = db.enqueue(&task).unwrap();
+                db.conn
+                    .execute("UPDATE tasks SET state='paused'", [])
+                    .unwrap();
+                let target = Target::from(&db.get(id).unwrap());
+                handle(&db, &Control::default(), Request::Resume(target)).unwrap();
+                id
+            } else {
+                let (ctl, driver, id) = running(&db, task);
+                let target = Target::from(&db.get(id).unwrap());
+                let interrupt = || Request::Interrupt {
+                    target,
+                    text: "open chrkme".into(),
+                };
+                handle(&db, &ctl, interrupt()).unwrap();
+                assert!(driver.stopped());
+                assert!(handle(&db, &ctl, interrupt()).is_err());
+                id
+            };
+            let record = db.get(id).unwrap();
+            assert_eq!(record.state, "restart");
+            let task = record.task;
+            assert_eq!(task.goal, "Open Google in Google Chrome");
+            assert_eq!(task.brain, COMMANDS);
+            assert!(task.active.is_empty() && task.model.is_empty());
+            assert!(task.fallback.is_none() && task.manual_resume);
+        }
+    }
+
+    #[test]
+    fn correction_cannot_replay_work_or_expand_its_authority() {
+        let mut task = stalled_launch();
+        let correction = Some("open chrkme");
+        task.region = Some(frame());
+        assert!(local_launch(&task, correction).is_none());
+        task.region = None;
+        task.mode = Mode::Ask;
+        assert!(local_launch(&task, correction).is_none());
+        task.mode = Mode::Control;
+        task.unattended = true;
+        assert!(local_launch(&task, correction).is_none());
+        task.unattended = false;
+        task.steps.push("Opened Google".into());
+        assert!(local_launch(&task, correction).is_none());
+    }
+
     fn frame() -> Region {
         Region::window(&skyhand_core::Observation {
             app: "Editor".into(),

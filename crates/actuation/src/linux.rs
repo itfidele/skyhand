@@ -3,6 +3,7 @@
 mod activate;
 mod input;
 mod monitor;
+pub use activate::matches_app;
 
 use anyhow::{Context, Result, bail, ensure};
 use input::Driver;
@@ -113,7 +114,8 @@ pub(super) fn dispatch(
     check()?;
     match action {
         Action::OpenApp { name } => activate::activate(name, check),
-        Action::WebSearch { query } => activate::browse(&crate::search_url(query), check),
+        Action::WebSearch { query } => activate::browse(&crate::search_url(query), None, check),
+        Action::OpenSite { site, browser } => activate::browse(site.url(), *browser, check),
         Action::Click { id } => run(click(obs, *id, check, before_pixel)),
         Action::TypeText { text } => type_text(obs, text, check, before_pixel),
         Action::Key { key } => {

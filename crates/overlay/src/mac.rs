@@ -9,8 +9,10 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior as Behavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_graphics::CGMutablePath;
-use objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
-use objc2_quartz_core::{CALayer, CAShapeLayer, CATextLayer, CATransaction};
+use objc2_foundation::{NSArray, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSValue};
+use objc2_quartz_core::{
+    CAKeyframeAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATextLayer, CATransaction,
+};
 
 fn frame(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
@@ -57,6 +59,24 @@ fn surface() -> Result<(Retained<NSPanel>, Retained<NSScreen>, Retained<CALayer>
     content.setWantsLayer(true);
     let root = content.layer().context("no panel layer")?;
     Ok((panel, display, root))
+}
+
+/// AppKit uses logical points and a bottom-left origin. Give Core Animation
+/// the same trajectory as the other native renderers.
+fn pointer_animation(motion: &super::motion::Motion, height: f64) -> Retained<CAKeyframeAnimation> {
+    let animation =
+        CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str("position")));
+    let frames = (motion.duration * 120.).ceil() as u32;
+    let points: Vec<Retained<objc2::runtime::AnyObject>> = (0..=frames)
+        .map(|i| {
+            let (x, y) = motion.point(f64::from(i) / f64::from(frames) * motion.duration);
+            NSValue::new(NSPoint::new(x, height - y)).into()
+        })
+        .collect();
+    // SAFETY: each immutable NSValue contains the CGPoint required by position.
+    unsafe { animation.setValues(Some(&NSArray::from_retained_slice(&points))) };
+    animation.setDuration(motion.duration);
+    animation
 }
 
 pub(crate) fn present(mark: Mark) -> Result<()> {
@@ -112,8 +132,10 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         for (x, y, r) in super::STARS {
             polygon(&super::star(x, y, r), true);
         }
-        let (sx, sy) = mark.origin(w as i32, h as i32);
-        tip.setPosition(NSPoint::new(f64::from(sx), h - f64::from(sy)));
+        let motion = mark.motion(w as i32, h as i32, 1.);
+        let animation = pointer_animation(&motion, h);
+        let (sx, sy) = motion.point(0.);
+        tip.setPosition(NSPoint::new(sx, h - sy));
         root.addSublayer(&tip);
 
         let label = CALayer::new();
@@ -155,7 +177,12 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         panel.orderFrontRegardless();
         CATransaction::flush();
 
-        animate(mark.duration(), || tip.setPosition(NSPoint::new(x, y)));
+        animate(motion.duration, || {
+            // Set the final model position without a competing implicit animation.
+            CATransaction::setDisableActions(true);
+            tip.setPosition(NSPoint::new(x, y));
+            tip.addAnimation_forKey(&animation, Some(&NSString::from_str("position")));
+        });
         animate(0.09, || {
             pulse.setOpacity(1.);
             if !mark.caption.is_empty() {
@@ -295,6 +322,29 @@ pub(crate) fn draw(drawing: Visual, mut link: Link) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_keyframes_place_the_tip_on_the_verified_control() {
+        autoreleasepool(|_| {
+            let mut mark = Mark::new(450, 80, None, 1.);
+            mark.previous = Some((50, 80));
+            let motion = mark.motion(640, 480, 1.);
+            let animation = pointer_animation(&motion, 480.);
+            assert_eq!(animation.duration(), motion.duration);
+            let points = animation.values().unwrap();
+            let point = |i| {
+                points
+                    .objectAtIndex(i)
+                    .downcast::<NSValue>()
+                    .unwrap()
+                    .get_point()
+                    .unwrap()
+            };
+            assert_eq!(point(0), NSPoint::new(50., 400.));
+            assert!(point(points.count() / 2).y < 400.);
+            assert_eq!(point(points.count() - 1), NSPoint::new(450., 400.));
+        });
+    }
 
     #[test]
     fn measure_native_answer_text_before_presenting() {

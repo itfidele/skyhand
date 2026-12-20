@@ -1,6 +1,7 @@
 use super::*;
 #[derive(Default)]
 pub(super) struct Chat {
+    pub(super) submit_on_release: bool,
     pub(super) region: Option<skyhand_core::Region>,
     pub(super) selecting: bool,
     pub(super) selection: Option<gpui::AnyWindowHandle>,
@@ -81,6 +82,7 @@ impl Panel {
         }
         let began = self.chat.draft.is_empty();
         self.clear_answer();
+        self.chat.submit_on_release = false;
         self.chat.draft = draft;
         self.chat.prompt = None;
         if self.chat.draft.is_empty() {
@@ -503,7 +505,11 @@ impl Panel {
             matches!(route, Route::FollowUp(_)) || matches!(meaning, Spoken::Correct(_));
         let question = skyhand_brains::commands::side_question(text);
         let active = record.is_some_and(|r| !completed && can_follow(r));
+        let launch_correction = record
+            .filter(|_| !completed && self.chat.region.is_none() && !question)
+            .and_then(|r| skyhand_session::local_launch(&r.task, Some(text)));
         if voice
+            && launch_correction.is_none()
             && matches!(meaning, Spoken::Unknown)
             && matches!(route, Route::Unclear(_))
             && !waiting
@@ -529,7 +535,10 @@ impl Panel {
         }
         if let Some(t) = target
             && !completed
-            && (explicit_follow || self.phase == Phase::Paused || !voice)
+            && (explicit_follow
+                || self.phase == Phase::Paused
+                || !voice
+                || launch_correction.is_some())
         {
             if self.chat.region.is_some()
                 || record.is_none_or(|r| r.task.brain != COMMANDS && r.task.active != COMMANDS)
@@ -537,7 +546,9 @@ impl Panel {
                 self.status = "Stop the current request before starting a new one.".into();
                 return false;
             }
-            let cmd = replacement(text);
+            let cmd = launch_correction
+                .map(|task| (task.goal, task.mode))
+                .or_else(|| replacement(text));
             if cmd.is_none() && !explicit_follow {
                 self.status = "This local command is paused. Continue it or stop it first.".into();
                 return false;
@@ -595,12 +606,17 @@ impl Panel {
             self.status = self.heard.clone();
             return false;
         }
-        if !self.scan.access[1] {
+        let direct = commands && mode == Mode::Control && launch_action(&goal).is_some();
+        if direct && self.chat.region.is_some() {
+            self.status = "Remove the frame to open a browser outside it.".into();
+            return false;
+        }
+        if !direct && !self.scan.access[1] {
             self.need_access(1);
             return false;
         }
         if mode == Mode::Control {
-            if !self.scan.access[2] {
+            if !self.scan.access[2] && !(cfg!(target_os = "macos") && direct) {
                 self.need_access(2);
                 return false;
             }
@@ -609,7 +625,8 @@ impl Panel {
                 return false;
             }
         }
-        let fallback = (commands && self.ready() && !implicit_click(&goal)).then_some(mode);
+        let fallback =
+            (commands && !direct && self.ready() && !implicit_click(&goal)).then_some(mode);
         self.chat.clarification = None;
         self.heard = goal.clone();
         let region = self.chat.region.take();

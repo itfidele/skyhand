@@ -3,20 +3,34 @@
 use anyhow::{Result, ensure};
 use skyhand_core::{Action, Observation, safety::Held};
 
+/// Passive activity only. Never retain typed characters or pointer positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    Stop,
+    Other,
+    Mouse,
+    Button { index: u32, down: bool },
+}
+
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::{idle_seconds, monitor, monitoring_permission};
+pub use mac::{handoff_browser, idle_seconds, matches_app, monitor, monitoring_permission};
 
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{idle_seconds, monitor, monitoring_permission};
+pub use win::{idle_seconds, matches_app, monitor, monitoring_permission};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{idle_seconds, monitor, monitoring_permission};
+pub use linux::{idle_seconds, matches_app, monitor, monitoring_permission};
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn matches_app(_: &str, _: &str) -> bool {
+    false
+}
 
 /// The site is fixed and every other byte is escaped, so a query can neither
 /// change the address nor add a command-line option.
@@ -35,13 +49,13 @@ fn search_url(query: &str) -> String {
     url
 }
 
-/// Some of the text was typed before an error. Typing it all again would
-/// repeat that part.
+/// The OS may have accepted some or all of the action. Repeating it
+/// could insert text twice or open the same destination again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Partial;
 impl std::fmt::Display for Partial {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("Stopped partway through typing. Check the text before you continue.")
+        f.write_str("The action may have started. Check the result before continuing.")
     }
 }
 
@@ -140,14 +154,18 @@ mod tests {
 
     #[test]
     fn canceled_step_does_not_reach_driver() {
-        let result = perform(
-            &Action::Key {
+        for action in [
+            Action::Key {
                 key: "enter".into(),
             },
-            &Observation::default(),
-            &|| anyhow::bail!("stop"),
-        );
-        assert_eq!(result.unwrap_err().to_string(), "stop");
+            Action::OpenSite {
+                site: skyhand_core::Site::Google,
+                browser: Some(skyhand_core::Browser::Chrome),
+            },
+        ] {
+            let result = perform(&action, &Observation::default(), &|| anyhow::bail!("stop"));
+            assert_eq!(result.unwrap_err().to_string(), "stop");
+        }
     }
 
     #[test]

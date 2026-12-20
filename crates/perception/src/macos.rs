@@ -1,7 +1,9 @@
 mod capture;
 mod desktop;
+mod input;
 mod vision;
 pub use desktop::Desktop;
+pub use input::{ax_input_key, ax_text_role};
 use std::ptr::NonNull;
 
 use anyhow::{Context, Result, ensure};
@@ -92,6 +94,10 @@ pub fn front_window() -> Result<u64> {
     focused_window(|id, _| id)
 }
 
+pub fn ax_window_key(pid: i32, win: &AXUIElement) -> u64 {
+    crate::window_key(pid as u32, win)
+}
+
 /// The fast guide poll never walks the focused window's descendants.
 pub fn front_frame() -> Result<(u64, Option<WindowFrame>)> {
     focused_window(|id, win| (id, window_frame(win)))
@@ -104,32 +110,93 @@ fn focused_window<T>(read: impl FnOnce(u64, &AXUIElement) -> T) -> Result<T> {
         let ax = unsafe { AXUIElement::new_application(pid) };
         unsafe { ax.set_messaging_timeout(0.2) };
         let win = ax_window(&ax).context("No focused window")?;
-        let result = read(crate::window_key(pid as u32, &*win), &win);
+        let result = read(ax_window_key(pid, &win), &win);
         ensure!(frontmost()?.0 == pid, "Focus changed");
         Ok(result)
     })
 }
 
-/// The app that owns the topmost ordinary window, other than Skyhand.
-fn behind() -> Option<Retained<NSRunningApplication>> {
+/// Ordinary visible windows, in front-to-back order. No titles or pixels.
+fn window_apps() -> Result<Vec<Retained<NSRunningApplication>>> {
     let windows = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
-    )?;
+    )
+    .context("Could not inspect running apps")?;
     // SAFETY: the window list is a front-to-back array of CF dictionaries with
     // string keys. Each value is type checked before use.
     let windows = unsafe { windows.cast_unchecked::<CFDictionary<CFString, CFType>>() };
-    windows.iter().find_map(|window| {
-        let number = |key: &CFString| window.get(key)?.downcast_ref::<CFNumber>()?.as_i32();
-        // SAFETY: system-provided immutable keys, valid for process lifetime.
-        let (layer, owner) = unsafe { (kCGWindowLayer, kCGWindowOwnerPID) };
-        if number(layer)? != 0 {
-            return None;
-        }
-        running(number(owner)?).filter(|app| {
-            app.activationPolicy() == NSApplicationActivationPolicy::Regular && !skyhand(app)
+    let mut seen = std::collections::HashSet::new();
+    Ok(windows
+        .iter()
+        .filter_map(|window| {
+            let number = |key: &CFString| window.get(key)?.downcast_ref::<CFNumber>()?.as_i32();
+            // SAFETY: system-provided immutable keys, valid for process lifetime.
+            let (layer, owner) = unsafe { (kCGWindowLayer, kCGWindowOwnerPID) };
+            if number(layer)? != 0 {
+                return None;
+            }
+            let pid = number(owner)?;
+            if !seen.insert(pid) {
+                return None;
+            }
+            running(pid).filter(|app| {
+                app.activationPolicy() == NSApplicationActivationPolicy::Regular && !skyhand(app)
+            })
         })
+        .collect())
+}
+
+/// A positive result means the app was already active or accepted a request
+/// to come forward. Never choose between processes with the same name.
+pub fn activate_existing(
+    name: &str,
+    bundle: Option<&str>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<i32>> {
+    autoreleasepool(|_| {
+        let before = front().ok().map(|app| app.processIdentifier());
+        let candidates = window_apps()?;
+        let mut matching = candidates.iter().filter(|app| {
+            app_matches(
+                name,
+                bundle,
+                app.localizedName().map(|s| s.to_string()).as_deref(),
+                app.bundleIdentifier().map(|s| s.to_string()).as_deref(),
+            )
+        });
+        let Some(target) = matching.next() else {
+            return Ok(None);
+        };
+        ensure!(
+            matching.next().is_none(),
+            "More than one running app matches. Switch to the one you want."
+        );
+        let pid = target.processIdentifier();
+        if front().is_ok_and(|current| current.processIdentifier() == pid) {
+            return Ok(Some(pid));
+        }
+        ensure!(
+            front().ok().map(|app| app.processIdentifier()) == before,
+            "Focus changed"
+        );
+        check()?;
+        Ok(target
+            .activateWithOptions(NSApplicationActivationOptions::empty())
+            .then_some(pid))
     })
+}
+
+fn app_matches(
+    name: &str,
+    bundle: Option<&str>,
+    actual_name: Option<&str>,
+    actual_bundle: Option<&str>,
+) -> bool {
+    match bundle {
+        Some(expected) => actual_bundle == Some(expected),
+        None => actual_name.is_some_and(|actual| actual.eq_ignore_ascii_case(name.trim())),
+    }
 }
 
 /// Get ready to read a window. Returns false if no app has a window to read.
@@ -137,7 +204,20 @@ fn behind() -> Option<Retained<NSRunningApplication>> {
 /// This changes the active app but never sends input.
 pub fn prepare(switch: bool) -> Result<bool> {
     autoreleasepool(|_| {
-        let app = front()?;
+        // Launch Services can briefly have no front process. During a handoff
+        // back from the command bar, the UI may already be restoring focus.
+        let mut active = front();
+        for _ in 0..8 {
+            if active.as_ref().is_ok_and(|app| switch || !skyhand(app)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            active = front();
+        }
+        let Ok(app) = active else {
+            // A desktop observation only allows opening an app or a website.
+            return Ok(false);
+        };
         if !skyhand(&app) {
             // SAFETY: the PID belongs to a running app.
             let ax = unsafe { AXUIElement::new_application(app.processIdentifier()) };
@@ -149,21 +229,23 @@ pub fn prepare(switch: bool) -> Result<bool> {
             return Ok(windows.is_none_or(|w| !w.is_empty()) || ax_window(&ax).is_some());
         }
         ensure!(switch, "Return to the target window");
-        let Some(next) = behind() else {
+        let Some(next) = window_apps()?.into_iter().next() else {
             return Ok(false);
         };
         let pid = next.processIdentifier();
-        ensure!(
-            front()?.processIdentifier() == app.processIdentifier(),
-            "Focus changed"
-        );
+        let current = front()?.processIdentifier();
+        if current == pid {
+            return Ok(true);
+        }
+        ensure!(current == app.processIdentifier(), "Focus changed");
         next.activateWithOptions(NSApplicationActivationOptions::empty());
         for _ in 0..40 {
-            let active = front()?;
-            if active.processIdentifier() == pid {
-                return Ok(true);
+            if let Ok(active) = front() {
+                if active.processIdentifier() == pid {
+                    return Ok(true);
+                }
+                ensure!(skyhand(&active), "Focus changed");
             }
-            ensure!(skyhand(&active), "Focus changed");
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         anyhow::bail!("Return to the target window")
@@ -223,7 +305,7 @@ fn is_secure(el: &AXUIElement, role: &str) -> bool {
     if role.contains("Secure") || protected {
         return true;
     }
-    role.contains("Text")
+    (role.contains("Text") || ax_text_role(role))
         && [
             "AXTitle",
             "AXDescription",
@@ -267,6 +349,7 @@ fn label(el: &AXUIElement, role: &str) -> String {
             | "AXSlider"
             | "AXPopUpButton"
             | "AXTextField"
+            | "AXSearchField"
             | "AXComboBox"
             | "AXTextArea"
             | "AXValueIndicator"
@@ -385,10 +468,8 @@ fn tree(root: &AXUIElement, obs: &mut Observation, owner: Option<i32>) {
                 if focused
                     || secure
                     || !label.is_empty()
-                    || matches!(
-                        role.as_str(),
-                        "AXButton" | "AXTextField" | "AXTextArea" | "AXCheckBox" | "AXRadioButton"
-                    )
+                    || ax_text_role(&role)
+                    || matches!(role.as_str(), "AXButton" | "AXCheckBox" | "AXRadioButton")
                 {
                     obs.elements.push(Element {
                         id: obs.elements.len() as u32 + 1,
@@ -435,8 +516,20 @@ pub(super) fn observe_selected(
         unsafe {
             ax.set_messaging_timeout(0.2);
         }
-        let win = ax_window(&ax)
-            .context("Cannot read the focused window. Check Accessibility permission.")?;
+        // The front process can switch before its window is exposed to AX.
+        // Poll only this PID, only before reading content, never after input.
+        let mut win = ax_window(&ax);
+        let began = std::time::Instant::now();
+        while win.is_none() && began.elapsed() < std::time::Duration::from_millis(250) {
+            // SAFETY: no arguments and does not prompt for permissions.
+            if !unsafe { AXIsProcessTrusted() } {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            ensure!(frontmost()?.0 == pid, "Focus changed during activation");
+            win = ax_window(&ax);
+        }
+        let win = win.context("Cannot read the focused window. Check Accessibility permission.")?;
         let title = ax_text(&win, "AXTitle");
         ensure!(policy.allows(&app, &title), "This window is protected");
         let focus = attribute(&ax, "AXFocusedUIElement")?;
@@ -445,7 +538,7 @@ pub(super) fn observe_selected(
             .is_some_and(|value| value.downcast_ref::<AXUIElement>().is_none_or(ax_secure));
         let display = CGDisplayBounds(CGMainDisplayID());
         let mut obs = Observation {
-            window: crate::window_key(pid as u32, &*win),
+            window: ax_window_key(pid, &win),
             region,
             frame: window_frame(&win),
             app,
@@ -456,6 +549,17 @@ pub(super) fn observe_selected(
             ..Default::default()
         };
         tree(&win, &mut obs, None);
+        if !obs.secure {
+            input::confirm(
+                &mut obs,
+                pid,
+                &ax,
+                &win,
+                focus
+                    .as_deref()
+                    .and_then(|v| v.downcast_ref::<AXUIElement>()),
+            )?;
+        }
         if let Some(r) = region {
             r.verify(&obs)?;
         }
@@ -490,4 +594,35 @@ pub(super) fn observe_selected(
         );
         Ok(obs)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_apps_require_an_exact_name_or_the_selected_browser_bundle() {
+        assert!(app_matches("notes", None, Some("Notes"), None));
+        assert!(!app_matches("Notes", None, Some("Notes Helper"), None));
+        assert!(!app_matches("Notes", None, None, Some("Notes")));
+        let chrome = Some("com.google.Chrome");
+        assert!(app_matches(
+            "Google Chrome",
+            chrome,
+            Some("Google Chrome"),
+            chrome
+        ));
+        assert!(!app_matches(
+            "Google Chrome",
+            chrome,
+            Some("Google Chrome"),
+            Some("other")
+        ));
+        assert!(!app_matches(
+            "Google Chrome",
+            chrome,
+            Some("Google Chrome"),
+            None
+        ));
+    }
 }

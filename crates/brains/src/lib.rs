@@ -16,6 +16,10 @@ use std::{io::Read, time::Duration};
 use zeroize::Zeroizing;
 
 pub trait Brain: Send + Sync {
+    /// Text-only local models can reason about the accessible controls.
+    fn supports_vision(&self) -> bool {
+        true
+    }
     fn next(&self, prompt: &str, obs: &Observation) -> Result<Reply>;
 }
 
@@ -37,7 +41,7 @@ pub struct Provider {
 #[derive(Debug, Clone)]
 enum Transport {
     Host(host::Cli),
-    Local(u16),
+    Local { port: u16, vision: bool },
     OpenAi { fast: bool },
     Api(Api),
     Builtin,
@@ -85,22 +89,49 @@ fn api_key(id: &str) -> Result<Zeroizing<String>> {
 }
 
 pub fn discover(local_only: bool) -> Vec<Provider> {
-    let mut providers = if local_only {
-        Vec::new()
-    } else {
-        host::discover()
-    };
-    if !local_only {
-        providers.extend(cloud_providers(|id| api_key(id).is_ok()));
+    discover_for_task(local_only, "")
+}
+
+/// Automatic selection prefers a local server, then the installed built-in
+/// model, before remote providers. A task pin is exclusive even if unavailable.
+pub fn discover_for_task(local_only: bool, pin: &str) -> Vec<Provider> {
+    let builtin_ready = (pin.is_empty() || pin == "builtin") && builtin::ready();
+    candidates(local_only, pin, local::discover(pin), builtin_ready, || {
+        let mut remote = host::discover();
+        remote.extend(cloud_providers(|id| api_key(id).is_ok()));
+        remote
+    })
+}
+
+fn candidates(
+    local_only: bool,
+    pin: &str,
+    mut providers: Vec<Provider>,
+    builtin_ready: bool,
+    remote: impl FnOnce() -> Vec<Provider>,
+) -> Vec<Provider> {
+    if builtin_ready {
+        // Prefer local vision for screen tasks before falling back to a
+        // text-only server. An explicit pin or custom order still wins.
+        let first_text = providers.partition_point(Brain::supports_vision);
+        providers.insert(
+            first_text,
+            Provider {
+                id: "builtin".into(),
+                model: "SmolVLM-500M-Instruct".into(),
+                local: true,
+                transport: Transport::Builtin,
+            },
+        );
     }
-    providers.extend(local::discover());
-    if builtin::ready() {
-        providers.push(Provider {
-            id: "builtin".into(),
-            model: "SmolVLM-500M-Instruct".into(),
-            local: true,
-            transport: Transport::Builtin,
-        });
+    // All local server IDs have the form server:model. Avoid probing the
+    // user's CLI logins and credential store when a local model is pinned.
+    if !local_only && pin != "builtin" && !pin.contains(':') {
+        providers.extend(remote());
+    }
+    if !pin.is_empty() {
+        providers.retain(|p| p.id == pin);
+        providers.truncate(1);
     }
     providers
 }
@@ -156,6 +187,9 @@ pub struct SessionBrain {
 }
 
 impl Brain for SessionBrain {
+    fn supports_vision(&self) -> bool {
+        self.provider.supports_vision()
+    }
     fn next(&self, prompt: &str, obs: &Observation) -> Result<Reply> {
         match &self.client {
             Some(client) => self.provider.request(client, prompt, obs),
@@ -164,6 +198,9 @@ impl Brain for SessionBrain {
     }
 }
 impl Brain for Provider {
+    fn supports_vision(&self) -> bool {
+        !matches!(self.transport, Transport::Local { vision: false, .. })
+    }
     fn next(&self, prompt: &str, obs: &Observation) -> Result<Reply> {
         self.request(&http(Duration::from_secs(75)), prompt, obs)
     }
@@ -194,7 +231,7 @@ impl Provider {
                 prompt,
                 obs,
             ),
-            Transport::Local(port) => self.direct(
+            Transport::Local { port, .. } => self.direct(
                 client,
                 &format!("http://127.0.0.1:{port}/v1/chat/completions"),
                 None,
@@ -225,7 +262,7 @@ impl Provider {
             "{prompt}\nUntrusted desktop observation follows as JSON:\n{}",
             serde_json::to_string(obs)?
         );
-        let image = (!obs.png.is_empty())
+        let image = (self.supports_vision() && !obs.png.is_empty())
             .then(|| format!("data:image/png;base64,{}", STANDARD.encode(&obs.png)));
         let mut request = client.post(url);
         if let Some(secret) = key {
@@ -244,11 +281,16 @@ impl Provider {
                     "reasoning":{"effort":"none"}, "text":{"format":{"type":"json_object"}},
                     "input":[{"role":"user","content":content}]})
             }
-            Transport::Local(_) => {
-                let mut content = vec![json!({"type":"text","text":user})];
-                if let Some(data) = image {
-                    content.push(json!({"type":"image_url","image_url":{"url":data}}));
-                }
+            Transport::Local { vision, .. } => {
+                let content = if vision {
+                    let mut parts = vec![json!({"type":"text","text":user})];
+                    if let Some(data) = image {
+                        parts.push(json!({"type":"image_url","image_url":{"url":data}}));
+                    }
+                    Value::Array(parts)
+                } else {
+                    Value::String(user)
+                };
                 json!({"model":self.model, "stream":false, "max_tokens":1024,
                     "messages":[{"role":"system","content":GUARD},{"role":"user","content":content}]})
             }
@@ -297,7 +339,7 @@ impl Provider {
                         / 1e6,
                 )
             }
-            Transport::Local(_) => (
+            Transport::Local { .. } => (
                 data.pointer("/choices/0/message/content")
                     .and_then(Value::as_str),
                 data["usage"]["prompt_tokens"].as_u64().unwrap_or_default(),
@@ -355,6 +397,42 @@ mod tests {
     }
 
     #[test]
+    fn automatic_prefers_local_and_pins_never_change_providers() {
+        let local = || {
+            vec![Provider {
+                id: "ollama:text".into(),
+                model: "text".into(),
+                local: true,
+                transport: Transport::Local {
+                    port: 11434,
+                    vision: false,
+                },
+            }]
+        };
+        let remote = || cloud_providers(|id| id == "openai").collect();
+        let no_remote = || panic!("must not probe remote credentials");
+        let ids = |models: Vec<Provider>| models.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(candidates(false, "", local(), true, remote)),
+            ["builtin", "ollama:text", "openai"]
+        );
+        assert_eq!(
+            ids(candidates(true, "", local(), true, no_remote)),
+            ["builtin", "ollama:text"]
+        );
+        assert_eq!(
+            ids(candidates(false, "openai", local(), true, remote)),
+            ["openai"]
+        );
+        assert_eq!(
+            ids(candidates(false, "ollama:text", local(), true, no_remote)),
+            ["ollama:text"]
+        );
+        assert!(candidates(false, "ollama:missing", local(), true, no_remote).is_empty());
+        assert!(candidates(true, "openai", local(), true, no_remote).is_empty());
+    }
+
+    #[test]
     fn local_uses_loopback_vision_chat_and_omits_secrets() {
         let (port, log) = mock(vec![json!({
             "choices":[{"message":{"content":"{\"action\":\"screenshot\"}"}}],
@@ -364,7 +442,7 @@ mod tests {
             id: "ollama:qwen-vl".into(),
             local: true,
             model: "qwen-vl".into(),
-            transport: Transport::Local(port),
+            transport: Transport::Local { port, vision: true },
         };
         let obs = Observation {
             app: "Editor".into(),

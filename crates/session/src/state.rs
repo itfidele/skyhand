@@ -8,8 +8,9 @@
 //! | Observing, Thinking, Acting | The running task, or Stop. |
 //! | Speaking | The end of the reply, or Stop. |
 //! | Waiting for approval | An answer in the inbox, or another task. |
+//! | Waiting for the mouse | Idle mouse and a fresh check of the original target. |
 //! | Interrupted | A new run of the corrected task. |
-//! | Paused | The user letting go of the mouse and keyboard, or another task. |
+//! | Paused | Explicit Continue, or another task. |
 //! | Stopped, Error | Only a new task. |
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ pub enum Phase {
     Acting,
     Speaking,
     WaitingForApproval,
+    WaitingForMouse,
     Interrupted,
     Paused,
     Stopped,
@@ -42,6 +44,7 @@ impl Phase {
             Self::Acting => "Acting",
             Self::Speaking => "Speaking",
             Self::WaitingForApproval => "Waiting for approval",
+            Self::WaitingForMouse => "Waiting for the mouse",
             Self::Interrupted => "Interrupted",
             Self::Paused => "Paused",
             Self::Stopped => "Stopped",
@@ -50,7 +53,10 @@ impl Phase {
     }
     /// A task is using the screen or a model.
     pub fn working(self) -> bool {
-        matches!(self, Self::Observing | Self::Thinking | Self::Acting)
+        matches!(
+            self,
+            Self::Observing | Self::Thinking | Self::Acting | Self::WaitingForMouse
+        )
     }
 }
 
@@ -63,6 +69,7 @@ pub enum Event {
     Act,
     Speak,
     AskApproval,
+    WaitForMouse,
     Pause,
     Finish,
     Fail,
@@ -72,15 +79,16 @@ pub enum Event {
 fn next(phase: Phase, event: Event) -> Option<Phase> {
     use Phase::*;
     match (phase, event) {
-        (Observing | Thinking | Acting, Event::Observe) => Some(Observing),
-        (Observing | Thinking | Acting, Event::Think) => Some(Thinking),
+        (Observing | Thinking | Acting | WaitingForMouse, Event::Observe) => Some(Observing),
+        (Observing | Thinking | Acting | WaitingForMouse, Event::Think) => Some(Thinking),
         // Input always follows a decision, never directly a new screen.
         (Thinking, Event::Act) => Some(Acting),
         (Thinking, Event::AskApproval) => Some(WaitingForApproval),
-        (Observing | Thinking | Acting, Event::Pause) => Some(Paused),
+        (Observing | Thinking | Acting, Event::WaitForMouse) => Some(WaitingForMouse),
+        (Observing | Thinking | Acting | WaitingForMouse, Event::Pause) => Some(Paused),
         (Idle | Listening | Thinking, Event::Speak) => Some(Speaking),
         (Observing | Thinking | Acting | Speaking, Event::Finish) => Some(Idle),
-        (Observing | Thinking | Acting | Speaking, Event::Fail) => Some(Error),
+        (Observing | Thinking | Acting | WaitingForMouse | Speaking, Event::Fail) => Some(Error),
         _ => None,
     }
 }
@@ -202,7 +210,7 @@ mod tests {
     use super::*;
     use Phase::*;
 
-    const PHASES: [Phase; 11] = [
+    const PHASES: [Phase; 12] = [
         Idle,
         Listening,
         Observing,
@@ -210,17 +218,19 @@ mod tests {
         Acting,
         Speaking,
         WaitingForApproval,
+        WaitingForMouse,
         Interrupted,
         Paused,
         Stopped,
         Error,
     ];
-    const EVENTS: [Event; 8] = [
+    const EVENTS: [Event; 9] = [
         Event::Observe,
         Event::Think,
         Event::Act,
         Event::Speak,
         Event::AskApproval,
+        Event::WaitForMouse,
         Event::Pause,
         Event::Finish,
         Event::Fail,
@@ -243,9 +253,14 @@ mod tests {
                     Event::Think if phase.working() => Some(Thinking),
                     Event::Act if phase == Thinking => Some(Acting),
                     Event::AskApproval if phase == Thinking => Some(WaitingForApproval),
+                    Event::WaitForMouse if matches!(phase, Observing | Thinking | Acting) => {
+                        Some(WaitingForMouse)
+                    }
                     Event::Pause if phase.working() => Some(Paused),
                     Event::Speak if matches!(phase, Idle | Listening | Thinking) => Some(Speaking),
-                    Event::Finish if phase.working() || phase == Speaking => Some(Idle),
+                    Event::Finish if matches!(phase, Observing | Thinking | Acting | Speaking) => {
+                        Some(Idle)
+                    }
                     Event::Fail if phase.working() || phase == Speaking => Some(Error),
                     _ => None,
                 };

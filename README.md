@@ -86,14 +86,15 @@ before opening the installer.
    control** and any operating-system prompt. The Grid button should toggle
    once. Open **More → Activity** to check the result.
 
-Watch for **Magic Mouse**, Skyhand’s temporary pointer. It marks the target
-of a highlight or click, then fades. Your clicks pass through to the app.
-The system pointer has its own movement setting.
+Watch for **Magic Mouse**, Skyhand’s temporary pointer. It moves in a
+gentle curve, slows near the target, then fades. Your clicks pass through
+to the app. The system pointer has its own movement setting.
 
 A short answer can appear as text beside the relevant content. Skyhand can
 outline, circle, underline or point to a control while you read. The text
-and marks let clicks through. Click the symbol to read the full answer or
-ask a follow-up. See [on-screen answers](docs/interactive-sessions.md#on-screen-answers).
+and marks let clicks through. When there is no clear space, a temporary
+reader replaces the badge. Click the symbol to ask a follow-up or open
+**More → Activity** to read an earlier answer. See [on-screen answers](docs/interactive-sessions.md#on-screen-answers).
 
 Skyhand infers the kind of help you want from your words. Questions such as
 `Explain this document` are read-only. `Teach me Photoshop` asks for a
@@ -118,11 +119,17 @@ The local parser requires a unique match.
 | `Focus Name` | Focus an editable field named Name. |
 | `Type quarterly report` | Enter plain text in the focused field. |
 | `Scroll down` or `Scroll up one page` | Scroll the active window. |
-| `Open Calculator` | Launch a supported app if installed. |
+| `Open Calculator` | Bring the app forward or launch it if installed. |
+| `Open Google News in Chrome` | Open Google News directly in Google Chrome. |
+| `Open Google in any browser` | Use your default browser. |
 | `Search for events near me` | Open a Google search in your default browser. |
 
 `Open` and `Search for` work without another app open. A search needs an
-internet connection and sends its words to Google.
+internet connection and sends its words to Google. Direct requests for
+Google, Google News or a supported browser need no model. On macOS these
+specific interactive launches can use Launch Services with your Control
+consent even without Accessibility or Input Monitoring. They cannot type
+or click. Desktop input still requires the input monitor.
 
 > [!IMPORTANT]
 > After you allow control, Skyhand can click ordinary buttons and links or
@@ -135,8 +142,10 @@ internet connection and sends its words to Google.
 
 ### Stop or take over
 
-- Move the mouse or press a key to pause interactive desktop input. Check
-  the window and choose **Continue** when ready. Typing in the bar while
+- Move the mouse to pause desktop input. Once you release the buttons and
+  leave the mouse idle for two seconds, Skyhand rechecks the target before
+  continuing. A key press, a changed target or an explicit pause requires
+  you to review the window and choose **Continue**. Typing in the bar while
   a model works pauses the task and ties the draft to it. Ask a side question
   to get a read-only answer, then choose **Continue** to resume the task.
 - Choose **More → End session** to end interactive work, guides, voice and
@@ -205,16 +214,16 @@ commands are never read aloud.
 
 ### Connect a model
 
-Open **More → Connections**. On a fresh install, automatic selection can use
-available local models and remote connections you have allowed. Existing
-pins and permissions carry over. Use **Detect again** after changing a
+Open **More → Connections**. Automatic selection prefers available local
+vision models, then compatible local text models, then remote connections
+you have allowed. Existing pins, custom order and permissions carry over. Use **Detect again** after changing a
 connection. **Pin** selects a specific model and **Use commands** limits
 requests to the single-step parser.
 
 | Connection | Setup |
 | --- | --- |
-| Local server | Load a vision model in Ollama, LM Studio, llama.cpp, vLLM, or Jan. |
-| Built-in vision model | On Apple silicon, choose **Download local model** when Skyhand detects no compatible model. |
+| Local server | Start Ollama, LM Studio, llama.cpp, vLLM, or Jan with a compatible model. Text-only models receive accessible controls without screenshots. |
+| Built-in vision model | On Apple silicon, choose **Download & use** for SmolVLM (about 563 MB). Skyhand shows progress for each file and verifies it before use. |
 | Codex or Claude Code | Use an existing authenticated CLI installation. |
 | Anthropic, OpenAI, Gemini, or OpenRouter | Select a provider, enter its API key, and choose **Save key**. Skyhand stores the key in the operating system's credential store. |
 

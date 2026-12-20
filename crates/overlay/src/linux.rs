@@ -380,7 +380,12 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         height: 0,
         alpha: Vec::new(),
     };
-    let start = mark.origin(width, height);
+    let motion = mark.motion(width, height, scale);
+    let point = |elapsed| {
+        let (x, y) = motion.point(elapsed);
+        (x.round() as i32, y.round() as i32)
+    };
+    let start = point(0.);
     let first = Frame::draw(start, width, scale, &blank, None, mark.click);
     let wm = conn
         .intern_atom(false, format!("_NET_WM_CM_S{index}").as_bytes())?
@@ -393,14 +398,9 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
         let mut acknowledged = false;
         loop {
             let elapsed = began.elapsed().as_secs_f64();
-            let t = (elapsed / mark.duration()).min(1.);
-            let ease = t * t * (3. - 2. * t);
-            let between =
-                |a: i32, b: i32| (f64::from(a) * (1. - ease) + f64::from(b) * ease).round() as i32;
-            let point = (between(start.0, mark.x), between(start.1, mark.y));
-            let pulse = (t >= 1.).then_some(elapsed - mark.duration());
-            let mut frame = Frame::draw(point, width, scale, &caption, pulse, mark.click);
-            let fade = (elapsed - mark.duration() - mark.dwell()) / super::FADE;
+            let pulse = (elapsed >= motion.duration).then_some(elapsed - motion.duration);
+            let mut frame = Frame::draw(point(elapsed), width, scale, &caption, pulse, mark.click);
+            let fade = (elapsed - motion.duration - mark.dwell()) / super::FADE;
             if acknowledged && fade >= 1. {
                 return Ok(());
             }
@@ -412,7 +412,7 @@ pub(crate) fn present(mark: Mark) -> Result<()> {
                 }
             }
             show(&frame)?;
-            if t >= 1. && !acknowledged {
+            if pulse.is_some() && !acknowledged {
                 arrived()?;
                 acknowledged = true;
             }

@@ -16,7 +16,7 @@ impl Drop for Showing {
 impl Panel {
     pub(super) fn clear_answer(&mut self) {
         self.stage.answer = None;
-        self.stage.inline = None;
+        self.stage.reader = None;
     }
 
     pub(super) fn reconcile_answer(&mut self, finished: Option<Target>, cx: &mut Context<Self>) {
@@ -26,7 +26,7 @@ impl Panel {
             .answer
             .as_ref()
             .is_some_and(|a| Some(a.target) != current)
-            || self.stage.inline.is_some_and(|t| Some(t) != current)
+            || self.stage.reader.is_some_and(|t| Some(t) != current)
             || self.page != Page::Tasks
             || self.stage.hidden
             || self.locked
@@ -55,7 +55,7 @@ impl Panel {
         }
         let task = &r.task;
         if !matches!(r.state.as_str(), "done" | "paused" | "question") {
-            self.stage.inline = Some(target);
+            self.show_reader(target, cx);
             return;
         }
         // Successful guidance and control already have their own pointer.
@@ -70,12 +70,13 @@ impl Panel {
         let Some(source) = task.presentation.clone().filter(|p| {
             p.fresh() && task.can_present(&r.state) && skyhand_core::response::check(text).is_ok()
         }) else {
-            self.stage.inline = Some(target);
+            self.show_reader(target, cx);
             return;
         };
         if cx.is_test() {
             return;
         }
+        let waiting = r.state == "question";
         let region = task.region;
         let text = text.to_owned();
         let policy = self.prefs.policy.clone();
@@ -89,7 +90,7 @@ impl Panel {
             cx,
             move || {
                 // A changed window must never receive an old answer, including
-                // the inline fallback. Only read accessibility data here.
+                // the reader fallback. Only read accessibility data here.
                 let verified = || {
                     let matches = || {
                         skyhand_perception::front_frame().ok()
@@ -114,7 +115,12 @@ impl Panel {
                     return Ok(false);
                 };
                 let visible = Arc::new(AtomicBool::new(false));
-                let _ = skyhand_overlay::show_answer(
+                let show = if waiting {
+                    skyhand_overlay::show_question
+                } else {
+                    skyhand_overlay::show_answer
+                };
+                let _ = show(
                     &obs,
                     source.anchor.clone(),
                     &text,
@@ -123,11 +129,37 @@ impl Panel {
                 );
                 Ok(!visible.load(Ordering::Acquire) && verified().is_some())
             },
-            move |s, fallback, _| s.finish_answer(&token, fallback),
+            move |s, fallback, cx| s.finish_answer(&token, fallback, cx),
         );
     }
 
-    fn finish_answer(&mut self, token: &Arc<AtomicBool>, fallback: bool) {
+    // If no unobstructed rectangle fits, replace the existing badge briefly.
+    // Never stack an answer under the editor or take keyboard focus.
+    fn show_reader(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.stage.reader = Some(target);
+        let Some(record) = self.current() else { return };
+        if matches!(record.state.as_str(), "question" | "paused") || cx.is_test() {
+            return;
+        }
+        let text = record
+            .task
+            .answer
+            .as_deref()
+            .unwrap_or_else(|| views::summary(&record.task));
+        let delay = skyhand_overlay::reading_time(text);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.stage.reader == Some(target) {
+                    s.stage.reader = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_answer(&mut self, token: &Arc<AtomicBool>, fallback: bool, cx: &mut Context<Self>) {
         if let Some(active) = &self.stage.answer
             && Arc::ptr_eq(token, &active.cancel)
         {
@@ -135,7 +167,7 @@ impl Panel {
             let current = self.current().map(Target::from) == Some(target);
             self.clear_answer();
             if fallback && current && !self.stage.hidden && self.is_badge() {
-                self.stage.inline = Some(target);
+                self.show_reader(target, cx);
             }
         }
     }
@@ -180,7 +212,7 @@ mod tests {
             assert!(s.is_badge());
             s.tracking = Some(9);
             s.sync(result(), cx);
-            assert!(s.stage.inline.is_some() && !s.stage.expanded);
+            assert!(s.stage.reader.is_some() && !s.stage.expanded);
             assert_eq!(
                 s.current().unwrap().task.summary,
                 "The time is on the left."
@@ -210,17 +242,17 @@ mod tests {
             assert!(first.load(Ordering::Acquire));
             s.stage.expanded = false;
             let second = attach(s);
-            s.finish_answer(&first, true);
+            s.finish_answer(&first, true, cx);
             assert!(s.is_badge() && !second.load(Ordering::Acquire));
             let mut changed = result();
             changed.jobs[0].updated += 1;
             s.sync(changed, cx);
             assert!(second.load(Ordering::Acquire));
-            s.finish_answer(&second, true);
+            s.finish_answer(&second, true, cx);
             assert!(s.is_badge());
             let next = attach(s);
-            s.finish_answer(&next, true);
-            assert!(s.stage.inline.is_some());
+            s.finish_answer(&next, true, cx);
+            assert!(s.stage.reader.is_some());
         });
     }
 
@@ -235,12 +267,12 @@ mod tests {
             assert!(hidden.load(Ordering::Acquire));
             s.tracking = Some(9);
             s.sync(result(), cx);
-            assert!(s.stage.inline.is_none() && s.stage.answer.is_none());
+            assert!(s.stage.reader.is_none() && s.stage.answer.is_none());
             s.stage.hidden = false;
             let stopped = attach(s);
             s.stop(cx);
             assert!(stopped.load(Ordering::Acquire));
-            s.finish_answer(&stopped, true);
+            s.finish_answer(&stopped, true, cx);
             assert!(s.is_badge() && s.chat.thread.is_none());
         });
     }

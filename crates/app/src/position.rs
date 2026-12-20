@@ -13,7 +13,7 @@ pub(super) fn resize(
     let handle = HasWindowHandle::window_handle(&*w).ok().map(|h| h.as_raw());
     #[cfg(target_os = "macos")]
     if let Some(RawWindowHandle::AppKit(raw)) = handle {
-        use objc2_app_kit::{NSView, NSWindowCollectionBehavior};
+        use objc2_app_kit::{NSStatusWindowLevel, NSView, NSWindowCollectionBehavior};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
         // SAFETY: this is GPUI's live NSView, borrowed on the UI thread.
         // Retain the owning window, never the unowned raw pointer.
@@ -24,6 +24,11 @@ pub(super) fn resize(
             cx.foreground_executor()
                 .spawn(async move {
                     if center {
+                        // The first layout and each transition between badge
+                        // and composer center the panel. Keep it visible above
+                        // other apps without making it key or unminimizing it.
+                        window.setHidesOnDeactivate(false);
+                        window.setLevel(NSStatusWindowLevel);
                         window.setCollectionBehavior(
                             NSWindowCollectionBehavior::CanJoinAllSpaces
                                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
@@ -62,7 +67,7 @@ pub(super) fn resize(
         #[cfg(windows)]
         if let Some(RawWindowHandle::Win32(raw)) = handle {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+                HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos,
             };
             // A synchronous WM_MOVE can reenter GPUI while rendering.
             // Queue after its own resize on this same UI thread.
@@ -74,15 +79,7 @@ pub(super) fn resize(
                         if IsWindow(hwnd) == 0 {
                             return;
                         }
-                        SetWindowPos(
-                            hwnd,
-                            std::ptr::null_mut(),
-                            x,
-                            y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
+                        SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                     }
                 })
                 .detach();
@@ -95,7 +92,36 @@ pub(super) fn resize(
             use x11rb::connection::Connection;
             use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
             let _ = conn.configure_window(raw.window.get(), &ConfigureWindowAux::new().x(x).y(y));
+            let _ = request_above(&conn, raw.window.get());
             let _ = conn.flush();
         }
     }
+}
+
+/// Ask the X11 window manager to add the above state to the mapped bar.
+/// Replacing the state property directly could undo fullscreen or hiding.
+#[cfg(target_os = "linux")]
+fn request_above(
+    conn: &impl x11rb::connection::Connection,
+    window: u32,
+) -> Result<(), x11rb::errors::ReplyError> {
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
+    // Queue the requests together so they share one round trip.
+    let root = conn.get_geometry(window)?;
+    let state = conn.intern_atom(false, b"_NET_WM_STATE")?;
+    let above = conn.intern_atom(false, b"_NET_WM_STATE_ABOVE")?;
+    let event = ClientMessageEvent::new(
+        32,
+        window,
+        state.reply()?.atom,
+        // EWMH ADD, one state atom, source = application.
+        [1, above.reply()?.atom, 0, 1, 0],
+    );
+    conn.send_event(
+        false,
+        root.reply()?.root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )?;
+    Ok(())
 }
