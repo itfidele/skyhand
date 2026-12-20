@@ -188,34 +188,31 @@ impl PermissionTarget {
 
     /// Recheck after permission is granted, without activating any application.
     /// Only inspect window identity, role and geometry, never user contents.
-    pub fn current(&self) -> bool {
+    pub fn current_key(&self) -> Option<u64> {
         autoreleasepool(|_| {
             // SAFETY: this checks trust without prompting. The PID was verified
             // by the WindowServer snapshot and AX messaging has a short timeout.
             if !unsafe { AXIsProcessTrusted() } {
-                return false;
+                return None;
             }
-            let Some(snapshot) = permission_window() else {
-                return false;
-            };
+            let snapshot = permission_window()?;
             if snapshot.target != *self {
-                return false;
+                return None;
             }
             let app = unsafe { AXUIElement::new_application(self.pid) };
             unsafe { app.set_messaging_timeout(0.1) };
             if !snapshot
                 .can_resume(|| Some(ax_attr(&app, "AXWindows")?.downcast_ref::<CFArray>()?.len()))
             {
-                return false;
+                return None;
             }
-            let Some(window) = ax_window(&app) else {
-                return false;
-            };
-            owned_by(&window, self.pid)
+            let window = ax_window(&app)?;
+            (owned_by(&window, self.pid)
                 && ax_bounds(&window)
                     .is_some_and(|bounds| capture::same_frame(snapshot.frame, bounds))
                 && standard_window(&window)
-                && permission_window() == Some(snapshot)
+                && permission_window() == Some(snapshot))
+            .then(|| ax_window_key(self.pid, &window))
         })
     }
 }
@@ -238,9 +235,49 @@ fn system_settings(bundle: Option<&str>, executable: Option<&str>) -> bool {
             == Some("/System/Applications/System Settings.app/Contents/MacOS/System Settings")
 }
 
+/// Bind the AX window to the WindowServer identity too. A different window
+/// restored to the same location is never covered by a previous review.
+fn settings_window_number(pid: i32, bounds: CGRect) -> Option<u32> {
+    let mut matched = None;
+    for info in visible_windows()?.iter() {
+        // SAFETY: these immutable keys are provided by Core Graphics.
+        let (owner, layer, frame, number) = unsafe {
+            (
+                kCGWindowOwnerPID,
+                kCGWindowLayer,
+                kCGWindowBounds,
+                kCGWindowNumber,
+            )
+        };
+        let integer = |key: &CFString| info.get(key)?.downcast_ref::<CFNumber>()?.as_i32();
+        if integer(owner)? != pid || integer(layer)? != 0 {
+            continue;
+        }
+        let dictionary = info.get(frame)?;
+        let mut rect = CGRect::default();
+        // SAFETY: the dictionary is retained and rect is live for the call.
+        if !unsafe {
+            CGRectMakeWithDictionaryRepresentation(
+                Some(dictionary.downcast_ref::<CFDictionary>()?),
+                &mut rect,
+            )
+        } {
+            return None;
+        }
+        if capture::same_frame(bounds, rect) {
+            let id = u32::try_from(integer(number)?).ok()?;
+            if id == 0 || matched.replace(id).is_some() {
+                return None;
+            }
+        }
+    }
+    matched
+}
+
 /// Validate a direct close request without launching, activating, or sending
 /// input. A visible title, app name, or a control labeled "Close" isn't enough.
-pub fn verify_settings_window(obs: &Observation) -> Result<()> {
+/// Return a local identity for the verified process and WindowServer window.
+pub fn verify_settings_window(obs: &Observation) -> Result<u64> {
     ensure!(
         obs.app == "System Settings"
             && obs.window != 0
@@ -278,6 +315,9 @@ pub fn verify_settings_window(obs: &Observation) -> Result<()> {
                 && standard_window(&window),
             "The Settings window changed or has a dialog open."
         );
+        let number = ax_bounds(&window)
+            .and_then(|bounds| settings_window_number(pid, bounds))
+            .context("Cannot identify a single System Settings window.")?;
         let close = element(&window, "AXCloseButton").context("No window close button")?;
         ensure!(
             owned_by(&close, pid)
@@ -288,7 +328,7 @@ pub fn verify_settings_window(obs: &Observation) -> Result<()> {
                 && front()?.processIdentifier() == pid,
             "The Settings window can no longer be closed safely."
         );
-        Ok(())
+        Ok(crate::window_key(pid as u32, number))
     })
 }
 

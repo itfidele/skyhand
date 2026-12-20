@@ -239,7 +239,7 @@ requests to the single-step parser.
 | Connection | Setup |
 | --- | --- |
 | Local server | Start Ollama, LM Studio, llama.cpp, vLLM, or Jan with a compatible model. Text-only models receive accessible controls without screenshots. |
-| Built-in vision model | On Apple silicon, choose **Download & use** for SmolVLM (about 563 MB). Skyhand shows progress for each file and verifies it before use. |
+| Built-in vision model | On Apple silicon, choose **Download & use** for SmolVLM (about 563 MB). Skyhand shows progress for each file and verifies it before use. Inference runs offline through a private local socket. |
 | Codex or Claude Code | Use an existing authenticated CLI installation. |
 | Anthropic, OpenAI, Gemini, or OpenRouter | Select a provider, enter its API key, and choose **Save key**. Skyhand stores the key in the operating system's credential store. |
 
@@ -353,6 +353,10 @@ writes the executables to `target/release/`.
 
 Use `skyhand --help` to list commands. If the CLI is outside your `PATH`,
 use its full path.
+
+After downloading the built-in model, run `skyhand doctor --test-local-model`
+to check it with a synthetic prompt. This check reads no screen content and
+sends no input to other apps.
 
 | Installation | CLI location |
 | --- | --- |

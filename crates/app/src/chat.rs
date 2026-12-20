@@ -321,6 +321,17 @@ impl Panel {
         target: Option<Target>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.message_in_window(text, voice, target, None, cx)
+    }
+
+    pub(super) fn message_in_window(
+        &mut self,
+        text: &str,
+        voice: bool,
+        target: Option<Target>,
+        resume_window: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.clear_answer();
         let mut route = route(text, self.chat.region.is_some());
         let meaning = spoken(text);
@@ -659,6 +670,7 @@ impl Panel {
         self.chat.thread = None;
         let req = Request::Start {
             goal,
+            resume_window,
             mode,
             commands,
             spoken: voice,

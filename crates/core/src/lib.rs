@@ -411,6 +411,10 @@ pub struct Task {
     pub mode: Mode,
     /// The selected window and rectangle persist across replies and restarts.
     pub region: Option<Region>,
+    /// Local-only window identity verified when a permission prompt ended.
+    /// Never include it in a model prompt or reuse it for later app switches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_window: Option<u64>,
     /// A model that opened an app must verify its identity before further
     /// input, including after a pause, approval, or provider handoff.
     #[serde(skip_serializing_if = "Option::is_none")]

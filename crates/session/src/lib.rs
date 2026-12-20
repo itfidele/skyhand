@@ -63,6 +63,7 @@ pub fn local_launch(task: &Task, correction: Option<&str>) -> Option<Task> {
         goal,
         mode: Mode::Control,
         manual_resume: true,
+        resume_window: task.resume_window,
         spoken: task.spoken,
         brain: COMMANDS.into(),
         // Keep the task's accounting across an interruption. No model
@@ -258,6 +259,26 @@ impl Session {
     pub fn report(&self, event: Event) -> Result<()> {
         self.enter(event)
     }
+    /// Setup binds a pending request to the window the user returned to.
+    /// Unknown identity is a failed handoff, never a reason to try a model.
+    fn accept_resume_window(&mut self, current: Option<u64>) -> Result<()> {
+        if let Some(expected) = self.task.resume_window
+            && (expected == 0 || current != Some(expected))
+        {
+            self.state = "failed".into();
+            self.last = None;
+            bail!(
+                "The window changed during setup. Return to the original window and send the request again."
+            );
+        }
+        Ok(())
+    }
+    pub fn verify_resume_window(&mut self) -> Result<()> {
+        if self.task.resume_window.is_some() {
+            self.accept_resume_window(skyhand_perception::front_window().ok())?;
+        }
+        Ok(())
+    }
     fn require_current_permissions(&mut self) -> Result<()> {
         // The daemon can outlive its UI. Re-check the persisted privacy and
         // spending limits before sending another observation or dispatching input.
@@ -265,7 +286,7 @@ impl Session {
             let latest = Store::open()?.settings()?;
             self.validate_permissions(&latest)?;
         }
-        Ok(())
+        self.verify_resume_window()
     }
     fn validate_permissions(&mut self, latest: &Settings) -> Result<()> {
         if (latest.local_only && !self.settings.local_only)
@@ -403,20 +424,26 @@ impl Session {
             self.state = "paused".into();
             bail!("Paused for another driver")
         }
-        // A new or resumed task starts in the app behind Skyhand. Later reads
-        // leave Skyhand in front if the user opened it.
-        if !skyhand_perception::prepare(self.observations == 1)? {
+        // Never switch apps on behalf of a permission handoff. Both the
+        // front window and the observation itself must match the saved key.
+        self.verify_resume_window()?;
+        if !skyhand_perception::prepare(
+            self.observations == 1 && self.task.resume_window.is_none(),
+        )? {
+            self.accept_resume_window(None)?;
             ensure!(self.task.region.is_none(), "Return to the selected window");
             self.require_current_permissions()?;
             self.generation = generation;
             self.last = Some(Observation::desktop());
             return Ok(());
         }
+        self.verify_resume_window()?;
         let mut obs = if let Some(region) = &self.task.region {
             skyhand_perception::observe_region(pixels, &self.settings.policy, region)?
         } else {
             skyhand_perception::observe(pixels, &self.settings.policy)?
         };
+        self.accept_resume_window(Some(obs.window))?;
         self.require_current_permissions()?;
         ensure!(
             !obs.secure
@@ -461,6 +488,101 @@ impl Session {
                 _ => false,
             }
     }
+
+    #[cfg(target_os = "macos")]
+    fn direct_settings_close(&self, action: &Action) -> bool {
+        matches!(action, Action::Key { key } if key == "cmd+w")
+            && self.id.is_some()
+            && !self.hosting
+            && self.task.active == COMMANDS
+            && self.task.brain == COMMANDS
+            && self.task.mode == Mode::Control
+            && self.task.manual_resume
+            && !self.task.unattended
+            && self.task.steps.is_empty()
+            && self.task.query.is_none()
+            && !self.task.query_from_done
+            && self.task.question.is_none()
+            && self.task.answer.is_none()
+            && self.task.region.is_none()
+            && self.task.expected_app.is_none()
+            && self.task.fallback.is_none()
+            && close_settings(&self.task.goal)
+    }
+
+    /// Command-W targets the verified window. A focus change can alter the
+    /// tree during review, so rerun policy and native checks on each fresh read.
+    #[cfg(target_os = "macos")]
+    fn settings_close_review(
+        &self,
+        action: &Action,
+        obs: &Observation,
+        verify: impl FnOnce(&Observation) -> Result<u64>,
+    ) -> Result<Approval> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        ensure!(
+            self.direct_settings_close(action)
+                && obs.region.is_none()
+                && obs.safety_tree.is_none()
+                && obs.png.is_empty(),
+            "Review the System Settings request again."
+        );
+        let Decision::Ask(mut review) =
+            self.settings
+                .policy
+                .authorize(action, obs, self.task.mode)?
+        else {
+            bail!("Closing System Settings requires review.");
+        };
+        let native_window = verify(obs)?;
+        let mut key = DefaultHasher::new();
+        (
+            "skyhand.settings.close.v1",
+            self.id,
+            native_window,
+            obs.window,
+            obs.frame,
+            &obs.app,
+            &obs.title,
+            obs.width,
+            obs.height,
+            obs.partial,
+        )
+            .hash(&mut key);
+        review.fingerprint = key.finish();
+        review.target = format!("{} · {} · Close window", obs.app, obs.title);
+        Ok(review)
+    }
+
+    fn desktop_decision(&self, action: &Action, obs: &Observation) -> Result<Decision> {
+        #[cfg(target_os = "macos")]
+        if self.direct_settings_close(action) {
+            return self
+                .settings_close_review(action, obs, skyhand_perception::verify_settings_window)
+                .map(Decision::Ask);
+        }
+        self.settings
+            .policy
+            .authorize(action, obs.safety_view(), self.task.mode)
+    }
+
+    fn verify_approval(&self, held: &Approval, action: &Action) -> Result<()> {
+        const CHANGED: &str = "The target changed after approval. Check the window and ask again.";
+        ensure!(held.action == *action, CHANGED);
+        let current = self.last.as_ref().context("Read the target")?;
+        #[cfg(target_os = "macos")]
+        if self.direct_settings_close(action) {
+            ensure!(
+                matches!(self.desktop_decision(action, current)?, Decision::Ask(fresh) if &fresh == held),
+                CHANGED
+            );
+            return Ok(());
+        }
+        ensure!(current.fingerprint == held.fingerprint, CHANGED);
+        Ok(())
+    }
+
     /// Stop until the user approves, unless they just approved exactly this.
     fn ask(&mut self, request: Approval) -> Result<()> {
         if self.approved && self.task.held.as_ref() == Some(&request) {
@@ -473,6 +595,9 @@ impl Session {
         bail!("Approval required")
     }
     fn first_step(&mut self) {
+        // An authorized step can deliberately change the active window.
+        // Subsequent actions use the ordinary app, frame and field checks.
+        self.task.resume_window = None;
         let elapsed = self.task.elapsed_ms + self.started.elapsed().as_millis() as u64;
         self.task.timings.first_step_ms.get_or_insert(elapsed);
     }
@@ -621,10 +746,7 @@ impl Session {
             self.check_typing_target()?;
         }
         let obs = self.last.as_ref().context("Read ui_tree before acting")?;
-        let decision = self
-            .settings
-            .policy
-            .authorize(action, obs.safety_view(), self.task.mode)?;
+        let decision = self.desktop_decision(action, obs)?;
         if let Decision::Ask(request) = decision
             && !self.requested(action)
             && !self.commanded(action, obs)
@@ -665,25 +787,23 @@ impl Session {
         let generation = self.generation;
         self.budget()?;
         self.require_current_permissions()?;
-        // A label can stay the same while the approved effect changes during
-        // the pacing delay or pointer animation. Compare the whole observation.
+        // Revalidate after the pacing delay or pointer animation.
         if let (true, Some(held)) = (self.approved, self.task.held.clone()) {
             self.driver.check(generation)?;
-            let current = if pointer.is_some() {
-                self.last.as_ref().context("Read the target")?
-            } else {
-                self.read(held.pixels)?
-            };
-            ensure!(
-                held.action == *action && current.fingerprint == held.fingerprint,
-                "Target changed since approval. Start a new task."
-            );
+            if pointer.is_none() {
+                self.read(held.pixels)?;
+            }
+            self.verify_approval(&held, action)?;
         }
         self.enter(Event::Act)?;
         let approval = (self.approved, self.task.held.take());
         self.approved = false;
         self.task.in_flight = Some(step.clone());
         self.save()?;
+        if let Err(error) = self.verify_resume_window() {
+            self.task.in_flight = None;
+            return Err(error);
+        }
         let obs = self.last.as_ref().context("Read the screen")?;
         let driver = self.driver.clone();
         let check = || driver.check(generation);
@@ -693,6 +813,13 @@ impl Session {
                     || skyhand_actuation::idle_seconds() >= self.settings.idle as f64,
                 "Waiting for idle"
             );
+            #[cfg(target_os = "macos")]
+            if self.direct_settings_close(action) {
+                // The in-flight save can take time. Recheck the exact native
+                // window at the final keyboard gate as well.
+                ensure!(approval.0, "Closing System Settings requires review.");
+                self.verify_approval(approval.1.as_ref().context("Approval required")?, action)?;
+            }
             Ok(())
         };
         let movement =
@@ -851,6 +978,10 @@ impl Session {
         let step = format!("Use {tool} in {server}");
         self.task.in_flight = (reads != Some(true)).then(|| step.clone());
         self.save()?;
+        if let Err(error) = self.verify_resume_window() {
+            self.task.in_flight = None;
+            return Err(error);
+        }
         let result = client.call(tool, input, &|| self.budget());
         self.task.in_flight = None;
         if self.driver.stopped() {
@@ -1070,8 +1201,10 @@ impl Session {
     }
     /// Wait for a model without giving up control. Stop returns at once, and a
     /// late reply is dropped with its channel.
-    fn consult(&self, brain: impl Brain + 'static, prompt: String) -> Result<Reply> {
+    fn consult(&mut self, brain: impl Brain + 'static, prompt: String) -> Result<Reply> {
         let mut obs = self.last.clone().context("No screen")?;
+        self.accept_resume_window(Some(obs.window))?;
+        self.verify_resume_window()?;
         obs.safety_tree = None;
         obs.region = None;
         if !brain.supports_vision() {
@@ -1252,6 +1385,7 @@ impl Session {
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let token = skyhand_mcp::token();
         let prompt = self.host_prompt();
+        self.verify_resume_window()?;
         self.hosting = true;
         let start = Instant::now();
         let mut wait_since = start;
@@ -1479,16 +1613,20 @@ impl Session {
         if self.task.manual_resume {
             self.settle()?;
         }
+        if self.task.resume_window.is_some() {
+            // Validate before any provider receives even the task prompt.
+            self.read(false)?;
+        }
         if self.task.held.is_some() {
             ensure!(self.approved, "Approval required");
             let held = self.task.held.clone().unwrap();
             loop {
                 // The screen says nothing about a call to a server.
                 let remote = matches!(held.action, Action::UseTool { .. });
-                ensure!(
-                    remote || self.read(held.pixels)?.fingerprint == held.fingerprint,
-                    "Target changed since approval. Start a new task."
-                );
+                if !remote {
+                    self.read(held.pixels)?;
+                    self.verify_approval(&held, &held.action)?;
+                }
                 match self.execute(held.action.clone()) {
                     Err(error) if self.state == "running" && error.is::<Held>() => continue,
                     result => {
@@ -1650,6 +1788,9 @@ impl Session {
         } else if self.state == "running" {
             self.state = if result.is_ok() { "done" } else { "failed" }.into();
         }
+        if self.state == "done" {
+            self.task.resume_window = None;
+        }
         if self.task.answer.is_none()
             && let Err(e) = &result
         {
@@ -1742,6 +1883,7 @@ impl Tools for Session {
         tools
     }
     fn call(&mut self, name: &str, mut args: Value) -> Result<Value> {
+        self.verify_resume_window()?;
         if self.task.query.is_some() {
             ensure!(
                 matches!(name, "ui_tree" | "screenshot" | "find_element"),
@@ -1763,7 +1905,13 @@ impl Tools for Session {
             self.run = self.control.begin();
         }
         match name {
-            "task_status" => Ok(text(serde_json::to_string(&self.task)?)),
+            "task_status" => {
+                let mut status = serde_json::to_value(&self.task)?;
+                if let Some(object) = status.as_object_mut() {
+                    object.remove("resume_window");
+                }
+                Ok(text(serde_json::to_string(&status)?))
+            }
             "run_task" => {
                 ensure!(!self.hosting, "Nested tasks disabled");
                 self.state = "running".into();
@@ -2065,6 +2213,47 @@ mod tests {
                 .to_string()
                 .contains("direct command")
         );
+    }
+
+    #[test]
+    fn permission_resume_rejects_a_changed_missing_or_unidentified_window() {
+        for observed in [Some(8), None, Some(0)] {
+            let mut s = interactive();
+            s.task.mode = Mode::Control;
+            s.task.resume_window = Some(9);
+            s.accept_resume_window(Some(9)).unwrap();
+            assert!(s.accept_resume_window(observed).is_err());
+            assert_eq!(s.state, "failed");
+            assert!(s.last.is_none());
+            assert!(s.task.steps.is_empty() && s.task.in_flight.is_none());
+        }
+    }
+
+    #[test]
+    fn an_observation_from_another_window_cannot_reach_the_model_after_setup() {
+        let mut s = interactive();
+        s.task.resume_window = Some(10);
+        assert_eq!(s.last.as_ref().unwrap().window, 9);
+        let result = s.consult(Fake("unreachable"), s.task.prompt());
+        assert!(result.err().unwrap().to_string().contains("window changed"));
+        assert_eq!(s.state, "failed");
+        assert!(s.last.is_none() && s.task.steps.is_empty());
+    }
+
+    #[test]
+    fn permission_window_lasts_through_a_read_but_not_a_successful_app_switch() {
+        let mut s = interactive();
+        s.task.mode = Mode::Control;
+        s.task.resume_window = Some(9);
+        s.accept_resume_window(Some(9)).unwrap();
+        assert_eq!(s.task.resume_window, Some(9));
+        s.record_target(&Action::OpenApp {
+            name: "Firefox".into(),
+        });
+        s.first_step();
+        s.accept_resume_window(Some(22)).unwrap();
+        assert!(s.task.resume_window.is_none());
+        assert_eq!(s.task.expected_app.as_deref(), Some("Firefox"));
     }
 
     fn fixture() -> Session {
@@ -2721,6 +2910,102 @@ done"#;
         driver.interrupt(true);
         assert!(s.read(false).is_err());
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn close_settings_review_follows_the_verified_window_not_transient_controls() {
+        let mut s = fixture();
+        s.id = Some(18);
+        s.task.mode = Mode::Control;
+        s.task.manual_resume = true;
+        s.task.brain = COMMANDS.into();
+        s.task.active = COMMANDS.into();
+        s.task.goal = "Close the settings".into();
+        let close = Action::Key {
+            key: "cmd+w".into(),
+        };
+        let mut obs = s.last.take().unwrap();
+        obs.window = 231;
+        obs.frame = Some(skyhand_core::WindowFrame {
+            x: 12,
+            y: 55,
+            w: 660,
+            h: 600,
+            display: 1,
+        });
+        obs.app = "System Settings".into();
+        obs.title = "Privacy & Security".into();
+        obs.elements[0].role = "AXTextField".into();
+        obs.elements[0].focused = true;
+        obs.elements[0].label = "Search".into();
+        obs.focused_control = Some(70);
+        obs.fingerprint = skyhand_perception::fingerprint(&obs, &[]);
+        let review =
+            |s: &Session, obs: &Observation| s.settings_close_review(&close, obs, |_| Ok(67));
+        let held = review(&s, &obs).unwrap();
+        assert_eq!(held.action, close);
+        assert!(!held.target.contains("Search"));
+        let before = obs.fingerprint;
+        obs.elements[0].label = "Last checked just now".into();
+        obs.elements[0].focused = false;
+        obs.focused_control = None;
+        obs.fingerprint = skyhand_perception::fingerprint(&obs, &[]);
+        assert_ne!(obs.fingerprint, before);
+        assert_eq!(review(&s, &obs).unwrap(), held);
+
+        // New process or WindowServer window, even with identical geometry.
+        assert_ne!(
+            s.settings_close_review(&close, &obs, |_| Ok(68)).unwrap(),
+            held
+        );
+        assert!(
+            s.settings_close_review(&close, &obs, |_| bail!("sheet opened"))
+                .is_err()
+        );
+        let mut changed = obs.clone();
+        changed.window += 1;
+        assert_ne!(review(&s, &changed).unwrap(), held);
+        let mut changed = obs.clone();
+        changed.frame.as_mut().unwrap().x += 1;
+        assert_ne!(review(&s, &changed).unwrap(), held);
+        let mut changed = obs.clone();
+        changed.title = "General".into();
+        assert_ne!(review(&s, &changed).unwrap(), held);
+        let mut changed = obs.clone();
+        changed.secure = true;
+        assert!(review(&s, &changed).is_err());
+        let mut changed = obs.clone();
+        changed.elements[0].label = "Verify you are human".into();
+        assert!(review(&s, &changed).is_err());
+        let another = Action::Key {
+            key: "cmd+q".into(),
+        };
+        assert!(s.settings_close_review(&another, &obs, |_| Ok(67)).is_err());
+        assert!(s.verify_approval(&held, &another).is_err());
+        s.task.unattended = true;
+        assert!(review(&s, &obs).is_err());
+        s.task.unattended = false;
+        s.task.active = "model".into();
+        assert!(review(&s, &obs).is_err());
+        s.last = Some(obs);
+        assert!(s.verify_approval(&held, &close).is_err());
+    }
+
+    #[test]
+    fn other_approved_shortcuts_still_require_the_entire_observation() {
+        let mut s = fixture();
+        s.task.mode = Mode::Control;
+        let key = Action::Key {
+            key: "cmd+w".into(),
+        };
+        let obs = s.last.as_ref().unwrap();
+        let Decision::Ask(held) = s.desktop_decision(&key, obs).unwrap() else {
+            panic!("Command-W must still require review");
+        };
+        s.verify_approval(&held, &key).unwrap();
+        s.last.as_mut().unwrap().fingerprint += 1;
+        assert!(s.verify_approval(&held, &key).is_err());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn close_settings_requires_direct_submission_and_never_skips_review() {

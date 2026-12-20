@@ -7,6 +7,7 @@ use std::io::IsTerminal;
 const HELP: &str = "Usage: skyhand <command>
 
   doctor [--local-only]       Check permissions, data directory and available models
+  doctor --test-local-model   Test the built-in model offline with a synthetic sample
   brains [--local-only]       List available providers
   run <task> [--ask | --control]   Highlight a control. Use --ask to get an
                               answer instead, or --control to allow input
@@ -33,6 +34,11 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some("__overlay") => return skyhand_overlay::serve(),
+        Some("doctor") if args.get(1).is_some_and(|s| s == "--test-local-model") => {
+            skyhand_brains::test_builtin()?;
+            println!("Built-in model returned a JSON response to the offline sample.");
+            return Ok(());
+        }
         Some("doctor" | "brains" | "run" | "schedule" | "mcp") => {}
         Some(_) => anyhow::bail!("Unknown command. Run skyhand --help for usage."),
     }

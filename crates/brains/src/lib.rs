@@ -15,6 +15,20 @@ use skyhand_inference::builtin;
 use std::{io::Read, time::Duration};
 use zeroize::Zeroizing;
 
+/// Check the installed runtime without observing the desktop or performing
+/// the action it returns. This must work in the signed application bundle.
+pub fn test_builtin() -> Result<()> {
+    let output = builtin::infer(
+        r#"Return exactly {"action":"done","summary":"ready"}."#,
+        &Observation::desktop(),
+    )?;
+    anyhow::ensure!(
+        serde_json::from_str::<Value>(&output)?.is_object(),
+        "Expected a JSON object from the built-in model."
+    );
+    Ok(())
+}
+
 pub trait Brain: Send + Sync {
     /// Text-only local models can reason about the accessible controls.
     fn supports_vision(&self) -> bool {

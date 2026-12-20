@@ -29,7 +29,7 @@ const PATIENCE: Duration = Duration::from_secs(600);
 pub const PDF_RULE: &str = "Move PDFs from Downloads to ~/Documents/PDFs";
 /// Independent of release tags and Cargo's package version. Bump when either
 /// endpoint would interpret a command differently. Unversioned agents are 0.
-const IPC_PROTOCOL: u16 = 3;
+const IPC_PROTOCOL: u16 = 4;
 /// The task and the exact version the user was looking at when they started
 /// speaking or composing a follow-up. Never infer it from the newest row.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,6 +98,8 @@ pub enum Request {
         speech_ms: u64,
         fallback: Option<Mode>,
         region: Option<Region>,
+        #[serde(default)]
+        resume_window: Option<u64>,
     },
     Submit {
         goal: String,
@@ -682,16 +684,22 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
             mode,
             fallback,
             region,
+            resume_window,
             ..
         } => {
             ensure!(
                 fallback.is_none_or(|m| m <= *mode),
                 "Fallback cannot increase permissions"
             );
-            (true, *region, 0)
+            ensure!(
+                resume_window
+                    .is_none_or(|window| window != 0 && region.is_none_or(|r| r.window == window)),
+                "Check the original window and send the request again."
+            );
+            (true, *region, 0, *resume_window)
         }
-        Request::Submit { focus_ms, .. } => (false, None, *focus_ms),
-        _ => (false, None, 0),
+        Request::Submit { focus_ms, .. } => (false, None, *focus_ms, None),
+        _ => (false, None, 0, None),
     };
     match req {
         Request::Ping => {}
@@ -846,7 +854,7 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
             ..
         } => {
             ensure!(!db.locked()?, lock::EMERGENCY);
-            let (manual_resume, region, focus_ms) = source;
+            let (manual_resume, region, focus_ms, resume_window) = source;
             ensure!(
                 region.is_none()
                     || mode != Mode::Control
@@ -858,6 +866,7 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                 mode,
                 spoken,
                 region,
+                resume_window,
                 manual_resume,
                 timings: skyhand_core::Timings {
                     speech_ms,
@@ -928,6 +937,7 @@ fn handle(db: &Store, ctl: &Control, req: Request) -> Result<Status> {
                     goal,
                     mode,
                     region: r.task.region,
+                    resume_window: r.task.resume_window,
                     manual_resume: r.task.manual_resume,
                     brain: COMMANDS.into(),
                     spoken: true,
@@ -1076,6 +1086,14 @@ fn incoming(mut stream: Stream, token: &str, db: &Store, ctl: &Control) -> Resul
     Ok(())
 }
 fn recover(db: &Store) -> Result<()> {
+    // Permission setup authorized one live handoff. A new process must not
+    // deliver an unfinished request automatically, even if a window ID recurs.
+    db.conn.execute(
+        "UPDATE tasks SET state='failed', data=json_set(data, '$.summary', ?)
+         WHERE state IN ('running','queued','restart','approved')
+           AND json_extract(data, '$.resume_window') IS NOT NULL",
+        ["Skyhand restarted during setup. Return to the original window and send the request again."],
+    )?;
     db.conn
         .execute("UPDATE tasks SET state='restart' WHERE state='running'", [])?;
     expire(db)?;
@@ -1122,7 +1140,11 @@ fn execute(db: &Store, ctl: &Control, r: Record) -> Result<()> {
     session.settings = db.settings()?;
     session.id = Some(id);
     session.control = ctl.session.clone();
-    let attached = session.attach();
+    // The named file rule also goes through this check, before it can
+    // bypass the normal model and desktop observation loop.
+    let attached = session
+        .attach()
+        .and_then(|_| session.verify_resume_window());
     {
         let mut active = ctl.active.lock().unwrap();
         if db.conn.execute(
@@ -1460,6 +1482,7 @@ mod tests {
                 speech_ms: 40,
                 fallback: None,
                 region: None,
+                resume_window: None,
             },
         ] {
             let status = handle(&db, &ctl, command).unwrap();
@@ -1544,6 +1567,9 @@ mod tests {
         old.as_object_mut().unwrap().remove("submitted");
         let mut legacy: Status = serde_json::from_value(old).unwrap();
         assert_eq!(legacy.version, VERSION);
+        assert!(legacy.outdated() && legacy.needs_restart().unwrap());
+        legacy.protocol = 3;
+        legacy.control_access = None;
         assert!(legacy.outdated() && legacy.needs_restart().unwrap());
         let (_, _, id) = running(&db, report());
         legacy.jobs.push(db.get(id).unwrap());
@@ -1878,6 +1904,53 @@ mod tests {
     }
 
     #[test]
+    fn a_permission_handoff_is_bound_to_the_enqueued_window_and_never_replayed() {
+        let db = memory();
+        let ctl = Control::default();
+        let start = |resume_window, region| Request::Start {
+            goal: "Open Google News".into(),
+            mode: Mode::Control,
+            commands: false,
+            spoken: true,
+            speech_ms: 100,
+            fallback: None,
+            region,
+            resume_window,
+        };
+        assert!(handle(&db, &ctl, start(Some(0), None)).is_err());
+        assert!(handle(&db, &ctl, start(Some(9), Some(frame()))).is_err());
+        let window = u64::MAX - 4;
+        let mut interrupted = vec![];
+        for state in ["queued", "running", "restart", "approved"] {
+            let encoded = start(Some(window), None).encode("fixture").unwrap();
+            let (_, message): (String, Message) = serde_json::from_str(&encoded).unwrap();
+            let id = handle(&db, &ctl, message.checked().unwrap())
+                .unwrap()
+                .submitted
+                .unwrap();
+            let task = db.get(id).unwrap().task;
+            assert_eq!(task.resume_window, Some(window));
+            assert_eq!(task.brain, COMMANDS);
+            db.conn
+                .execute("UPDATE tasks SET state=? WHERE id=?", (state, id))
+                .unwrap();
+            interrupted.push(id);
+        }
+        let ordinary = handle(&db, &ctl, start(None, None))
+            .unwrap()
+            .submitted
+            .unwrap();
+        recover(&db).unwrap();
+        for id in interrupted {
+            let record = db.get(id).unwrap();
+            assert_eq!(record.state, "failed");
+            assert!(record.task.summary.contains("send the request again"));
+        }
+        assert_eq!(db.get(ordinary).unwrap().state, "queued");
+        assert_eq!(next_task(&db, 0., 60).unwrap().unwrap().id, ordinary);
+    }
+
+    #[test]
     fn bar_launch_is_local_even_when_a_model_was_selected() {
         let db = memory();
         let ctl = Control::default();
@@ -1890,6 +1963,7 @@ mod tests {
                 speech_ms: 42,
                 fallback: None,
                 region: None,
+                resume_window: None,
             };
             let id = handle(&db, &ctl, start).unwrap().submitted.unwrap();
             let task = db.get(id).unwrap().task;
@@ -1986,6 +2060,7 @@ mod tests {
                 speech_ms: 0,
                 fallback: None,
                 region: None,
+                resume_window: None,
             };
             let id = handle(&db, &ctl, start).unwrap().submitted.unwrap();
             let record = db.get(id).unwrap();
@@ -2008,6 +2083,7 @@ mod tests {
             speech_ms: 123,
             fallback,
             region: Some(region),
+            resume_window: None,
         };
         let mut invalid = frame();
         invalid.width = u32::MAX;

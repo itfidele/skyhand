@@ -40,6 +40,7 @@ pub(crate) struct Asset<'a> {
     pub limit: u64,
 }
 
+#[cfg(any(unix, test))]
 pub(super) fn verify(src: impl Read, dst: impl Write, expected: &str, limit: u64) -> Result<()> {
     let (_, digest) = copy(src, dst, limit, |_| Ok(()))?;
     ensure!(digest == expected, "SHA-256 mismatch");

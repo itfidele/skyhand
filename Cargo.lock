@@ -5980,6 +5980,7 @@ name = "skyhand-inference"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "cpal",
  "flate2",
  "libc",

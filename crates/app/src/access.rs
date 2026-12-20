@@ -177,22 +177,23 @@ impl Panel {
         }
     }
 
-    pub(super) fn setup_status(&self) -> (&'static str, &'static str, Option<usize>) {
+    pub(super) fn setup_status(&self) -> (&'static str, String, Option<usize>) {
         let Some(setup) = &self.chat.setup else {
-            return ("Checking access…", "", None);
+            return ("Checking access…", String::new(), None);
         };
         let step = missing(&self.scan.access);
         if step.is_none() && (!self.agent_access.ready() || !self.online) {
             return if self.agent_access.blocked() {
                 (
                     "Control hasn’t connected",
-                    "Skyhand has permission, but its background agent is still waiting. Reconnect when idle. If macOS requests a restart, reopen Skyhand.",
+                    "Reconnect when Skyhand is idle. If macOS asks you to restart the app, reopen it.".into(),
                     None,
                 )
             } else {
                 (
                     "Connecting computer control…",
-                    "Skyhand is checking that its background agent can use your permissions.",
+                    "Skyhand is checking that its background agent can use your permissions."
+                        .into(),
                     None,
                 )
             };
@@ -202,18 +203,25 @@ impl Panel {
             Some(2) => "Allow Input Monitoring",
             _ => "Computer control is ready",
         };
+        let name = if skyhand_core::APP_ID == "com.nexttek.skyhand.preview" {
+            "Skyhand Preview"
+        } else {
+            skyhand_core::PRODUCT
+        };
         let body = if step.is_none() {
-            "Return to the original window. Skyhand will continue there."
+            "Return to the original window. Skyhand will continue there.".into()
         } else if cfg!(target_os = "macos") {
             if setup.started.elapsed() >= Duration::from_secs(45) {
-                "Enable Skyhand in System Settings. If macOS requests a restart, reopen Skyhand and send your request again."
+                format!(
+                    "Enable {name} in System Settings. If macOS asks you to restart the app, reopen it and repeat your request."
+                )
             } else if setup.request.is_some() {
-                "Enable Skyhand in System Settings, then return to your app. Your request is waiting."
+                format!("Turn on {name} in System Settings, then return to the original window.")
             } else {
-                "Enable Skyhand in System Settings. Skyhand checks access automatically."
+                format!("Turn on {name} in System Settings. Skyhand checks access automatically.")
             }
         } else {
-            "Enable access for Skyhand. It will check again automatically."
+            "Enable access for Skyhand. It will check again automatically.".into()
         };
         (title, body, step)
     }
@@ -254,7 +262,7 @@ impl Panel {
             loop {
                 #[cfg(target_os = "macos")]
                 let window = target.clone();
-                let (ax, monitor, same) = cx
+                let (ax, monitor, key) = cx
                     .background_executor()
                     .spawn(async move {
                         #[cfg(target_os = "macos")]
@@ -263,14 +271,16 @@ impl Panel {
                         let ax = skyhand_perception::permissions().1;
                         let monitor = skyhand_actuation::monitoring_permission();
                         #[cfg(target_os = "macos")]
-                        let same = ax && monitor && window.is_some_and(|w| w.current());
+                        let key = window
+                            .filter(|_| ax && monitor)
+                            .and_then(|w| w.current_key());
                         #[cfg(not(target_os = "macos"))]
-                        let same = false;
-                        (ax, monitor, same)
+                        let key = None;
+                        (ax, monitor, key)
                     })
                     .await;
                 if !this
-                    .update(cx, |s, cx| s.check_setup(&token, ax, monitor, same, cx))
+                    .update(cx, |s, cx| s.check_setup(&token, ax, monitor, key, cx))
                     .unwrap_or(false)
                 {
                     break;
@@ -288,7 +298,7 @@ impl Panel {
         token: &Arc<()>,
         ax: bool,
         monitor: bool,
-        same: bool,
+        key: Option<u64>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(setup) = self
@@ -330,7 +340,7 @@ impl Panel {
         if !self.online || !self.agent_access.ready() {
             return true;
         }
-        if setup.request.is_some() && setup.can_resume && !same {
+        if setup.request.is_some() && setup.can_resume && key.is_none() {
             return true;
         }
         // Retire the token before submitting. A late poll or a changed draft
@@ -352,11 +362,13 @@ impl Panel {
             } else {
                 self.task.read(cx).value().trim() == request.text
             };
-        if !unchanged || !same {
+        if !unchanged || key.is_none() {
             self.status = "Control is ready. Return to your app and send the request again.".into();
             return false;
         }
-        if self.message(&request.text, request.voice, request.target, cx) && !request.voice {
+        if self.message_in_window(&request.text, request.voice, request.target, key, cx)
+            && !request.voice
+        {
             self.clear_draft(cx);
         }
         false
@@ -399,7 +411,7 @@ mod tests {
             p.task.update(cx, |f, cx| f.set("Click Grid".into(), cx));
             p.submit_bar(cx);
             let token = p.chat.setup.as_ref().unwrap().token.clone();
-            assert!(p.check_setup(&token, true, true, true, cx));
+            assert!(p.check_setup(&token, true, true, Some(704), cx));
             assert!(p.sent.borrow().is_empty());
             assert_eq!(p.chat.setup.as_ref().unwrap().asked, None);
             p.busy = true;
@@ -407,18 +419,19 @@ mod tests {
             p.busy = false;
             assert!(p.refresh_agent_if_needed());
             assert!(!p.refresh_agent_if_needed());
-            assert!(p.check_setup(&token, true, true, true, cx));
+            assert!(p.check_setup(&token, true, true, Some(704), cx));
             p.agent_access.finished_refresh();
             p.agent_access.report(Some([true, false]));
             assert!(p.agent_access.blocked());
             assert!(!p.refresh_agent_if_needed());
-            assert!(p.check_setup(&token, true, true, true, cx));
+            assert!(p.check_setup(&token, true, true, Some(704), cx));
             assert!(p.sent.borrow().is_empty());
             p.agent_access.report(Some([true, true]));
-            assert!(!p.check_setup(&token, true, true, true, cx));
-            assert!(!p.check_setup(&token, true, true, true, cx));
+            assert!(!p.check_setup(&token, true, true, Some(704), cx));
+            assert!(!p.check_setup(&token, true, true, Some(704), cx));
             assert_eq!(p.sent.borrow().len(), 1);
             assert!(p.sent.borrow()[0].contains("Click Grid"));
+            assert!(p.sent.borrow()[0].contains("resume_window: Some(704)"));
         });
     }
 
@@ -467,16 +480,17 @@ mod tests {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update(cx, |p, cx| {
             let token = queue(p, cx);
-            assert!(p.check_setup(&token, false, false, false, cx));
+            assert!(p.check_setup(&token, false, false, None, cx));
             assert_eq!(p.setup_status().2, Some(1));
-            assert!(p.check_setup(&token, true, false, false, cx));
+            assert!(p.check_setup(&token, true, false, None, cx));
             assert_eq!(p.setup_status().2, Some(2));
-            assert!(p.check_setup(&token, true, true, false, cx));
+            assert!(p.check_setup(&token, true, true, None, cx));
             assert!(p.sent.borrow().is_empty());
-            assert!(!p.check_setup(&token, true, true, true, cx));
-            assert!(!p.check_setup(&token, true, true, true, cx));
+            assert!(!p.check_setup(&token, true, true, Some(704), cx));
+            assert!(!p.check_setup(&token, true, true, Some(704), cx));
             assert_eq!(p.sent.borrow().len(), 1);
             assert!(p.sent.borrow()[0].contains("Click Grid"));
+            assert!(p.sent.borrow()[0].contains("resume_window: Some(704)"));
             assert!(p.task.read(cx).value().is_empty());
             assert!(p.chat.prompt.is_none());
         });
@@ -495,7 +509,7 @@ mod tests {
                     3 => p.forget_control(cx),
                     _ => p.locked = true,
                 }
-                assert!(!p.check_setup(&token, true, true, true, cx));
+                assert!(!p.check_setup(&token, true, true, Some(704), cx));
                 assert!(!p.sent.borrow().iter().any(|r| r.starts_with("Start")));
             });
         }
@@ -544,11 +558,12 @@ mod tests {
             assert!(!p.message("Click Grid", true, None, cx));
             let token = p.chat.setup.as_ref().unwrap().token.clone();
             assert!(!p.message("Click Preview", true, None, cx));
-            assert!(p.check_setup(&token, true, false, false, cx));
+            assert!(p.check_setup(&token, true, false, None, cx));
             assert!(p.sent.borrow().is_empty());
-            assert!(!p.check_setup(&token, true, true, true, cx));
+            assert!(!p.check_setup(&token, true, true, Some(704), cx));
             assert_eq!(p.sent.borrow().len(), 1);
             assert!(p.sent.borrow()[0].contains("Click Grid"));
+            assert!(p.sent.borrow()[0].contains("resume_window: Some(704)"));
             assert!(p.sent.borrow()[0].contains("spoken: true"));
         });
     }

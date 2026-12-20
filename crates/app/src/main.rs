@@ -206,6 +206,16 @@ fn dispatch(req: Request, cancelled: &AtomicBool) -> Result<Status> {
         anyhow::ensure!(!cancelled.load(Ordering::SeqCst), "Cancelled");
         if !direct_launch(&req) {
             skyhand_perception::prepare(true)?;
+            if let Request::Start {
+                resume_window: Some(window),
+                ..
+            } = &req
+            {
+                anyhow::ensure!(
+                    skyhand_perception::front_window()? == *window,
+                    "The window changed. Return to your app and send your request again."
+                );
+            }
         }
         anyhow::ensure!(!cancelled.load(Ordering::SeqCst), "Cancelled");
     }

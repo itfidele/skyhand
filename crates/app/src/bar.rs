@@ -70,7 +70,7 @@ impl Panel {
                 Prompt::SettingUp => {
                     let (title, body, step) = self.setup_status();
                     card.title = title;
-                    card.text = body.into();
+                    card.text = body;
                     if let Some(i) = step {
                         card.actions.push(("Open settings", Cmd::Permission(i)));
                     } else if self.agent_access.blocked() {
