@@ -8,15 +8,16 @@ import base64
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 
 APP = """
-import sys, gi
+import sys, gi, signal
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
+from gi.repository import GLib, Gtk
 log = lambda *a: print(*a, file=open(sys.argv[1], "a"), flush=True)
 win = Gtk.Window(title=sys.argv[2], default_width=640, default_height=480)
 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -25,6 +26,14 @@ entry.get_accessible().set_name("Name")
 entry.connect("changed", lambda e: log("text", e.get_text()))
 entry.connect("activate", lambda e: log("submitted"))
 box.add(entry)
+
+# Paint a progress bar inside the field without changing its name or bounds.
+def show_progress():
+    entry.set_progress_fraction(0.5)
+    log("progress")
+    return GLib.SOURCE_REMOVE
+
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, show_progress)
 for name in ("Search", "Send"):
     button = Gtk.Button(label=name)
     button.connect("clicked", lambda b: log("clicked", b.get_label()))
@@ -173,6 +182,20 @@ def main(binary, screenshot=None):
         ok, detail = s.call("click", id=find(tree, "Search"))
         assert not ok and log.read_text().count("clicked Search") == 1, detail
         print("ok  yields to someone else's mouse")
+
+        # The pointer must not change the screenshot, but a real repaint
+        # must still invalidate a click even when the AT-SPI tree is unchanged.
+        s = session("repaint")
+        ok, content = s.call("screenshot")
+        assert ok, content
+        before = json.loads(content[0]["text"])
+        window.send_signal(signal.SIGUSR1)
+        logged("progress")
+        ok, detail = s.call("click", id=find(before, "Search"))
+        assert not ok and "target changed while Skyhand was pointing" in json.dumps(detail), detail
+        assert log.read_text().count("clicked Search") == 1
+        assert s.tree()["elements"] == before["elements"]
+        print("ok  refuses a stale screenshot after a pixel-only change")
 
         s = session("approval")
         ok, detail = s.call("run_task", task="Click Send")

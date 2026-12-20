@@ -312,20 +312,43 @@ impl Display {
         })
     }
 
-    /// Only read a window's own backing pixmap. Reading the root or cropping
-    /// display pixels could expose unrelated applications and overlays.
-    pub fn capture(&self, window: &WindowInfo) -> Result<Vec<u8>> {
-        let conn = &self.conn;
-        check_composite(conn)?;
+    /// The X server keeps this window's pixels up to date, even where it
+    /// is obscured, until this connection closes. No pixels are read here.
+    fn redirect(&self, window: &WindowInfo) -> Result<()> {
+        check_composite(&self.conn)?;
         let (w, h) = window.size;
         ensure!(
             u64::from(w) * u64::from(h) <= 16_777_216,
             "Window too large to capture"
         );
-        let pixmap = conn.generate_id()?;
-        // This short-lived connection owns the redirection and pixmap.
-        conn.composite_redirect_window(window.xid, Redirect::AUTOMATIC)?
+        self.conn
+            .composite_redirect_window(window.xid, Redirect::AUTOMATIC)?
             .check()?;
+        Ok(())
+    }
+
+    /// Start redirection *before* mapping the pointer. On X11 without a
+    /// compositor, redirecting an already obscured window loses the pixels
+    /// under the pointer. Keep this connection alive until the overlay exits.
+    pub fn preserve_window(window: u64, frame: Option<WindowFrame>) -> Result<Self> {
+        let display = Self::new()?;
+        let active = display.active()?;
+        ensure!(
+            crate::window_key(active.pid, active.xid) == window
+                && Some(display.frame(&active)) == frame,
+            "The active window changed. Refresh the target."
+        );
+        display.redirect(&active)?;
+        Ok(display)
+    }
+
+    /// Only read a window's own backing pixmap. Reading the root or cropping
+    /// display pixels could expose unrelated applications and overlays.
+    pub fn capture(&self, window: &WindowInfo) -> Result<Vec<u8>> {
+        self.redirect(window)?;
+        let conn = &self.conn;
+        let (w, h) = window.size;
+        let pixmap = conn.generate_id()?;
         conn.composite_name_window_pixmap(window.xid, pixmap)?
             .check()?;
         let g = conn.get_geometry(pixmap)?.reply()?;

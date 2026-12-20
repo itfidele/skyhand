@@ -9,7 +9,6 @@ pub(super) struct Chat {
     pub(super) thread: Option<i64>,
     pub(super) target: Option<Target>,
     pub(super) draft: String,
-    pub(super) allow_control: bool,
     pub(super) setup: Option<access::Setup>,
     pub(super) limit: Option<Mode>,
     pub(super) prompt: Option<Prompt>,
@@ -238,7 +237,7 @@ impl Panel {
                     return;
                 }
                 if matches!(prompt, Prompt::Control(..) | Prompt::EnableControl) {
-                    self.confirm_control(prompt, false, cx);
+                    self.confirm_control(prompt, cx);
                     return;
                 }
                 self.chat.prompt = None;
@@ -640,6 +639,10 @@ impl Panel {
             return false;
         }
         if mode == Mode::Control {
+            if !self.prefs_loaded {
+                self.status = "Waiting for saved permissions. Try again in a moment.".into();
+                return false;
+            }
             if !self.control_allowed() {
                 self.chat.prompt = Some(Prompt::Control(text.into(), voice));
                 return false;

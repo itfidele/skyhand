@@ -210,6 +210,8 @@ impl PreviousPointer {
 /// Dropping without fade cancels the mark, e.g. if an action fails revalidation.
 pub struct Pointer {
     child: Option<Child>,
+    #[cfg(target_os = "linux")]
+    _backing: Option<skyhand_perception::linux::Display>,
     position: Position,
     driver: Arbiter,
     generation: u64,
@@ -304,9 +306,17 @@ pub fn target_from(
         );
         Ok(())
     };
+    // Revalidation of a screenshot needs the actual window pixels while
+    // our pointer is visible. Tree-only actions don't need XComposite.
+    #[cfg(target_os = "linux")]
+    let backing = (!obs.png.is_empty())
+        .then(|| skyhand_perception::linux::Display::preserve_window(obs.window, obs.frame))
+        .transpose()?;
     let (child, _) = present(&mark, Some(position), &guard)?;
     Ok(Pointer {
         child: Some(child),
+        #[cfg(target_os = "linux")]
+        _backing: backing,
         position,
         driver: driver.clone(),
         generation,

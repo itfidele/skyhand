@@ -1,6 +1,6 @@
 use super::*;
-use rusqlite::{Connection, OptionalExtension, params};
-use std::path::PathBuf;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::path::{Path, PathBuf};
 
 /// Resolve the data location without creating it. Used by installer probes.
 pub fn home_path() -> Result<PathBuf> {
@@ -18,7 +18,7 @@ pub fn home() -> Result<PathBuf> {
     Ok(root)
 }
 
-fn prepare_home(root: &std::path::Path) -> Result<()> {
+fn prepare_home(root: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -27,19 +27,22 @@ fn prepare_home(root: &std::path::Path) -> Result<()> {
     }
     builder.recursive(true).create(root)?;
     #[cfg(unix)]
-    {
-        // The socket grants access to task text and approvals. A pre-existing
-        // directory must be private too, including a custom SKYHAND_HOME.
-        use std::os::unix::fs::MetadataExt;
-        let meta = root.symlink_metadata()?;
-        // SAFETY: geteuid has no arguments or preconditions.
-        let user = unsafe { libc::geteuid() };
-        ensure!(
-            meta.is_dir() && meta.uid() == user && meta.mode() & 0o077 == 0,
-            "Skyhand requires a private data directory owned by you (mode 0700): {}",
-            root.display()
-        );
-    }
+    verify_private_home(root)?;
+    Ok(())
+}
+#[cfg(unix)]
+fn verify_private_home(root: &Path) -> Result<()> {
+    // The socket grants access to task text and approvals. A pre-existing
+    // directory must be private too, including a custom SKYHAND_HOME.
+    use std::os::unix::fs::MetadataExt;
+    let meta = root.symlink_metadata()?;
+    // SAFETY: geteuid has no arguments or preconditions.
+    let user = unsafe { libc::geteuid() };
+    ensure!(
+        meta.is_dir() && meta.uid() == user && meta.mode() & 0o077 == 0,
+        "Skyhand requires a private data directory owned by you (mode 0700): {}",
+        root.display()
+    );
     Ok(())
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -165,6 +168,42 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Commit the explicit control choice before an OS permission prompt can
+    /// restart the app. Only an existing profile can accept this choice.
+    pub fn save_control_choice(enabled: bool) -> Result<()> {
+        Self::save_control_choice_in(&home_path()?, enabled)
+    }
+    fn save_control_choice_in(root: &Path, enabled: bool) -> Result<()> {
+        #[cfg(unix)]
+        verify_private_home(root)?;
+        let conn = Connection::open_with_flags(
+            root.join("tasks.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(150))?;
+        ensure!(
+            conn.execute(
+                "UPDATE settings SET data=json_set(data,'$.remember_control',json(?))
+                 WHERE id=1 AND json_type(data)='object'",
+                [if enabled { "true" } else { "false" }],
+            )? == 1,
+            "Skyhand preferences are missing or invalid"
+        );
+        Ok(())
+    }
+    /// A queued preference snapshot may predate a grant or revocation.
+    /// Exclude that field from the update in the same SQLite statement.
+    pub fn save_preferences(&self, prefs: &Settings) -> Result<()> {
+        ensure!(
+            self.conn.execute(
+                "UPDATE settings SET data=json_patch(data,json_remove(?,'$.remember_control'))
+                 WHERE id=1 AND json_type(data)='object'",
+                [serde_json::to_string(prefs)?],
+            )? == 1,
+            "Skyhand preferences are missing or invalid"
+        );
+        Ok(())
+    }
     /// Whether an emergency stop is on. It also holds after a restart.
     pub fn locked(&self) -> Result<bool> {
         Ok(self.conn.query_row(
@@ -262,6 +301,85 @@ mod tests {
             assert_eq!(saved.remember_control, enabled);
             assert!(saved.voice && saved.consent.is_empty());
         }
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn control_choice_survives_reopen_and_stale_preference_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("profile");
+        prepare_home(&root)?;
+        let open = || Store::init(Connection::open(root.join("tasks.sqlite3"))?);
+        let db = open()?;
+        db.conn.execute(
+            "INSERT INTO settings(id,data) VALUES(1,?)",
+            [r#"{"voice":true,"consent":["local"],"future":{"option":4}}"#],
+        )?;
+        db.lock(true)?;
+        let mut queued = db.settings()?;
+        drop(db);
+        for enabled in [true, false] {
+            assert_ne!(queued.remember_control, enabled);
+            Store::save_control_choice_in(&root, enabled)?;
+            let db = open()?;
+            let saved = db.settings()?;
+            assert_eq!(saved.remember_control, enabled);
+            assert!(saved.voice && saved.consent == ["local"]);
+            queued.speed += 0.25;
+            db.save_preferences(&queued)?;
+            drop(db);
+            let db = open()?;
+            queued = db.settings()?;
+            assert_eq!(queued.remember_control, enabled);
+            assert_eq!(queued.speed, saved.speed + 0.25);
+            assert!(db.locked()?);
+            let future: i64 = db.conn.query_row(
+                "SELECT json_extract(data,'$.future.option') FROM settings WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(future, 4);
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn control_choice_never_creates_missing_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("profile");
+        let path = root.join("tasks.sqlite3");
+        prepare_home(&root)?;
+        assert!(Store::save_control_choice_in(&root, true).is_err());
+        assert!(!path.exists());
+        let db = Store::init(Connection::open(&path)?)?;
+        assert!(Store::save_control_choice_in(&root, true).is_err());
+        assert!(db.save_preferences(&Settings::default()).is_err());
+        let count: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM settings", [], |row| row.get(0))?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn busy_profile_does_not_queue_a_late_grant() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("profile");
+        prepare_home(&root)?;
+        let db = Store::init(Connection::open(root.join("tasks.sqlite3"))?)?;
+        db.save_settings(&Settings::default())?;
+        db.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let failure = Store::save_control_choice_in(&root, true).unwrap_err();
+        assert_eq!(
+            failure
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        db.conn.execute_batch("COMMIT")?;
+        assert!(!db.settings()?.remember_control);
+        Store::save_control_choice_in(&root, true)?;
+        assert!(db.settings()?.remember_control);
         Ok(())
     }
     #[test]

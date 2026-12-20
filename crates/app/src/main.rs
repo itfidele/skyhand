@@ -243,6 +243,7 @@ struct Panel {
     key: Entity<Field>,
     filter: Entity<Field>,
     prefs: Settings,
+    prefs_loaded: bool,
     scan: Scan,
     agent_access: access::AgentAccess,
     download: Option<downloads::Download>,
@@ -294,7 +295,6 @@ enum Cmd {
     SetupControl,
     ReconnectControl,
     ForgetControl,
-    RememberControl(chat::Prompt),
     Refresh,
     Chat(chat::Event),
     Submit,
@@ -365,6 +365,7 @@ impl Panel {
             key: cx.new(|cx| Field::new("Paste an API key", true, cx)),
             filter: cx.new(|cx| Field::new("Apps to block, separated by commas", false, cx)),
             prefs: Settings::default(),
+            prefs_loaded: cx.is_test(),
             download: None,
             agent_access: Default::default(),
             scan: Scan {
@@ -449,15 +450,21 @@ impl Panel {
                     prefs.pinned.clear();
                     db.save_settings(&prefs)?;
                 }
-                Ok((prefs, db.list()?))
+                Ok((prefs, db.list()))
             },
             |s, (prefs, jobs), cx| {
                 s.filter
                     .update(cx, |f, cx| f.set(prefs.policy.deny.join(", "), cx));
                 s.prefs = prefs;
+                s.prefs_loaded = true;
                 s.refresh_experience();
-                s.jobs = jobs;
-                s.status.clear();
+                match jobs {
+                    Ok(jobs) => {
+                        s.jobs = jobs;
+                        s.status.clear();
+                    }
+                    Err(error) => s.status = error.to_string(),
+                }
                 s.refresh(cx);
                 if std::env::args().nth(1).as_deref() == Some("--setup-control") {
                     s.offer_control(cx);
@@ -763,7 +770,7 @@ impl Panel {
     fn persist(&mut self, cx: &mut Context<Self>) {
         self.refresh_experience();
         // Tests must not change the settings of an installed Skyhand.
-        if cx.is_test() {
+        if cx.is_test() || !self.prefs_loaded {
             return;
         }
         let prefs = self.prefs.clone();
@@ -776,7 +783,7 @@ impl Panel {
                 let tx = db.conn.unchecked_transaction()?;
                 tx.execute("UPDATE settings SET id=id", [])?;
                 if revision.load(Ordering::SeqCst) == seq {
-                    db.save_settings(&prefs)?;
+                    db.save_preferences(&prefs)?;
                 }
                 tx.commit()?;
                 Ok(())
@@ -1271,7 +1278,6 @@ impl Panel {
             Cmd::SetupControl => self.offer_control(cx),
             Cmd::ReconnectControl => self.agent_access.retry(),
             Cmd::ForgetControl => self.forget_control(cx),
-            Cmd::RememberControl(prompt) => self.confirm_control(prompt, true, cx),
             Cmd::Permission(i) => {
                 self.work(cx, move || native::permission(i), |s, _, cx| s.refresh(cx))
             }
@@ -2065,7 +2071,7 @@ mod tests {
             words: None,
         });
         p.mode = Mode::Control;
-        p.chat.allow_control = true;
+        p.prefs.remember_control = true;
         p.scan.access = [true; 5];
     }
     fn sure(text: &str) -> Words {
@@ -2253,7 +2259,7 @@ mod tests {
                 "{sent:?}"
             );
             p.jobs.clear();
-            p.chat.allow_control = false;
+            p.prefs.remember_control = false;
             let sent = say(p, "Open Google News.", cx);
             assert!(!sent.iter().any(|s| s.starts_with("Start")));
             assert!(matches!(p.chat.prompt, Some(chat::Prompt::Control(..))));
@@ -2828,6 +2834,50 @@ mod tests {
         .unwrap()
     }
     #[gpui::test]
+    fn control_waits_for_preferences_and_dismissal_does_not_grant_access(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            accessible(p);
+            p.prefs_loaded = false;
+            assert!(!p.message("Click Grid", false, None, cx));
+            p.offer_control(cx);
+            assert!(p.chat.prompt.is_none() && p.sent.borrow().is_empty());
+            p.prefs_loaded = true;
+            p.offer_control(cx);
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(bar::WIDTH), px(360.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Only this session").is_none());
+        assert!(cx.debug_bounds("Allow & remember").is_some());
+        click(cx, "Not now");
+        p.update(cx, |p, cx| {
+            assert!(p.chat.prompt.is_none() && !p.control_allowed());
+            p.confirm_control(chat::Prompt::EnableControl, cx);
+            assert!(!p.control_allowed() && p.sent.borrow().is_empty());
+        });
+    }
+    #[gpui::test]
+    fn saved_control_covers_typed_and_spoken_requests_in_a_new_panel(cx: &mut TestAppContext) {
+        let (panel, view) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        let saved = panel.update(view, |p, cx| {
+            accessible(p);
+            p.offer_control(cx);
+            p.confirm_control(chat::Prompt::EnableControl, cx);
+            p.prefs.clone()
+        });
+        for voice in [false, true] {
+            let (fresh, view) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+            fresh.update(view, |p, cx| {
+                accessible(p);
+                p.prefs = saved.clone();
+                assert!(p.message("Click Grid", voice, None, cx));
+                assert!(p.chat.prompt.is_none());
+                assert_eq!(p.sent.borrow().len(), 1);
+            });
+        }
+    }
+    #[gpui::test]
     fn frame_and_control_consent_are_bound_to_the_draft(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update_in(cx, |p, w, cx| {
@@ -2848,7 +2898,7 @@ mod tests {
         });
         click(cx, "Allow & remember");
         p.update(cx, |p, cx| {
-            assert!(p.chat.allow_control && p.chat.region.is_none());
+            assert!(p.control_allowed() && p.chat.region.is_none());
             assert!(p.task.read(cx).value().is_empty());
             let sent = p.sent.borrow();
             assert_eq!(sent.len(), 1);
@@ -2874,7 +2924,7 @@ mod tests {
                     && last.contains("fallback: Some(Guide)")
             );
             p.exit_session(cx);
-            assert!(!p.chat.allow_control);
+            assert!(p.control_allowed());
         });
     }
     #[gpui::test]
@@ -2887,7 +2937,7 @@ mod tests {
             let prompt = p.chat.prompt.clone().unwrap();
             p.task.update(cx, |f, cx| f.set("Click Preview".into(), cx));
             p.chat_event(chat::Event::Confirm(prompt), w, cx);
-            assert!(!p.chat.allow_control && p.sent.borrow().is_empty());
+            assert!(!p.control_allowed() && p.sent.borrow().is_empty());
         });
     }
     #[gpui::test]

@@ -97,10 +97,14 @@ impl Panel {
     }
 
     pub(super) fn control_allowed(&self) -> bool {
-        self.chat.allow_control || self.prefs.remember_control
+        self.prefs_loaded && self.prefs.remember_control
     }
 
     pub(super) fn offer_control(&mut self, cx: &mut Context<Self>) {
+        if !self.prefs_loaded {
+            self.status = "Waiting for saved permissions. Try again in a moment.".into();
+            return;
+        }
         if self.locked || self.subject().is_some() || self.pending || self.busy {
             self.status = "Finish the current request before changing control access.".into();
             return;
@@ -118,22 +122,20 @@ impl Panel {
 
     pub(super) fn forget_control(&mut self, cx: &mut Context<Self>) {
         self.cancel_setup();
-        self.chat.allow_control = false;
         self.prefs.remember_control = false;
-        self.persist(cx);
         if self.subject().is_some() || self.tracking.is_some() || self.pending {
             self.exit_session(cx);
+        }
+        if !cx.is_test() && Store::save_control_choice(false).is_err() {
+            self.status =
+                "Control is off for now. Skyhand couldn't save the change for next time.".into();
+            return;
         }
         self.status = "Skyhand will ask next time you request control.".into();
     }
 
-    pub(super) fn confirm_control(
-        &mut self,
-        prompt: Prompt,
-        remember: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.locked || self.chat.prompt.as_ref() != Some(&prompt) {
+    pub(super) fn confirm_control(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+        if !self.prefs_loaded || self.locked || self.chat.prompt.as_ref() != Some(&prompt) {
             return;
         }
         let command = match prompt {
@@ -156,11 +158,15 @@ impl Panel {
             self.status = "The request changed. Please review it and send again.".into();
             return;
         }
-        self.chat.allow_control = true;
-        if remember {
-            self.prefs.remember_control = true;
-            self.persist(cx);
+        // The OS prompt may immediately relaunch us. Commit the choice
+        // before opening Settings or handing a command to the agent.
+        if !cx.is_test() && Store::save_control_choice(true).is_err() {
+            self.status =
+                "Skyhand couldn't save your permission. Control is still off. Please try again."
+                    .into();
+            return;
         }
+        self.prefs.remember_control = true;
         if let Some((text, voice)) = command {
             if self.message(&text, voice, self.voice_target(), cx) && !voice {
                 self.clear_draft(cx);
@@ -470,7 +476,7 @@ mod tests {
         p.submit_bar(cx);
         let prompt = p.chat.prompt.clone().unwrap();
         assert!(matches!(prompt, Prompt::Control(_, false)));
-        p.confirm_control(prompt, true, cx);
+        p.confirm_control(prompt, cx);
         assert!(p.prefs.remember_control && p.sent.borrow().is_empty());
         p.chat.setup.as_ref().unwrap().token.clone()
     }
@@ -527,11 +533,7 @@ mod tests {
             let prompt = p.chat.prompt.clone().unwrap();
             assert!(!p.message("yes", true, None, cx));
             assert!(!p.control_allowed());
-            p.confirm_control(prompt, false, cx);
-            p.cancel_local(cx);
-            assert!(!p.control_allowed());
-            p.offer_control(cx);
-            p.confirm_control(Prompt::EnableControl, true, cx);
+            p.confirm_control(prompt, cx);
             p.cancel_local(cx);
             assert!(p.control_allowed());
             assert!(p.message("Click Grid", false, None, cx));

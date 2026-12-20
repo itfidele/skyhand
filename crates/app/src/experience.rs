@@ -86,7 +86,6 @@ impl Panel {
             || self.chat.region.is_some()
             || self.chat.prompt.is_some()
             || self.chat.clarification.is_some()
-            || self.chat.allow_control
             || !self.task.read(cx).value().is_empty()
             || self.stage.expanded
             || self.mic.is_some()

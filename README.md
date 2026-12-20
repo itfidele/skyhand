@@ -26,7 +26,8 @@
 Click the Skyhand symbol at the top of your screen to type, or choose the
 microphone to speak. Try `Where is the export button?` to highlight it.
 Type `Click Export` to ask Skyhand to click it. The first time a request needs
-desktop control in a session, Skyhand asks you to allow it.
+desktop control, choose **Allow & remember**. Skyhand remembers your choice
+across restarts until you turn it off in **More → Permissions**.
 
 **Built-in commands work offline.** Start without an account, API key or model
 download. Add on-device dictation to speak your commands, or connect a local
@@ -82,7 +83,7 @@ before opening the installer.
 3. Follow the permission prompt if Skyhand needs access to the window.
    Skyhand highlights the control without clicking. If the name differs,
    use the exact label in your app.
-4. To try input in the practice editor, type `Click Grid`. Review the request and choose **Allow & remember** or **Only this session**. Follow any system prompts. The Grid button should toggle
+4. To try input in the practice editor, type `Click Grid`. The first time, review the request and choose **Allow & remember**. Follow any system prompts. The Grid button should toggle
    once. Open **More → Activity** to check the result.
 
 Watch for **Magic Mouse**, Skyhand’s temporary pointer. It moves in a
@@ -143,8 +144,8 @@ or click. Desktop input still requires the input monitor.
 
 Choose **Allow & remember** to let Skyhand click and type across apps for
 your interactive requests. This choice persists across restarts. Turn it off
-in **More → Permissions → Remember computer control**. **Only this session**
-expires when you end the session.
+in **More → Permissions → Remember computer control**. Choose **Not now**
+to leave control off.
 
 On macOS, grant **Accessibility** and **Input Monitoring** to the copy of
 Skyhand you are running. Skyhand checks both permissions in the app and

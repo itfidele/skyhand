@@ -54,7 +54,7 @@ impl Panel {
             match prompt {
                 Prompt::Control(..) | Prompt::EnableControl => {
                     card.title = "Allow Skyhand to control your computer?";
-                    card.text = "Skyhand can click and type across apps. You can change this choice in More → Permissions.".into();
+                    card.text = "Skyhand can click and type when you ask. This stays on until you turn it off in More → Permissions.".into();
                     if let Prompt::Control(text, _) = prompt {
                         let goal = self
                             .chat
@@ -63,9 +63,8 @@ impl Panel {
                             .map_or_else(|| text.clone(), |goal| format!("{goal} — {text}"));
                         card.text = format!("“{goal}”\n{}", card.text);
                     }
-                    card.actions
-                        .push(("Allow & remember", Cmd::RememberControl(prompt.clone())));
-                    card.actions.push(("Only this session", confirm));
+                    card.actions.push(("Allow & remember", confirm));
+                    card.actions.push(("Not now", Cmd::Chat(Event::Dismiss)));
                 }
                 Prompt::SettingUp => {
                     let (title, body, step) = self.setup_status();
