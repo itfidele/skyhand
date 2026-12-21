@@ -263,9 +263,11 @@ impl Panel {
                 self.chat.prompt = None;
             }
             Event::Dismiss => {
-                self.chat.setup = None;
+                let had_prompt = self.chat.prompt.is_some();
+                self.cancel_setup();
+                self.chat.prompt = None;
                 self.chat.clarification = None;
-                if self.chat.prompt.take().is_none() && !self.busy && self.subject().is_none() {
+                if !had_prompt && !self.busy && self.subject().is_none() {
                     self.chat.thread = None;
                     self.chat.target = None;
                 }
@@ -424,6 +426,26 @@ impl Panel {
         }
         if self.locked || self.chat.selecting {
             return false;
+        }
+        // A standalone setup window can remain open for minutes. An already
+        // authorized browser launch needs no desktop input on macOS. Retire
+        // only that empty setup and route the request through the usual gates.
+        if cfg!(target_os = "macos")
+            && self.checking_access_only()
+            && self.control_allowed()
+            && self.online
+            && !self.busy
+            && !self.pending
+            && self.editing.is_none()
+            && self.chat.region.is_none()
+            && self.chat.clarification.is_none()
+            && self.task.read(cx).value().is_empty()
+            && target.is_none()
+            && self.voice_target().is_none()
+            && matches!(&route, Route::Run { mode: Mode::Control, commands: true, goal }
+                if launch_action(goal).is_some())
+        {
+            self.cancel_setup();
         }
         // The microphone can hear macOS prompts and nearby conversation.
         // Only the explicit buttons below may grant or remember consent.

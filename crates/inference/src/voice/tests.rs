@@ -238,6 +238,15 @@ fn macos_consecutive_voice_requests() -> Result<()> {
         "Scroll down",
         "Emergency stop",
     ];
+    assert_eq!(
+        hear_samples(&phrases)?,
+        phrases.map(str::to_ascii_lowercase)
+    );
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "voice"))]
+fn hear_samples(phrases: &[&str]) -> Result<Vec<String>> {
     let dir = tempfile::tempdir()?;
     let (tx, input) = mpsc::sync_channel(1024);
     for (i, phrase) in phrases.iter().enumerate() {
@@ -290,6 +299,127 @@ fn macos_consecutive_voice_requests() -> Result<()> {
         false,
         live,
     )?;
-    assert_eq!(heard, phrases.map(str::to_ascii_lowercase));
+    Ok(heard)
+}
+
+/// Use actual Whisper transcripts as model inputs. Neither proposal leaves
+/// the test process for execution, even if the model misinterprets a phrase.
+#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "voice"))]
+#[test]
+#[ignore = "Requires the local speech and Qwen3-VL models and Metal"]
+fn spoken_question_and_search_plan() -> Result<()> {
+    use skyhand_core::{Element, Mode, Observation, Task};
+    let heard = hear_samples(&[
+        "What is seven times nine",
+        "Type in the field and search for Google News",
+    ])?;
+    assert_eq!(heard.len(), 2);
+    let mut task = Task {
+        goal: heard[0].clone(),
+        mode: Mode::Ask,
+        ..Default::default()
+    };
+    let answer = crate::builtin::infer(&task.prompt(), &Observation::desktop())?;
+    let parsed: serde_json::Value = serde_json::from_str(&answer)?;
+    eprintln!("Spoken question {:?} → {answer}", task.goal);
+    assert_eq!(parsed["action"], "done");
+    let summary = parsed["summary"].as_str().expect("answer");
+    assert!(
+        summary
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|n| n == "63")
+            || summary
+                .to_lowercase()
+                .replace('-', " ")
+                .contains("sixty three")
+    );
+
+    task.mode = Mode::Control;
+    task.goal = heard[1].clone();
+    let obs = Observation {
+        app: "Safari".into(),
+        title: "New Tab".into(),
+        elements: vec![Element {
+            id: 31,
+            role: "AXSearchField".into(),
+            label: "Search".into(),
+            focused: true,
+            w: 180,
+            h: 32,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut runtime = crate::builtin::Runtime::default();
+    runtime.control = Some(task.goal.clone());
+    let plan = runtime.infer(&task.local_control_prompt(&obs), &obs)?;
+    eprintln!("Spoken request {:?} → {plan}", task.goal);
+    let parsed: serde_json::Value = serde_json::from_str(&plan)?;
+    assert_eq!(parsed["action"], "fill_field");
+    assert_eq!(parsed["id"], 31);
+    assert_eq!(
+        parsed["text"].as_str().unwrap().to_lowercase(),
+        "google news"
+    );
+    assert_eq!(parsed["submit"], true);
+    Ok(())
+}
+
+/// Decode a fresh question and answer it from the project's real NASA
+/// screenshot. No browser, live microphone, page text or desktop action.
+#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "voice"))]
+#[test]
+#[ignore = "Requires the local speech and Qwen3-VL models and Metal"]
+fn spoken_question_about_a_saved_page() -> Result<()> {
+    use skyhand_core::{Mode, Observation, Task};
+    let goal = hear_samples(&["What is the title of the photo on this page"])?
+        .pop()
+        .expect("one spoken question");
+    assert!(goal.contains("title") && goal.contains("photo"));
+    let task = Task {
+        goal,
+        mode: Mode::Ask,
+        ..Default::default()
+    };
+
+    // Convert the 2x RGB capture to a logical-size RGBA observation.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/screenshots/nasa-photo.png");
+    let mut decoder = png::Decoder::new(std::fs::File::open(path)?).read_info()?;
+    let mut rgb = vec![0; decoder.output_buffer_size()];
+    let info = decoder.next_frame(&mut rgb)?;
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    let mut obs = Observation {
+        app: "Google Chrome".into(),
+        width: info.width.div_ceil(2),
+        height: info.height.div_ceil(2),
+        ..Default::default()
+    };
+    let mut pixels = Vec::new();
+    for row in rgb.chunks_exact(info.line_size).step_by(2) {
+        for pixel in row.as_chunks::<3>().0.iter().step_by(2) {
+            pixels.extend_from_slice(pixel);
+            pixels.push(255);
+        }
+    }
+    {
+        let mut png = png::Encoder::new(&mut obs.png, obs.width, obs.height);
+        png.set_color(png::ColorType::Rgba);
+        png.set_depth(png::BitDepth::Eight);
+        png.write_header()?.write_image_data(&pixels)?;
+    }
+    let answer = crate::builtin::infer(&task.prompt(), &obs)?;
+    let parsed: serde_json::Value = serde_json::from_str(&answer)?;
+    assert_eq!(parsed["action"], "done", "{answer}");
+    let summary = parsed["summary"]
+        .as_str()
+        .expect("photo title")
+        .to_lowercase();
+    eprintln!("Spoken request {:?} → {summary}", task.goal);
+    assert!(
+        summary.contains("phobos") && summary.replace(',', "").contains("5800"),
+        "{answer}"
+    );
     Ok(())
 }

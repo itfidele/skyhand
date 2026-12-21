@@ -47,12 +47,20 @@ fn live_app(obs: &Observation) -> Result<CFRetained<AXUIElement>> {
     Ok(app)
 }
 
-fn focused(app: &AXUIElement) -> Result<CFRetained<AXUIElement>> {
-    let el = ax_attr(app, "AXFocusedUIElement")
-        .and_then(|v| v.downcast::<AXUIElement>().ok())
+fn focused_if_present(app: &AXUIElement) -> Result<Option<CFRetained<AXUIElement>>> {
+    let Some(value) = ax_attr(app, "AXFocusedUIElement") else {
+        return Ok(None);
+    };
+    let el = value
+        .downcast::<AXUIElement>()
+        .ok()
         .context("Cannot confirm focused input")?;
     ensure!(!ax_secure(&el), "Protected input");
-    Ok(el)
+    Ok(Some(el))
+}
+
+fn focused(app: &AXUIElement) -> Result<CFRetained<AXUIElement>> {
+    focused_if_present(app)?.context("Cannot confirm focused input")
 }
 
 fn post(event: &CGEvent) {
@@ -186,15 +194,25 @@ fn verified_input(obs: &Observation, initial: bool) -> Result<CFRetained<AXUIEle
     Ok(field)
 }
 
-fn confirm_write(status: AXError) -> Result<()> {
+fn confirm_write(status: AXError, message: &'static str) -> Result<()> {
     // A failed AX write can have arrived before its response timed out.
-    // Do not fall back to key events or replay the text.
+    // Do not fall back to synthesized input or allow a model to replay it.
     if status != AXError::Success {
-        return Err(anyhow::Error::msg(crate::Partial).context(
-            "Could not confirm whether the text was inserted. Check before trying again.",
-        ));
+        return Err(anyhow::Error::msg(crate::Partial).context(message));
     }
     Ok(())
+}
+
+/// Only an explicit "unsupported" response permits a mouse fallback.
+fn pressed(status: AXError) -> Result<bool> {
+    if matches!(status, AXError::ActionUnsupported | AXError::NotImplemented) {
+        return Ok(false);
+    }
+    confirm_write(
+        status,
+        "I couldn’t confirm the click. Check the app before trying again.",
+    )?;
+    Ok(true)
 }
 
 /// Accessibility selection offsets are UTF-16 units. Reject a stale range or
@@ -237,9 +255,13 @@ fn confirm_browser_input(
     mut matches: impl FnMut() -> Result<bool>,
     mut pause: impl FnMut(),
 ) -> Result<()> {
+    let start = Instant::now();
     for attempt in 0..=8 {
         if attempt != 0 {
             pause();
+            if start.elapsed() >= Duration::from_millis(750) {
+                break;
+            }
         }
         match check().and_then(|_| matches()) {
             Ok(true) => return Ok(()),
@@ -284,7 +306,10 @@ fn type_text(obs: &Observation, text: &str, check: Gate, before_pixel: Gate) -> 
             check()?;
             // SAFETY: AXSelectedText and text AXValue accept a retained CFString.
             let status = unsafe { field.set_attribute_value(&attr, &CFString::from_str(text)) };
-            return confirm_write(status);
+            return confirm_write(
+                status,
+                "Could not confirm whether the text was inserted. Check before trying again.",
+            );
         }
     }
     type_keys(obs, &field, text, check, before_pixel)
@@ -475,6 +500,9 @@ fn click(
         }
     }
     let target = resolved.context("Target changed. Refresh the tree.")?;
+    // SAFETY: this is the owned hit-test element. Its AX messaging timeout
+    // is independent of the application handle created by live_app.
+    unsafe { target.set_messaging_timeout(0.75) };
     let confirm_focus = || -> Result<()> {
         if !browser_field {
             return Ok(());
@@ -483,8 +511,14 @@ fn click(
             check,
             || {
                 let app = live_app(obs)?;
-                let field = focused(&app)?;
-                Ok(field == target && input_key(obs, &app, &field).is_ok())
+                // A browser can briefly expose no responder after a click.
+                // Recheck the same window and target without clicking again.
+                let Some(field) = focused_if_present(&app)? else {
+                    return Ok(false);
+                };
+                Ok(field == target
+                    && same_bounds(&field, el)
+                    && input_key(obs, &app, &field).is_ok())
             },
             || std::thread::sleep(Duration::from_millis(25)),
         )
@@ -505,7 +539,10 @@ fn click(
                 check()?;
                 // SAFETY: AXFocused accepts a Core Foundation boolean.
                 let result = unsafe { target.set_attribute_value(&attr, CFBoolean::new(true)) };
-                ensure!(result == AXError::Success, "Could not focus the text field");
+                confirm_write(
+                    result,
+                    "I couldn’t confirm focus. Check the field before trying again.",
+                )?;
                 return confirm_focus();
             }
             ensure!(
@@ -519,10 +556,8 @@ fn click(
             check()?;
             // SAFETY: target is a retained AXUIElement. AXPress is a valid action name.
             let result = unsafe { target.perform_action(&CFString::from_str("AXPress")) };
-            match result {
-                AXError::Success => return Ok(()),
-                AXError::ActionUnsupported | AXError::NotImplemented => {}
-                _ => bail!("AXPress failed {result:?}"),
+            if pressed(result)? {
+                return Ok(());
             }
         }
     }
@@ -939,12 +974,24 @@ mod tests {
 
     #[test]
     fn an_ambiguous_write_is_never_safe_to_repeat() {
-        assert!(confirm_write(AXError::Success).is_ok());
+        assert!(confirm_write(AXError::Success, "write failed").is_ok());
         assert!(
-            confirm_write(AXError::CannotComplete)
+            confirm_write(AXError::CannotComplete, "write failed")
                 .unwrap_err()
                 .is::<crate::Partial>()
         );
+    }
+
+    #[test]
+    fn only_an_unsupported_press_permits_mouse_fallback() {
+        assert!(pressed(AXError::Success).unwrap());
+        assert!(!pressed(AXError::NotImplemented).unwrap());
+        assert!(!pressed(AXError::ActionUnsupported).unwrap());
+        for status in [AXError::CannotComplete, AXError::InvalidUIElement] {
+            let error = pressed(status).unwrap_err();
+            assert!(error.is::<crate::Partial>());
+            assert!(error.to_string().contains("Check the app"));
+        }
     }
 
     #[test]

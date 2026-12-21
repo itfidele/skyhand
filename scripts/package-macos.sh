@@ -115,6 +115,15 @@ for helper in skyhand skyhand-daemon; do
 done
 codesign --force "${sign[@]}" --options runtime --entitlements packaging/macos/Skyhand.entitlements "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
+if [[ -n ${SKYHAND_PREVIOUS_APP:-} ]]; then
+    # Explicit upgrade checks fail before producing a disk image.
+    bash scripts/check-macos-update.sh "$SKYHAND_PREVIOUS_APP" "$app"
+elif [[ -z ${CI:-} ]]; then
+    previous="/Applications/$(plutil -extract CFBundleName raw "$plist").app"
+    if [[ -d $previous ]] && ! bash scripts/check-macos-update.sh "$previous" "$app"; then
+        echo "Warning: could not confirm continuity with $previous. Packaging only. The installed copy is unchanged." >&2
+    fi
+fi
 for name in skyhand skyhand-app skyhand-daemon; do
     version=$(SKYHAND_HOME="$work/test-home" "$exe/$name" --version)
     [[ $version == *" $1" ]] || fail "Expected $name version $1, got '$version'."

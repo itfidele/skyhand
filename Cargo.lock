@@ -5896,6 +5896,7 @@ dependencies = [
  "skyhand-perception",
  "skyhand-session",
  "skyhand-skills",
+ "tempfile",
  "unicode-segmentation",
  "windows-sys 0.61.2",
  "x11rb",

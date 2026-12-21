@@ -169,6 +169,31 @@ struct Ear {
 /// How long a task that waits can be what the user talks about.
 const RECENT: Duration = Duration::from_secs(600);
 
+fn reviewable(record: &Record) -> bool {
+    let task = &record.task;
+    task.held.is_some()
+        && task.in_flight.is_none()
+        && task.question.is_none()
+        && task.query.is_none()
+        && !task.query_from_done
+        && task.answer.is_none()
+        && std::time::UNIX_EPOCH.elapsed().is_ok_and(|now| {
+            // Match the daemon's 24-hour review deadline.
+            record.updated > now.saturating_sub(Duration::from_secs(86400)).as_millis() as i64
+        })
+}
+
+/// A takeover before dispatch leaves an unsent action paused. Continue
+/// cannot authorize it. Show its exact review again without changing the
+/// stored state, approval, or revision checked by the daemon.
+fn show_paused_reviews(jobs: &mut [Record]) {
+    for record in jobs {
+        if record.state == "paused" && reviewable(record) {
+            record.state = "approval".into();
+        }
+    }
+}
+
 /// Requests for the agent, in the order in which the user made them.
 type Outbox = mpsc::Sender<(
     Request,
@@ -367,6 +392,21 @@ enum Cmd {
     RemoveServer(String),
 }
 impl Panel {
+    fn in_window(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_visibility(window, |s, visibility, _, cx| {
+            if !visibility.is_visible() {
+                s.indicator_hidden(cx);
+            } else {
+                s.stage.hidden = false;
+                s.restore_voice(cx);
+            }
+        })
+        .detach();
+        let mut panel = Self::init(window.window_handle(), cx);
+        panel.stage.hidden = !window.is_visible();
+        panel
+    }
+
     fn init(main: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
         let (outbox, requests) =
             mpsc::channel::<(Request, Arc<AtomicBool>, async_channel::Sender<_>)>();
@@ -449,9 +489,8 @@ impl Panel {
                 let _ = reply.try_send(dispatch(req, &cancelled));
             }
         });
-        std::thread::spawn(voice::prepare);
         cx.on_app_quit(|s, _| {
-            if s.voice_left_on() {
+            if s.voice_left_on() && native::microphone_allowed() {
                 // Consumed by the next visible UI only. No audio, command,
                 // live connection or running job is stored here.
                 let _ = Store::remember_voice_for_reopen();
@@ -474,6 +513,12 @@ impl Panel {
             || {
                 let db = Store::open()?;
                 let prefs = db.app_settings()?;
+                let resume = db.take_voice_for_reopen().unwrap_or(false);
+                // A restored listener loads its own engine. Racing a second
+                // copy through GPU initialization slows down a cold launch.
+                if !resume {
+                    std::thread::spawn(voice::prepare);
+                }
                 // A slow connection scan must not look like missing access
                 // or a missing speech download on the first command.
                 let (screen, ax) = skyhand_perception::permissions();
@@ -484,7 +529,6 @@ impl Panel {
                     native::microphone_allowed(),
                     false,
                 ];
-                let resume = db.take_voice_for_reopen().unwrap_or(false);
                 // The first voice request can arrive while the full provider
                 // scan is probing local servers. This pin only checks files.
                 let builtin = if matches!(prefs.pinned.as_str(), "" | "builtin") {
@@ -517,7 +561,10 @@ impl Panel {
                 }
                 if s.notified.is_none() {
                     match jobs {
-                        Ok(jobs) => s.jobs = jobs,
+                        Ok(mut jobs) => {
+                            show_paused_reviews(&mut jobs);
+                            s.jobs = jobs;
+                        }
                         Err(error) => s.status = error.to_string(),
                     }
                 }
@@ -553,6 +600,7 @@ impl Panel {
                                             r.id == id
                                                 && r.updated == updated
                                                 && r.state == "approval"
+                                                && reviewable(r)
                                         })
                                     {
                                         s.send(
@@ -649,7 +697,8 @@ impl Panel {
         }
         new
     }
-    fn sync(&mut self, status: Status, cx: &mut Context<Self>) {
+    fn sync(&mut self, mut status: Status, cx: &mut Context<Self>) {
+        show_paused_reviews(&mut status.jobs);
         self.agent_access.report(status.control_access);
         if status.locked && !self.locked {
             self.locked = true;
@@ -902,7 +951,7 @@ impl Panel {
         self.stage.hidden = true;
         self.cancel_setup();
         self.clear_answer();
-        if !self.chat.selecting && self.mic.is_some() {
+        if self.mic.is_some() {
             let resume = self.voice_left_on();
             self.end_listening(cx);
             self.resume_voice = resume;
@@ -999,10 +1048,19 @@ impl Panel {
             && (self.resume_voice || self.control.is_some() && self.mic.is_some())
     }
     fn take_voice_resume(&mut self) -> bool {
-        if self.locked {
+        if self.locked || self.prefs_loaded && (!self.scan.access[3] || !self.scan.speech) {
             self.resume_voice = false;
         }
-        if !self.resume_voice || self.stage.hidden || !self.prefs_loaded || !self.online {
+        // Launching with --setup-control can briefly show a permission
+        // check even if both grants are present. Wait for that check to
+        // finish. Never reopen the microphone to answer a pending request.
+        if !self.resume_voice
+            || self.stage.hidden
+            || !self.prefs_loaded
+            || !self.online
+            || self.chat.selecting
+            || self.checking_access_only()
+        {
             return false;
         }
         self.resume_voice = false;
@@ -1010,11 +1068,8 @@ impl Panel {
             && self.control.is_none()
             && self.live_status().is_none()
             && self.page == Page::Tasks
-            && !self.chat.selecting
             && self.chat.prompt.is_none()
             && self.editing.is_none()
-            && self.scan.speech
-            && self.scan.access[3]
     }
     fn restore_voice(&mut self, cx: &mut Context<Self>) {
         if !self.take_voice_resume() || cx.is_test() || !native::microphone_allowed() {
@@ -1136,6 +1191,12 @@ impl Panel {
     fn retune(&mut self, cx: &mut Context<Self>) {
         self.persist(cx);
         if self.control.is_some() {
+            if !cx.is_test() && !native::microphone_allowed() {
+                self.scan.access[3] = false;
+                self.end_listening(cx);
+                self.status = "Microphone off. Check Microphone in Permissions.".into();
+                return;
+            }
             self.listen(cx);
             // Whatever the user was saying is lost with the old recording.
             self.send(Request::Release, cx);
@@ -1463,6 +1524,12 @@ impl Panel {
             }
             Cmd::Stop => self.stop(cx),
 
+            Cmd::Mic | Cmd::Control
+                if self.mic.is_none() && (self.stage.hidden || self.chat.selecting) =>
+            {
+                self.resume_voice = false;
+                self.status = "Open the Skyhand bar to turn on the microphone.".into();
+            }
             Cmd::Control => self.toggle_control(window, cx),
             Cmd::Mic if self.control.is_some() => self.toggle_control(window, cx),
             Cmd::Mic if self.locked => self.status = EMERGENCY.into(),
@@ -1603,10 +1670,9 @@ impl Panel {
                 if approve && (self.editing.is_some() || !self.task.read(cx).value().is_empty()) {
                     self.status = "Send or clear your reply first.".into();
                 } else if !self.locked
-                    && self
-                        .jobs
-                        .iter()
-                        .any(|j| Target::from(j) == target && j.state == "approval")
+                    && self.jobs.iter().any(|j| {
+                        Target::from(j) == target && j.state == "approval" && reviewable(j)
+                    })
                 {
                     self.ask(
                         Request::Review {
@@ -1981,15 +2047,6 @@ fn put_away(tray: bool, window: &mut Window, cx: &mut App) -> bool {
 /// Fill the main window.
 fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
     let panel = cx.new(|cx| {
-        cx.observe_window_visibility(window, |s: &mut Panel, visibility, _, cx| {
-            if !visibility.is_visible() {
-                s.indicator_hidden(cx);
-            } else {
-                s.stage.hidden = false;
-                s.restore_voice(cx);
-            }
-        })
-        .detach();
         cx.observe_window_appearance(window, |_, w, cx| ui::Theme::sync(w, cx))
             .detach();
         cx.observe_window_activation(window, |s: &mut Panel, w, cx| {
@@ -2013,7 +2070,7 @@ fn front(window: &mut Window, cx: &mut App) -> Entity<Panel> {
             }
         })
         .detach();
-        Panel::init(window.window_handle(), cx)
+        Panel::in_window(window, cx)
     });
     cx.set_global(Front(panel.downgrade()));
     ui::Theme::sync(window, cx);
@@ -2214,22 +2271,109 @@ mod tests {
     }
     #[gpui::test]
     fn voice_resumes_once_after_reopening_with_access_and_a_visible_bar(cx: &mut TestAppContext) {
-        let (panel, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
-        panel.update(cx, |p, cx| {
+        let (panel, cx) = cx.add_window_view(Panel::in_window);
+        panel.update(cx, |p, _| {
             listening(p);
             p.scan.speech = true;
+            p.online = true;
             assert!(p.voice_left_on());
-            p.indicator_hidden(cx);
+        });
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        panel.update(cx, |p, cx| {
             assert!(p.mic.is_none() && p.control.is_none() && p.voice_left_on());
+            // The Dock event can precede the platform's visible notification.
+            p.begin_typing(cx);
+            assert!(p.stage.hidden);
             assert!(!p.take_voice_resume());
-            p.stage.hidden = false;
             p.online = false;
+        });
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        panel.update(cx, |p, _| {
+            assert!(!p.stage.hidden);
             assert!(!p.take_voice_resume());
             p.online = true;
             assert!(p.take_voice_resume());
             assert!(!p.take_voice_resume());
             assert_eq!(*p.sent.borrow(), ["Listening(false)"]);
             assert!(p.control_allowed());
+        });
+    }
+
+    #[gpui::test]
+    fn a_hidden_frame_picker_keeps_the_microphone_off_until_the_bar_is_back(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, cx) = cx.add_window_view(Panel::in_window);
+        let mic = panel.update(cx, |p, _| {
+            listening(p);
+            p.scan.speech = true;
+            p.online = true;
+            p.chat.selecting = true;
+            p.mic.clone().unwrap()
+        });
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        assert!(mic.load(Ordering::SeqCst));
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        panel.update(cx, |p, _| {
+            assert!(p.mic.is_none() && p.control.is_none());
+            assert!(!p.take_voice_resume());
+            p.chat.selecting = false;
+            assert!(p.take_voice_resume());
+            assert_eq!(*p.sent.borrow(), ["Listening(false)"]);
+        });
+    }
+
+    #[gpui::test]
+    fn voice_restore_waits_for_startup_checks_but_never_replays_a_request(cx: &mut TestAppContext) {
+        let (panel, cx) = cx.add_window_view(Panel::in_window);
+        panel.update(cx, |p, cx| {
+            p.prefs_loaded = false;
+            p.resume_voice = true;
+            p.online = true;
+            assert!(!p.take_voice_resume());
+            p.prefs_loaded = true;
+            p.prefs.remember_control = true;
+            p.scan.access = [true; 5];
+            p.scan.speech = true;
+            p.offer_control(cx);
+            assert!(p.checking_access_only());
+            assert!(!p.take_voice_resume());
+            assert!(p.voice_left_on());
+            assert!(p.mic.is_none() && p.sent.borrow().is_empty());
+            // A successful check dismisses the prompt without cancellation.
+            p.chat.setup = None;
+            p.chat.prompt = None;
+            assert!(p.take_voice_resume());
+            assert!(!p.take_voice_resume());
+
+            p.resume_voice = true;
+            p.begin_setup(Some(("Open Calculator".into(), true)), cx);
+            assert!(!p.take_voice_resume());
+            assert!(!p.voice_left_on());
+            p.cancel_setup();
+            assert!(!p.take_voice_resume());
+            assert!(p.mic.is_none() && p.sent.borrow().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_or_revoked_microphone_does_not_restart_on_reconnect(cx: &mut TestAppContext) {
+        let (panel, cx) = cx.add_window_view(Panel::in_window);
+        panel.update(cx, |p, cx| {
+            listening(p);
+            p.scan.speech = true;
+            p.hear(Err(anyhow::anyhow!("Disconnected")), cx);
+            assert!(p.mic.is_none() && !p.voice_left_on());
+            assert_eq!(p.status, "Disconnected");
+            assert_eq!(*p.sent.borrow(), ["Listening(false)"]);
+
+            p.resume_voice = true;
+            p.online = false;
+            p.scan.access[3] = false;
+            assert!(!p.take_voice_resume());
+            p.online = true;
+            p.scan.access[3] = true;
+            assert!(!p.take_voice_resume());
         });
     }
 
@@ -2284,6 +2428,83 @@ mod tests {
             updated: now,
             task,
         }
+    }
+    fn paused_review() -> Record {
+        record(
+            8,
+            "paused",
+            Job {
+                held: Some(skyhand_core::safety::Approval {
+                    action: skyhand_core::Action::WebSearch {
+                        query: "Example".into(),
+                    },
+                    target: "Web search · Example".into(),
+                    fingerprint: 19,
+                    pixels: false,
+                }),
+                ..Default::default()
+            },
+        )
+    }
+    #[test]
+    fn paused_reviews_exclude_replies_expired_and_in_flight_actions() {
+        for case in 0..8 {
+            let mut job = paused_review();
+            match case {
+                0 => job.task.held = None,
+                1 => job.task.question = Some("Which one?".into()),
+                2 => job.task.query = Some("Why?".into()),
+                3 => job.task.answer = Some("An answer".into()),
+                4 => job.task.in_flight = Some("Search".into()),
+                5 => job.updated -= 86_400_000,
+                6 => job.task.query_from_done = true,
+                _ => job.state = "expired".into(),
+            }
+            let state = job.state.clone();
+            show_paused_reviews(std::slice::from_mut(&mut job));
+            assert_eq!(job.state, state, "case {case}");
+        }
+    }
+    #[gpui::test]
+    fn paused_review_requires_a_fresh_click_on_the_exact_action(cx: &mut TestAppContext) {
+        let (panel, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        let job = paused_review();
+        let target = Target::from(&job);
+        panel.update_in(cx, |p, w, cx| {
+            p.tracking = Some(job.id);
+            p.sync(
+                Status {
+                    jobs: vec![job.clone()],
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(p.current().unwrap().state, "approval");
+            assert_eq!(p.jobs[0].task.held, job.task.held);
+            assert_eq!(Target::from(&p.jobs[0]), target);
+            p.resume(cx);
+            let stale = Target {
+                updated: target.updated - 1,
+                ..target
+            };
+            p.command(Cmd::Review(stale, true), w, cx);
+            assert!(p.sent.borrow().is_empty());
+            p.status.clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Continue").is_none());
+        assert!(cx.debug_bounds("Deny").is_some());
+        click(cx, "Approve once");
+        panel.update(cx, |p, _| {
+            assert_eq!(
+                *p.sent.borrow(),
+                [format!(
+                    "Review {{ id: 8, approve: true, updated: {} }}",
+                    target.updated
+                )]
+            );
+        });
     }
     #[test]
     fn a_command_wakes_an_idle_status_poll_without_a_second_timer() {

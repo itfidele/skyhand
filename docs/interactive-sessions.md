@@ -27,7 +27,9 @@ Submitting a request folds the bar into a status badge. The badge stays above or
 
 The bar chooses how to help from your words. `Explain this document` asks for a read-only answer. `Where is the export button?` requests a highlight. `Open Safari` or `Make the background blue` requests desktop control. Review the first control request. Choose **Allow & remember** once to keep control enabled across restarts, or **Not now** to leave it off. Change this choice in **More → Permissions**.
 
-On macOS, enable Accessibility and Input Monitoring when asked, then return to the original app window. Skyhand checks for grants automatically and waits up to five minutes for that window. Cancelling, changing your draft, stopping or restarting discards the pending request. Sensitive actions still require their own review.
+On macOS, enable Accessibility and Input Monitoring when asked, then return to the original app window. Skyhand remembers each automatic prompt across restarts. The operating system decides whether access is currently allowed. If you dismissed a prompt, use **More → Permissions → Open settings**.
+
+Skyhand waits up to five minutes for the grants and the original window. Cancelling, changing the draft, restarting the microphone for a spoken request or quitting the app discards the pending request. Once the wait expires, return to the right window and ask again. A separate setup check with no waiting request still permits an already authorized direct browser launch on macOS. Sensitive actions require their own review.
 
 Built-in commands handle simple instructions locally. Explanations and multi-step work can require a model. Automatic selection checks for local models first. Text-only models use the accessibility tree without screenshots. On Apple silicon, **Download & use** installs an optional local vision model. Both speech and vision downloads show the current file, transferred bytes, a percentage when the size is known, and **Cancel**. Local-only mode blocks downloads. Check **More → Connections** to choose a provider, limit Skyhand to built-in commands or review access. See [model setup](../README.md#connect-a-model).
 
@@ -118,6 +120,13 @@ Use **More → Settings → Gemini Live** if you want continuous remote guidance
 Keep private material out of selected windows. Protected-app checks, pre- and post-capture accessibility checks, output filtering and action-risk rules are safeguards with limits. They cannot identify every secret, inaccessible field, deceptive label or transient prompt. Third parties control their own retention and billing. Google lists [data use and Live rates by tier](https://aistudio.google.com/docs/pricing#gemini-live-1). Free-tier requests may be used for product improvement.
 
 ## Performance and cost
+
+For interactive requests, a command-line provider has 30 seconds to start.
+After it starts, each screen read or completed step renews a 75-second limit
+on waiting for the next response. Direct model requests also have a
+75-second limit. User interruptions can extend the wait. The overall task
+budget still applies. After a timeout or an unconfirmed click, check what
+changed in the app before repeating a request.
 
 - **Standard** checks for changes at 90 ms intervals. **Fast** checks at 35 ms and can reuse HTTP connections within a model task. Both require two matching changed observations to finish the wait early and use the same 1.5 second wait limit. More frequent checks can increase CPU use.
 - **Cursor speed** controls the visible pointer animation. On macOS, **Move the system pointer** also paces a verified mouse fallback when native accessibility press is unsupported. Keyboard input, native presses and other platforms do not simulate this motion. **Pause between steps** sets a minimum gap of 0, 250 or 750 ms between interactive actions. The first starts immediately. Time spent reading the screen counts toward the gap. Scheduled and hosted actions still wait before each input. Stop or takeover interrupts the delay.

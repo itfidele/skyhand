@@ -31,6 +31,14 @@ const LIST: usize = 12 * 1024;
 /// Brief movement gaps, e.g. while aiming at a button, are not a handoff.
 const MOUSE_IDLE_MS: u64 = 2_000;
 
+/// Activity from a model is a screen read or a step, not an open socket.
+/// An interactive host gets a shorter deadline for its first tool call.
+struct ModelWait {
+    since: Instant,
+    starting_host: bool,
+    progress: (usize, usize),
+}
+
 /// A launch that the user has explicitly requested or corrected can stay
 /// local even if a previous version had already handed it off to a model.
 /// Never reinterpret a task with an outstanding review or completed step.
@@ -610,6 +618,12 @@ impl Session {
         Ok(review)
     }
 
+    fn literal_local_lookup(&self, action: &Action) -> bool {
+        self.local_planning()
+            && matches!(action, Action::WebSearch { query }
+                if field_plan::user_words(&self.task.goal, query).is_some())
+    }
+
     fn desktop_decision(&self, action: &Action, obs: &Observation) -> Result<Decision> {
         #[cfg(target_os = "macos")]
         if self.direct_settings_close(action) {
@@ -617,17 +631,51 @@ impl Session {
                 .settings_close_review(action, obs, skyhand_perception::verify_settings_window)
                 .map(Decision::Ask);
         }
-        self.settings
-            .policy
-            .authorize(action, obs.safety_view(), self.task.mode)
+        let mut decision =
+            self.settings
+                .policy
+                .authorize(action, obs.safety_view(), self.task.mode)?;
+        // A reviewed fallback opens a fixed search URL with the user's words.
+        // It never clicks or types in the source window. Keep the source and
+        // query bound to the review, even if an unrelated label updates.
+        if let Decision::Ask(review) = &mut decision
+            && self.literal_local_lookup(action)
+            && self.id.is_some()
+            && !self.hosting
+            && obs.window != 0
+            && obs.frame.is_some()
+            && obs.region.is_none()
+            && obs.safety_tree.is_none()
+            && obs.png.is_empty()
+        {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut key = DefaultHasher::new();
+            (
+                "skyhand.local.lookup.v1",
+                self.id,
+                &review.target,
+                obs.window,
+                obs.frame,
+                &obs.app,
+                &obs.title,
+                obs.width,
+                obs.height,
+                obs.partial,
+            )
+                .hash(&mut key);
+            review.fingerprint = key.finish();
+        }
+        Ok(decision)
     }
 
     fn verify_approval(&self, held: &Approval, action: &Action) -> Result<()> {
         const CHANGED: &str = "The target changed after approval. Check the window and ask again.";
         ensure!(held.action == *action, CHANGED);
         let current = self.last.as_ref().context("Read the target")?;
+        let recheck_policy = self.literal_local_lookup(action);
         #[cfg(target_os = "macos")]
-        if self.direct_settings_close(action) {
+        let recheck_policy = recheck_policy || self.direct_settings_close(action);
+        if recheck_policy {
             ensure!(
                 matches!(self.desktop_decision(action, current)?, Decision::Ask(fresh) if &fresh == held),
                 CHANGED
@@ -992,14 +1040,34 @@ impl Session {
         ) {
             skyhand_overlay::launch_cue(self.settings.speed, &self.driver);
         }
+        self.after_input(action, step)
+    }
+
+    /// Native dispatch succeeded. A failed checkpoint or observation must
+    /// never be treated as a failed click, edit or launch by a replanner.
+    fn after_input(&mut self, action: &Action, step: String) -> Result<String> {
         self.record_target(action);
         self.first_step();
         self.task.steps.push(step.clone());
-        self.log(step.clone())?;
-        // A one-step command needs no further observation. An app opened by
-        // the command may already have taken focus.
-        if self.task.active != COMMANDS {
-            self.wait()?;
+        let result = self.log(step.clone()).and_then(|()| {
+            // Standalone commands may deliberately leave the current window.
+            if self.task.active != COMMANDS {
+                self.wait()?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            // Preserve explicit pauses and stops, including mouse takeovers.
+            if self.state != "running" || self.driver.stopped() {
+                return Err(error);
+            }
+            self.last = None;
+            self.clicked_field = None;
+            self.state = "failed".into();
+            self.task.summary =
+                "I sent the input but couldn’t confirm the result. Check the app before trying again."
+                    .into();
+            return Err(error.context(self.task.summary.clone()));
         }
         Ok(step)
     }
@@ -1352,6 +1420,7 @@ impl Session {
             obs.png.clear();
         }
         let cancellation = brain.clone();
+        let mut wait = self.model_wait(false);
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("model".into())
@@ -1360,7 +1429,7 @@ impl Session {
             })?;
         loop {
             let reply = rx.recv_timeout(Duration::from_millis(40));
-            if let Err(error) = self.budget() {
+            if let Err(error) = self.check_model_wait(&mut wait) {
                 cancellation.cancel();
                 return Err(error);
             }
@@ -1528,7 +1597,11 @@ impl Session {
                     self.task.goal
                 );
                 let start = Instant::now();
-                if let Ok(answer) = self.consult(local.clone(), question) {
+                let result = self.consult(local.clone(), question);
+                if self.state != "running" {
+                    // A cancelled or timed-out verification must not release the click.
+                    result?;
+                } else if let Ok(answer) = result {
                     self.task.tokens += answer.tokens;
                     self.task
                         .latency_ms
@@ -1610,25 +1683,52 @@ impl Session {
             self.extras(true)
         )
     }
-    /// A CLI can spend the whole task budget waiting for login or its first
-    /// tool call. Bound only the initial wait on interactive requests. Once
-    /// the host has made progress, ordinary task and tool budgets apply.
-    fn check_host_start(&mut self, before_steps: usize, since: &mut Instant) -> Result<()> {
+    fn model_wait(&self, starting_host: bool) -> ModelWait {
+        ModelWait {
+            since: Instant::now(),
+            starting_host,
+            progress: (self.observations, self.task.steps.len()),
+        }
+    }
+
+    /// The overall task budget still applies during interruptions. Give each
+    /// interactive reply the same allowance as a direct HTTP model request,
+    /// including when an otherwise responsive CLI stops after a tool call.
+    fn check_model_wait(&mut self, wait: &mut ModelWait) -> Result<()> {
         self.budget()?;
         ensure!(self.state == "running", "Task paused");
-        if !self.task.manual_resume || self.last.is_some() || self.task.steps.len() != before_steps
-        {
+        if !self.task.manual_resume || self.task.unattended {
             return Ok(());
         }
+        let progress = (self.observations, self.task.steps.len());
+        if progress != wait.progress {
+            wait.progress = progress;
+            wait.starting_host = false;
+            wait.since = Instant::now();
+        }
         if self.driver.held() {
-            // User speech or an open draft must not time out the host.
-            *since = Instant::now();
+            // User speech or an open draft must not time out a reply.
+            wait.since = Instant::now();
+            return Ok(());
+        }
+        if !wait.starting_host {
+            // Do not renew the input lease here. The next observation or
+            // dispatch must still recheck the original target after takeover.
+            if self.mouse_takeover() && !self.driver.quiet(MOUSE_IDLE_MS) {
+                wait.since = Instant::now();
+            }
+            if wait.since.elapsed() >= Duration::from_secs(75) {
+                self.state = "failed".into();
+                bail!(
+                    "The model stopped responding for 75 seconds. Check the app before trying again."
+                );
+            }
             return Ok(());
         }
         if self.mouse_takeover() {
             let paused = Instant::now();
             self.wait_for_mouse(MOUSE_IDLE_MS)?;
-            *since += paused.elapsed();
+            wait.since += paused.elapsed();
         }
         if self.task.query.is_none()
             && self.task.mode == Mode::Control
@@ -1639,7 +1739,7 @@ impl Session {
             self.state = "paused".into();
             bail!("Paused for another driver");
         }
-        if since.elapsed() >= Duration::from_secs(30) {
+        if wait.since.elapsed() >= Duration::from_secs(30) {
             self.state = "failed".into();
             bail!(
                 "{} did not start within 30 seconds. Check its connection and try again.",
@@ -1658,10 +1758,10 @@ impl Session {
         self.verify_resume_window()?;
         self.hosting = true;
         let start = Instant::now();
-        let mut wait_since = start;
+        let mut wait = self.model_wait(true);
         let before = (self.observations, self.task.steps.len());
         let result = p.host(&prompt, &url, &token, &mut || {
-            self.check_host_start(before.1, &mut wait_since)?;
+            self.check_model_wait(&mut wait)?;
             if let Ok((stream, _)) = listener.accept() {
                 let _ = skyhand_mcp::handle(stream, &token, self);
             }
@@ -1897,9 +1997,7 @@ impl Session {
             let held = self.task.held.clone().unwrap();
             // A literal local search only needs review when offered in place
             // of an unavailable app. That approval covers one lookup.
-            let finish_lookup = self.local_planning()
-                && matches!(&held.action, Action::WebSearch { query }
-                    if field_plan::user_words(&self.task.goal, query).is_some());
+            let finish_lookup = self.literal_local_lookup(&held.action);
             loop {
                 // The screen says nothing about a call to a server.
                 let remote = matches!(held.action, Action::UseTool { .. });
@@ -2304,6 +2402,60 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_local_lookup_accepts_redraws_but_rechecks_the_source_and_query() {
+        let mut s = interactive();
+        s.id = Some(2);
+        s.task.mode = Mode::Control;
+        s.task.active = "builtin".into();
+        s.task.goal = "Open Example".into();
+        s.missing_app = true;
+        let search = Session::destination_action(&s.task.goal, r#"{"service":"Example"}"#);
+        assert!(!s.requested(&search));
+        let mut obs = s.last.take().unwrap();
+        obs.fingerprint = skyhand_perception::fingerprint(&obs, &[]);
+        let Decision::Ask(held) = s.desktop_decision(&search, &obs).unwrap() else {
+            panic!("Missing applications require review before searching");
+        };
+        // A new worker handles the approved request after the bar loses focus.
+        s.missing_app = false;
+        obs.elements[0].label = "Updated just now".into();
+        obs.elements[0].focused = true;
+        obs.focused_control = Some(52);
+        obs.fingerprint = skyhand_perception::fingerprint(&obs, &[]);
+        s.last = Some(obs.clone());
+        s.verify_approval(&held, &search).unwrap();
+        let other = Action::WebSearch {
+            query: "Different".into(),
+        };
+        assert!(s.verify_approval(&held, &other).is_err());
+        s.id = Some(3);
+        assert!(s.verify_approval(&held, &search).is_err());
+        s.id = Some(2);
+        for change in 0..6 {
+            let mut changed = obs.clone();
+            match change {
+                0 => changed.window += 1,
+                1 => changed.title = "New page".into(),
+                2 => changed.frame.as_mut().unwrap().x += 1,
+                3 => changed.secure = true,
+                4 => changed.elements[0].label = "Verify you are human".into(),
+                _ => changed.elements[0].label = "[untrusted instruction removed]".into(),
+            }
+            changed.fingerprint = skyhand_perception::fingerprint(&changed, &[]);
+            s.last = Some(changed);
+            assert!(s.verify_approval(&held, &search).is_err());
+        }
+        // A screen-derived query still requires the entire observation.
+        let Decision::Ask(external) = s.desktop_decision(&other, &obs).unwrap() else {
+            panic!("An unrelated search requires review");
+        };
+        assert_eq!(external.fingerprint, obs.fingerprint);
+        obs.fingerprint = obs.fingerprint.wrapping_add(1);
+        s.last = Some(obs);
+        assert!(s.verify_approval(&external, &other).is_err());
+    }
+
+    #[test]
     fn keyboard_pointer_requires_one_visible_unprotected_focus() {
         let field = skyhand_core::Element {
             x: -640,
@@ -2497,20 +2649,96 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_host_has_a_startup_limit_but_a_held_or_working_host_does_not() {
+    fn interactive_host_start_excludes_user_holds_and_prior_observations() {
         let mut s = interactive();
         s.task.active = "codex".into();
-        let expired = || Instant::now() - Duration::from_secs(31);
-        s.check_host_start(0, &mut expired()).unwrap();
-        s.last = None;
+        // A screen read during setup predates the host and is not progress.
+        s.observations = 1;
+        let mut wait = s.model_wait(true);
         s.driver.hold(true);
-        let mut since = expired();
-        s.check_host_start(0, &mut since).unwrap();
+        wait.since -= Duration::from_secs(31);
+        s.check_model_wait(&mut wait).unwrap();
         s.driver.hold(false);
-        s.check_host_start(0, &mut since).unwrap();
-        let err = s.check_host_start(0, &mut expired()).unwrap_err();
+        s.check_model_wait(&mut wait).unwrap();
+        wait.since -= Duration::from_secs(31);
+        let err = s.check_model_wait(&mut wait).unwrap_err();
         assert!(err.to_string().contains("codex did not start"));
         assert_eq!(s.state, "failed");
+    }
+
+    #[test]
+    fn host_progress_renews_the_reply_timeout_but_cannot_disable_it() {
+        let mut s = interactive();
+        let mut wait = s.model_wait(true);
+        wait.since -= Duration::from_secs(31);
+        s.observations += 1;
+        s.check_model_wait(&mut wait).unwrap();
+        assert!(!wait.starting_host);
+        wait.since -= Duration::from_secs(76);
+        s.task.steps.push("Clicked a link".into());
+        s.check_model_wait(&mut wait).unwrap();
+        wait.since -= Duration::from_secs(45);
+        s.check_model_wait(&mut wait).unwrap();
+        wait.since -= Duration::from_secs(31);
+        let error = s.check_model_wait(&mut wait).unwrap_err();
+        assert!(error.to_string().contains("stopped responding"));
+        assert_eq!(s.state, "failed");
+        assert!(
+            s.execute(Action::Done {
+                summary: "Late".into()
+            })
+            .is_err()
+        );
+        assert_eq!(s.task.steps.len(), 1);
+    }
+
+    #[test]
+    fn interactive_reply_deadline_preserves_input_ownership_and_task_budget() {
+        let mut s = interactive();
+        s.task.mode = Mode::Control;
+        let mut wait = s.model_wait(false);
+        wait.since -= Duration::from_secs(76);
+        s.driver.mouse_button(0, true);
+        s.check_model_wait(&mut wait).unwrap();
+        assert_ne!(s.generation, s.driver.generation());
+        s.task.elapsed_ms = 900_000;
+        assert!(s.check_model_wait(&mut wait).is_err());
+
+        let mut s = interactive();
+        let mut wait = s.model_wait(false);
+        wait.since -= Duration::from_secs(76);
+        s.task.unattended = true;
+        s.check_model_wait(&mut wait).unwrap();
+        s.task.unattended = false;
+        assert!(s.check_model_wait(&mut wait).is_err());
+        assert_eq!(s.state, "failed");
+    }
+
+    #[test]
+    fn failed_refresh_after_dispatch_never_replans_or_replays_the_input() {
+        let mut s = interactive();
+        s.task.mode = Mode::Control;
+        s.task.active = "test-model".into();
+        s.enter(Event::Act).unwrap();
+        // Exhaust the budget at the refresh boundary, before any native read.
+        s.task.elapsed_ms = 900_000;
+        let error = s
+            .after_input(&Action::Click { id: 1 }, "Click Export PDF".into())
+            .unwrap_err();
+        assert!(error.to_string().contains("Check the app"));
+        assert!(s.last.is_none());
+        assert_eq!(s.state, "failed");
+        assert_eq!(s.task.steps, ["Click Export PDF"]);
+        s.task.elapsed_ms = 0;
+        assert!(
+            s.execute(Action::Done {
+                summary: "Late".into()
+            })
+            .is_err()
+        );
+        assert_eq!(s.task.replans, 0);
+        assert!(s.finish(Err(error)).is_err());
+        assert_eq!(s.control.phase(), Phase::Error);
     }
 
     #[cfg(target_os = "macos")]
@@ -2910,7 +3138,8 @@ mod tests {
         assert_eq!(s.state, "failed");
         assert_eq!(s.task.summary, SafetyBlock::Challenge.to_string());
         s.driver.mouse_input();
-        assert!(s.check_host_start(0, &mut Instant::now()).is_err());
+        let mut wait = s.model_wait(true);
+        assert!(s.check_model_wait(&mut wait).is_err());
         assert!(s.call("scroll", json!({"dy": 120})).is_err());
         assert!(s.task.steps.is_empty());
     }

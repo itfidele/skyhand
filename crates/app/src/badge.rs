@@ -43,7 +43,8 @@ impl Panel {
 
     pub(super) fn begin_typing(&mut self, cx: &mut Context<Self>) {
         self.clear_answer();
-        self.stage.hidden = false;
+        // Opening the draft can precede the OS restoring a hidden window.
+        // Only its visibility callback can allow voice to resume.
         self.page = Page::Tasks;
         self.stage.expanded = true;
         if !self.locked && self.current().is_some_and(|r| r.state == "running") {

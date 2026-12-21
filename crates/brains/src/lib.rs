@@ -479,7 +479,15 @@ mod tests {
             ["ollama:text"]
         );
         assert!(candidates(false, "ollama:missing", local(), true, no_remote).is_empty());
-        assert!(candidates(true, "openai", local(), true, no_remote).is_empty());
+        for host in ["openai", "codex", "claude", "anthropic", "gemini"] {
+            assert!(candidates(true, host, local(), true, no_remote).is_empty());
+        }
+        assert_eq!(
+            ids(candidates(true, "builtin", local(), true, no_remote)),
+            ["builtin"]
+        );
+        // Losing a pinned model must not silently enable another provider.
+        assert!(candidates(true, "builtin", local(), false, no_remote).is_empty());
     }
 
     #[test]

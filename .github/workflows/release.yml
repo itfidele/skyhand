@@ -87,7 +87,9 @@ jobs:
             xvfb xauth openbox xdotool python3-gi gir1.2-gtk-3.0 fonts-dejavu-core
       - name: Prepare macOS tooling
         if: runner.os == 'macOS'
-        run: echo "LIBCLANG_PATH=$(dirname "$(xcrun --find clang)")/../lib" >> "$GITHUB_ENV"
+        run: |
+          echo "LIBCLANG_PATH=$(dirname "$(xcrun --find clang)")/../lib" >> "$GITHUB_ENV"
+          bash scripts/test-macos-update.sh
       - name: Prepare Visual Studio, LLVM and NSIS
         if: runner.os == 'Windows'
         shell: pwsh

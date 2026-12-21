@@ -508,7 +508,11 @@ in **More → Permissions → Remember computer control**. Choose **Not now**
 to leave control off.
 
 On macOS, grant **Accessibility** and **Input Monitoring** to the copy of
-Skyhand you are running. For interactive use, Skyhand runs the controller
+Skyhand you are running. Skyhand remembers which of these prompts it has
+already shown. It still checks macOS for access before acting. If you
+dismissed a prompt, use **More → Permissions → Open settings** to enable it.
+
+For interactive use, Skyhand runs the controller
 inside the open app. Quitting the app stops that controller. If you use
 a separate background agent for login or schedules, Skyhand also checks
 its permissions and tries one idle restart if they differ. Choose **Reconnect** in
@@ -616,6 +620,13 @@ if one fails. Check each provider's billing and data retention terms.
 **Local only** excludes cloud connections and blocks model downloads.
 Download any models you need before enabling it. Check that your local
 server also runs inference locally, since some servers forward requests.
+
+For a fully on-device setup on Apple silicon, install the speech files and
+Qwen3-VL first. In **More → Connections**, check that Qwen3-VL is **Pinned**,
+then turn on **Local only**. You can leave Codex and Claude closed and skip
+API keys. If Qwen is unavailable, the pin prevents switching to another
+provider. Web searches still send the query to the website you choose.
+See the [offline model check](CONTRIBUTING.md#checking-local-models-on-macos).
 
 **Gemini Live** is optional, read-only guidance. To share a window or voice
 audio, pin Gemini and review the separate switches under **More → Settings**.
@@ -752,7 +763,8 @@ input disabled by default.
 
 | Problem | What to try |
 | --- | --- |
-| macOS keeps asking for permission after reopening | Quit Skyhand. Eject old installers and keep backup apps compressed as ZIP files. Open `/Applications/Skyhand.app` and check **More → Permissions**. A different locally signed build can require new grants. |
+| macOS shows a switch as on but Skyhand still reports it off | Quit Skyhand, eject old installers, and reopen `/Applications/Skyhand.app`. Check **More → Permissions**. If this started after an update, remove only the stale Skyhand entry in the affected privacy pane and add the installed copy. Locally signed builds can require new grants. |
+| Skyhand couldn't confirm a click or edit | Check the target app before repeating anything. Skyhand stops if the input may have arrived but the result is unclear. |
 | Skyhand cannot find a control | Check Accessibility, switch to the target window, and use the exact control name. Add `button` or `field` to distinguish similar names. |
 | Control pauses immediately | Check Input Monitoring. Return to the target window, review the task and choose **Continue**. |
 | A model is missing | Start its server and choose **Detect again** in **More → Connections**. You can keep using built-in commands. |

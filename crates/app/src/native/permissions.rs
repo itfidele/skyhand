@@ -1,5 +1,5 @@
-//! macOS prompts are process-local. A status poll never requests access and
-//! permission changes are always made by the user in the system interface.
+//! Remember that we have asked, never that the OS has granted access.
+//! Status polls are read-only. Only the user can change the system grants.
 use anyhow::{Context, Result};
 use objc2::rc::autoreleasepool;
 use objc2_application_services::{
@@ -10,17 +10,69 @@ use objc2_core_graphics::{
     CGPreflightListenEventAccess, CGPreflightScreenCaptureAccess, CGRequestListenEventAccess,
     CGRequestScreenCaptureAccess,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    fs::File,
+    io::{self, ErrorKind},
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 static QUEUED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
-/// The only callers that can request screen access are explicit permission
-/// actions. Do not group it with the two permissions needed for control.
+fn control_prompt(index: usize) -> Option<&'static str> {
+    match index {
+        1 => Some("asked-accessibility"),
+        2 => Some("asked-input-monitoring"),
+        _ => None,
+    }
+}
+
+// Reserve the first prompt before opening it. macOS can relaunch the app
+// immediately, and two copies can start concurrently. An existing flag never
+// authorizes input. Direct the user to System Settings on subsequent attempts.
+fn claim_prompt(root: &Path, name: &str) -> io::Result<bool> {
+    match File::create_new(root.join(name)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Automatic setup may only request the two desktop control permissions.
 pub(super) fn request(index: usize) -> Result<bool> {
+    let Some(name) = control_prompt(index) else {
+        return Ok(false);
+    };
+    schedule(index, Some(name))
+}
+
+/// The settings button runs on the background executor. Screen capture is
+/// requested only here and only in response to an explicit click.
+pub(super) fn open_settings(index: usize) -> Result<()> {
+    if let Some(name) = control_prompt(index)
+        && skyhand_core::store::home().is_ok_and(|root| root.join(name).exists())
+    {
+        return super::platform::permission(index);
+    }
+    if schedule(index, control_prompt(index))? {
+        return Ok(());
+    }
+    super::platform::permission(index)
+}
+
+fn schedule(index: usize, marker: Option<&'static str>) -> Result<bool> {
     enqueue(&QUEUED, index, || {
         std::thread::Builder::new()
             .name("Skyhand permission".into())
-            .spawn(move || autoreleasepool(|_| prompt_if_needed(index)))
+            .spawn(move || {
+                if let Some(name) = marker
+                    && let Ok(root) = skyhand_core::store::home()
+                    && matches!(claim_prompt(&root, name), Ok(false))
+                {
+                    return;
+                }
+                autoreleasepool(|_| prompt_if_needed(index))
+            })
             .map(drop)
     })
 }
@@ -72,6 +124,26 @@ fn prompt_if_needed(index: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_actions_can_ask_for_screen_microphone_or_notifications() {
+        for index in [0, 3, 4, usize::MAX] {
+            assert!(!request(index).unwrap());
+        }
+    }
+
+    #[test]
+    fn control_prompt_history_survives_relaunch_and_is_private_to_each_profile() -> Result<()> {
+        let installed = tempfile::tempdir()?;
+        let preview = tempfile::tempdir()?;
+        for index in [1, 2] {
+            let name = control_prompt(index).unwrap();
+            assert!(claim_prompt(installed.path(), name)?);
+            assert!(!claim_prompt(installed.path(), name)?);
+            assert!(claim_prompt(preview.path(), name)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn control_requests_are_independent_and_do_not_request_screen_access() {

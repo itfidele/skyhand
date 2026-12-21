@@ -213,6 +213,8 @@ impl Store {
     }
     /// A clean quit while listening marks the next launch only. This lives
     /// outside Settings so a queued preferences write cannot replay it.
+    /// A quitting app may not yet have seen an emergency stop in another
+    /// process. Check for the lock in the write itself.
     pub fn remember_voice_for_reopen() -> Result<()> {
         Self::remember_voice_for_reopen_in(&home_path()?)
     }
@@ -221,20 +223,28 @@ impl Store {
         ensure!(
             conn.execute(
                 "INSERT OR REPLACE INTO settings(id,data)
-                 SELECT 3,'resume voice' FROM settings WHERE id=1 AND json_type(data)='object'",
+                 SELECT 3,'resume voice' FROM settings WHERE id=1 AND json_type(data)='object'
+                 AND NOT EXISTS (SELECT 1 FROM settings WHERE id=2)",
                 [],
             )? == 1,
-            "Skyhand preferences are missing or invalid"
+            "Skyhand is locked or its preferences are missing or invalid"
         );
         Ok(())
     }
     /// Exactly one launcher can claim the marker. The caller still checks
     /// current microphone permission and emergency stop before listening.
     pub fn take_voice_for_reopen(&self) -> Result<bool> {
-        Ok(self.conn.execute(
-            "DELETE FROM settings WHERE id=3 AND data='resume voice'",
-            [],
-        )? == 1)
+        // Older versions could leave a marker alongside the emergency lock.
+        Ok(self
+            .conn
+            .query_row(
+                "DELETE FROM settings WHERE id=3 AND data='resume voice'
+             RETURNING NOT EXISTS (SELECT 1 FROM settings WHERE id=2)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
     /// A queued preference snapshot may predate a grant or revocation.
     /// Exclude that field from the update in the same SQLite statement.
@@ -258,14 +268,23 @@ impl Store {
         )?)
     }
     pub fn lock(&self, on: bool) -> Result<()> {
-        self.conn.execute(
-            if on {
-                "INSERT OR REPLACE INTO settings VALUES(2,'emergency stop')"
-            } else {
-                "DELETE FROM settings WHERE id=2"
-            },
+        let tx = self.conn.unchecked_transaction()?;
+        if on {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings VALUES(2,'emergency stop')",
+                [],
+            )?;
+        }
+        // Both stopping and clearing a previous lock invalidate any old
+        // voice request. Unlocking by itself must never open the microphone.
+        tx.execute(
+            "DELETE FROM settings WHERE id=3 AND EXISTS (SELECT 1 FROM settings WHERE id=2)",
             [],
         )?;
+        if !on {
+            tx.execute("DELETE FROM settings WHERE id=2", [])?;
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn enqueue(&self, t: &Task) -> Result<i64> {
@@ -520,6 +539,34 @@ mod tests {
         assert!(!db.take_voice_for_reopen()?);
         let saved = db.settings()?;
         assert!(!saved.remember_control && !saved.voice && saved.consent.is_empty());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn emergency_stop_wins_on_either_side_of_a_listening_quit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("profile");
+        prepare_home(&root)?;
+        let db = Store::init(Connection::open(root.join("tasks.sqlite3"))?)?;
+        db.app_settings()?;
+        Store::save_control_choice_in(&root, true)?;
+
+        Store::remember_voice_for_reopen_in(&root)?;
+        db.lock(true)?;
+        assert!(Store::remember_voice_for_reopen_in(&root).is_err());
+        db.lock(false)?;
+        assert!(!db.take_voice_for_reopen()?);
+
+        db.lock(true)?;
+        // An older build could write this even with the emergency lock on.
+        db.conn
+            .execute("INSERT INTO settings VALUES(3,'resume voice')", [])?;
+        assert!(!db.take_voice_for_reopen()?);
+        db.lock(false)?;
+        assert!(!db.take_voice_for_reopen()?);
+        assert!(db.settings()?.remember_control);
+        Store::remember_voice_for_reopen_in(&root)?;
+        assert!(db.take_voice_for_reopen()?);
         Ok(())
     }
     #[cfg(unix)]

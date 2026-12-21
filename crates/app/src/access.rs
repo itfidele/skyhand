@@ -3,6 +3,9 @@
 use super::*;
 use chat::Prompt;
 
+const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
+const GRANT_HINT_AFTER: Duration = Duration::from_secs(45);
+
 /// macOS can cache privacy decisions separately in the panel and the
 /// background process. An OS grant in one is not evidence for the other.
 #[derive(Default)]
@@ -58,17 +61,43 @@ impl AgentAccess {
 struct Pending {
     text: String,
     voice: bool,
+    microphone: Option<Arc<AtomicBool>>,
     region: Option<skyhand_core::Region>,
     limit: Option<Mode>,
     clarification: Option<String>,
     target: Option<Target>,
 }
 
+impl Pending {
+    // A newly started recording cannot inherit the previous microphone's
+    // request, even if it starts before the next permission poll.
+    fn current(&self, panel: &Panel, cx: &Context<Panel>) -> bool {
+        let draft = panel.task.read(cx).value();
+        self.region == panel.chat.region
+            && self.limit == panel.chat.limit
+            && self.clarification == panel.chat.clarification
+            && self.target == panel.voice_target()
+            && if self.voice {
+                panel.control.is_some()
+                    && draft.is_empty()
+                    && self
+                        .microphone
+                        .as_ref()
+                        .zip(panel.mic.as_ref())
+                        .is_some_and(|(original, active)| {
+                            Arc::ptr_eq(original, active) && !active.load(Ordering::Acquire)
+                        })
+            } else {
+                draft.trim() == self.text
+            }
+    }
+}
+
 pub(super) struct Setup {
     token: Arc<()>,
     request: Option<Pending>,
-    started: Instant,
-    asked: Option<usize>,
+    deadline: Instant,
+    asked: Option<(usize, Instant)>,
     can_resume: bool,
 }
 
@@ -176,7 +205,19 @@ impl Panel {
         }
     }
 
+    pub(super) fn checking_access_only(&self) -> bool {
+        self.chat.prompt == Some(Prompt::SettingUp)
+            && self
+                .chat
+                .setup
+                .as_ref()
+                .is_some_and(|s| s.request.is_none())
+    }
+
     pub(super) fn cancel_setup(&mut self) {
+        if self.checking_access_only() {
+            self.resume_voice = false;
+        }
         self.chat.setup = None;
         if matches!(self.chat.prompt, Some(Prompt::SettingUp)) {
             self.chat.prompt = None;
@@ -215,11 +256,18 @@ impl Panel {
             skyhand_core::PRODUCT
         };
         let body = if step.is_none() {
-            "Return to the original window. Skyhand will continue there.".into()
+            if setup.request.is_some() {
+                "Return to the original window. If it closed, cancel and ask again.".into()
+            } else {
+                "Skyhand can now click and type when you ask.".into()
+            }
         } else if cfg!(target_os = "macos") {
-            if setup.started.elapsed() >= Duration::from_secs(45) {
+            if setup
+                .asked
+                .is_some_and(|(index, hint_at)| Some(index) == step && Instant::now() >= hint_at)
+            {
                 format!(
-                    "Enable {name} in System Settings. If macOS asks you to restart the app, reopen it and repeat your request."
+                    "If {name} is already on, quit and reopen it. After an update, you may need to remove the old entry here and add the current app."
                 )
             } else if setup.request.is_some() {
                 format!("Turn on {name} in System Settings, then return to the original window.")
@@ -237,6 +285,7 @@ impl Panel {
         let request = command.map(|(text, voice)| Pending {
             text,
             voice,
+            microphone: self.mic.clone(),
             region: self.chat.region,
             limit: self.chat.limit,
             clarification: self.chat.clarification.clone(),
@@ -257,7 +306,7 @@ impl Panel {
         self.chat.setup = Some(Setup {
             token: token.clone(),
             request,
-            started: Instant::now(),
+            deadline: Instant::now() + SETUP_TIMEOUT,
             asked: None,
             can_resume,
         });
@@ -324,9 +373,29 @@ impl Panel {
             || self.editing.is_some()
             || self.pending
             || self.chat.selecting
-            || setup.started.elapsed() >= Duration::from_secs(300)
         {
             self.cancel_setup();
+            cx.notify();
+            return false;
+        }
+        if Instant::now() >= setup.deadline {
+            let waiting = setup.request.is_some();
+            self.cancel_setup();
+            self.heard.clear();
+            self.status = if waiting {
+                "The five-minute wait ended. Nothing ran. Check Permissions in More and ask again."
+            } else {
+                "Setup timed out. Check Permissions in More when you’re ready."
+            }
+            .into();
+            cx.notify();
+            return false;
+        }
+        if setup.request.as_ref().is_some_and(|p| !p.current(self, cx)) {
+            self.cancel_setup();
+            if self.status.is_empty() {
+                self.status = "The request changed during setup. Review it and ask again.".into();
+            }
             cx.notify();
             return false;
         }
@@ -335,17 +404,18 @@ impl Panel {
         cx.notify();
         if let Some(index) = missing(&self.scan.access) {
             let setup = self.chat.setup.as_mut().unwrap();
-            if setup.asked != Some(index) {
-                setup.asked = Some(index);
+            if setup.asked.is_none_or(|(asked, _)| asked != index) {
+                setup.asked = Some((index, Instant::now() + GRANT_HINT_AFTER));
                 if let Err(e) = native::request_permission(index) {
                     self.status = e.to_string();
                 }
             }
             return true;
         }
-        if !self.online || !self.agent_access.ready() {
+        if !self.online || !self.agent_access.ready() || !self.utterances.is_empty() {
             return true;
         }
+        let key = key.filter(|k| setup.can_resume && *k != 0);
         if setup.request.is_some() && setup.can_resume && key.is_none() {
             return true;
         }
@@ -359,16 +429,7 @@ impl Panel {
             self.heard.clear();
             return false;
         };
-        let unchanged = request.region == self.chat.region
-            && request.limit == self.chat.limit
-            && request.clarification == self.chat.clarification
-            && request.target == self.voice_target()
-            && if request.voice {
-                self.control.is_some() && self.task.read(cx).value().is_empty()
-            } else {
-                self.task.read(cx).value().trim() == request.text
-            };
-        if !unchanged || key.is_none() {
+        if key.is_none() {
             self.status = "Control is ready. Return to your app and send the request again.".into();
             return false;
         }
@@ -482,6 +543,84 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_expired_setup_cannot_act_on_a_late_grant(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            let token = queue(p, cx);
+            p.chat.setup.as_mut().unwrap().deadline = Instant::now();
+            assert!(!p.check_setup(&token, true, true, Some(704), cx));
+            assert!(p.status.contains("Nothing ran"));
+            assert!(p.chat.prompt.is_none() && p.chat.setup.is_none());
+            assert!(p.control_allowed() && p.sent.borrow().is_empty());
+            assert_eq!(p.task.read(cx).value(), "Click Grid");
+            p.submit_bar(cx);
+            let retry = p.chat.setup.as_ref().unwrap().token.clone();
+            assert!(!p.check_setup(&token, true, true, Some(704), cx));
+            assert!(p.sent.borrow().is_empty());
+            assert!(!p.check_setup(&retry, true, true, Some(706), cx));
+            assert_eq!(p.sent.borrow().len(), 1);
+            assert!(p.sent.borrow()[0].contains("resume_window: Some(706)"));
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn stale_entry_hint_tracks_the_current_mac_permission(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            let token = queue(p, cx);
+            assert!(p.check_setup(&token, false, false, None, cx));
+            p.chat.setup.as_mut().unwrap().asked = Some((1, Instant::now()));
+            assert!(p.setup_status().1.contains("old entry"));
+            assert!(p.check_setup(&token, true, false, None, cx));
+            assert_eq!(p.setup_status().2, Some(2));
+            assert!(!p.setup_status().1.contains("old entry"));
+        });
+    }
+
+    #[gpui::test]
+    fn dismissing_standalone_setup_disarms_voice_restore(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update_in(cx, |p, w, cx| {
+            p.prefs.remember_control = true;
+            p.resume_voice = true;
+            p.offer_control(cx);
+            assert!(p.checking_access_only());
+            p.chat_event(chat::Event::Dismiss, w, cx);
+            assert!(!p.resume_voice && !p.checking_access_only());
+            assert!(p.chat.setup.is_none() && p.chat.prompt.is_none());
+            assert!(p.control_allowed());
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn standalone_setup_allows_only_an_authorized_input_free_launch(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            let launch = "Search YouTube for NASA Mars helicopter in Chrome";
+            p.online = true;
+            p.offer_control(cx);
+            assert!(!p.message(launch, true, None, cx));
+            assert!(!p.control_allowed());
+            p.confirm_control(Prompt::EnableControl, cx);
+            let token = p.chat.setup.as_ref().unwrap().token.clone();
+            for words in ["yes", "Click Grid", "Open Calculator", "Press Return"] {
+                assert!(!p.message(words, true, None, cx));
+                assert!(p.checking_access_only());
+            }
+            assert!(p.sent.borrow().is_empty());
+            assert!(p.message(launch, true, None, cx));
+            assert!(!p.check_setup(&token, true, true, Some(704), cx));
+            assert!(p.chat.setup.is_none() && p.chat.prompt.is_none());
+            let sent = p.sent.borrow();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].contains(launch));
+            assert!(sent[0].contains("commands: true") && sent[0].contains("fallback: None"));
+        });
+    }
+
+    #[gpui::test]
     fn control_grants_resume_once_in_the_original_window(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update(cx, |p, cx| {
@@ -491,6 +630,7 @@ mod tests {
             assert!(p.check_setup(&token, true, false, None, cx));
             assert_eq!(p.setup_status().2, Some(2));
             assert!(p.check_setup(&token, true, true, None, cx));
+            assert!(p.check_setup(&token, true, true, Some(0), cx));
             assert!(p.sent.borrow().is_empty());
             assert!(!p.check_setup(&token, true, true, Some(704), cx));
             assert!(!p.check_setup(&token, true, true, Some(704), cx));
@@ -546,10 +686,27 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_new_microphone_cannot_resume_an_old_command(cx: &mut TestAppContext) {
+        let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
+        p.update(cx, |p, cx| {
+            p.online = true;
+            p.prefs.remember_control = true;
+            p.listen(cx);
+            assert!(!p.message("Click Grid", true, None, cx));
+            let token = p.chat.setup.as_ref().unwrap().token.clone();
+            p.listen(cx);
+            assert!(!p.check_setup(&token, true, true, Some(704), cx));
+            assert!(p.sent.borrow().is_empty());
+            assert!(p.chat.setup.is_none());
+        });
+    }
+
+    #[gpui::test]
     fn voice_waits_for_the_same_window_without_accepting_ambient_commands(cx: &mut TestAppContext) {
         let (p, cx) = cx.add_window_view(|w, cx| Panel::init(w.window_handle(), cx));
         p.update(cx, |p, cx| {
             p.online = true;
+            p.mic = Some(Default::default());
             p.control = Some(Ear {
                 _events: gpui::Task::ready(()),
                 ready: true,
@@ -559,6 +716,8 @@ mod tests {
             p.scan.access[1] = true;
             assert!(!p.message("Click Grid", true, None, cx));
             let token = p.chat.setup.as_ref().unwrap().token.clone();
+            assert!(!p.checking_access_only());
+            assert!(!p.message("Open Safari", true, None, cx));
             assert!(!p.message("Click Preview", true, None, cx));
             assert!(p.check_setup(&token, true, false, None, cx));
             assert!(p.sent.borrow().is_empty());

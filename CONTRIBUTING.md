@@ -32,6 +32,22 @@ python3 scripts/notices.py "$(rustc -vV | awk '/^host:/ {print $2}')" > target/r
 SKYHAND_DIST_DIR=dist/preview bash scripts/package-macos.sh "$version" 4
 ```
 
+Before replacing a Mac installation, compare both signed bundles. The
+check validates the app and both helpers against each other's macOS
+[designated requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+It never launches either copy or changes privacy settings.
+
+```sh
+bash scripts/check-macos-update.sh /Applications/Skyhand.app /Volumes/Skyhand/Skyhand.app
+```
+
+Set `SKYHAND_PREVIOUS_APP` to the old bundle path when packaging to fail
+the build on a mismatch. Without that variable, local packaging warns if
+an installed copy in Applications has an incompatible identity. Matching
+signatures cannot restore a revoked grant. Use the same Apple Development
+identity for previews and the same Developer ID team for releases.
+Run `bash scripts/test-macos-update.sh` for disposable test bundles.
+
 ### Windows
 
 Use the x64 MSVC Rust toolchain. Install Visual Studio Build Tools with the
@@ -100,6 +116,25 @@ sudo apt install dbus-x11 xvfb xauth openbox xdotool python3-gi gir1.2-gtk-3.0 f
 cargo build --locked --workspace
 /usr/bin/python3 scripts/test-linux-desktop.py target/debug/skyhand
 ```
+
+### Checking local models on macOS
+
+On Apple silicon, install the current build in Applications. Download
+the speech files and Qwen3-VL, pin the built-in model, then turn on
+**Local only**. With Rust dependencies already cached, run
+
+```sh
+python3 scripts/test-macos-local.py
+```
+
+The script uses the installed Skyhand command and builds the matching
+workspace tests offline. It checks that macOS blocks IP connections
+before running inference. The models use a private Unix socket. Test
+processes inherit no API keys or developer CLI paths. The checks use the
+Samantha voice, synthetic controls, and the saved NASA photo page. They
+never open the microphone, capture the desktop or send input to apps.
+Run the [live checklist](docs/browser-verification.md#try-a-hands-free-run)
+separately to verify microphone access and control permissions.
 
 ## Pull requests
 

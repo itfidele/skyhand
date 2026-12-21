@@ -33,6 +33,42 @@ say “Emergency stop.” That locks control until you choose **Turn back on**.
 
 ## What ran on the installed builds
 
+### 0.2.10-local.2
+
+We pinned Qwen3-VL-2B-Instruct, enabled **Local only** and checked that
+the saved list of remote model permissions was empty. The packaged model
+answered a test prompt while macOS blocked IP connections. The
+[five offline checks](../CONTRIBUTING.md#checking-local-models-on-macos)
+also passed against the downloaded models. They use the macOS Samantha
+voice, Silero and Whisper. None opens a microphone or sends input to apps.
+
+| Check | Result |
+| --- | --- |
+| Four requests in one listening loop | Recognized opening Calculator, switching to Safari, scrolling down and emergency stop in sequence. |
+| Spoken question and field request | Answered 7 × 9 with 63. For “Type in the field and search for Google News,” proposed entering only “google news” in the simulated search field and submitting it. |
+| Spoken question about a saved page | Read “Phobos from 5,800 Kilometers” from the [NASA screenshot](../assets/screenshots/nasa-photo.png) without a page title or accessibility text. |
+| Browser planning | Picked the page search field over the address bar, distinguished a general web search and suggested a service after a failed app launch. |
+| Image input | Returned a JSON object for a synthetic image. |
+
+The model also proposed submitting plain dictation in a separate planning
+example. Skyhand checks intent independently before pressing Enter. The
+regression test rejected submission for “Put the words summer vacation here.”
+
+On the previous build, a reviewed lookup failed after the screen changed.
+Another paused with an approval still pending. The new tests check that a
+label update in the same window can leave a literal lookup valid, while
+changing the query, window or page title invalidates it. A pending
+approval still needs an explicit choice. These checks do not demonstrate
+a live web search or a full hands-free run.
+
+### 0.2.10-local.1
+
+The installed app retained Accessibility, Input Monitoring, its saved
+control choice and Local only across a quit and reopen. A typed “Open
+Calculator” reached its first action in 321 ms using the built-in command.
+Replacing this locally signed build changed its signature. macOS rejected
+the earlier privacy entries even though Skyhand retained its settings.
+
 ### 0.2.8-local.7
 
 Skyhand kept its saved control choice. macOS reported Accessibility and

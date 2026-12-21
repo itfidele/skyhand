@@ -17,7 +17,7 @@ pub fn microphone_allowed() -> bool {
 
 /// Schedule a native prompt without waiting for macOS or opening Settings.
 /// True means queued, not granted. Recheck access in the normal background
-/// scan. Request screen capture (0) only in response to an explicit choice.
+/// scan. Automatic setup is limited to Accessibility and Input Monitoring.
 pub fn request_permission(index: usize) -> anyhow::Result<bool> {
     if cfg!(test) {
         return Ok(false);
@@ -34,9 +34,12 @@ pub fn request_permission(index: usize) -> anyhow::Result<bool> {
 /// Explicit permission button, off the UI thread. If macOS already received
 /// a request, open the relevant settings pane without resetting any grants.
 pub fn permission(index: usize) -> anyhow::Result<()> {
-    if cfg!(test) || request_permission(index)? {
+    if cfg!(test) {
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    return permissions::open_settings(index);
+    #[cfg(not(target_os = "macos"))]
     platform::permission(index)
 }
 
